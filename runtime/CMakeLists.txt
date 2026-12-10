@@ -2,6 +2,10 @@
 add_executable(falcon main.cpp)
 if(WIN32)
   target_sources(falcon PRIVATE falcon.manifest)
+  # A windowed program: no console window opens with it (the launcher alone appears). Started from
+  # a terminal, its output still goes there (platform::setupStdio), but the shell doesn't wait for
+  # it: scripts pipe its output (| Out-Host) to wait, as tests' runners do.
+  set_target_properties(falcon PROPERTIES WIN32_EXECUTABLE ON)
 else()
   # (freeze reports name the main thread's functions through dladdr: the symbols must be exported)
   set_target_properties(falcon PROPERTIES ENABLE_EXPORTS ON)
@@ -89,6 +93,52 @@ endforeach()
 # (sim_dmath_jit, sim_dmath_aot below).
 add_test(NAME sim_dmath_native COMMAND falcon dmath-hash)
 set_tests_properties(sim_dmath_native PROPERTIES PASS_REGULAR_EXPRESSION "dmath self-hash 38d7ca740fd695b0")
+
+# Procedural materials (engine/assets/material_graph.cpp, `falcon matgraph`; no GPU): the library's
+# unit checks (a uniform colour exact, a mix, every continuous generator's wrap no larger a step than
+# its inside, the same bits on one thread and on the job system, the errors named), the samples
+# exported (the maps and the .fmat), a sample rendered twice and on one thread (pixel for pixel), a
+# seed that changes it, and broken graphs refused (exit 1, the node named).
+set(fx_mg_dir "${CMAKE_BINARY_DIR}/test/matgraph")
+set(fx_mg_samples "${CMAKE_SOURCE_DIR}/content/library/Procedural")
+set(fx_mg_tests "${CMAKE_CURRENT_SOURCE_DIR}/tests/matgraph")
+add_test(NAME matgraph_selftest COMMAND falcon matgraph selftest)
+add_test(NAME matgraph_dir COMMAND "${CMAKE_COMMAND}" -E make_directory "${fx_mg_dir}")
+foreach(s brick_wall rusty_metal stone_ground)
+  add_test(NAME matgraph_export_${s} COMMAND falcon matgraph export "${fx_mg_samples}/${s}.fmatgraph"
+    "${fx_mg_dir}/${s}" --name ${s})
+  add_test(NAME matgraph_export_${s}_files COMMAND "${CMAKE_COMMAND}" -DDIR=${fx_mg_dir}/${s} -DNAME=${s}
+    -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_matgraph_export.cmake")
+  set_tests_properties(matgraph_export_${s}_files PROPERTIES DEPENDS matgraph_export_${s})
+  # The same bits on one thread as on the job system (and on a second run of the job system).
+  add_test(NAME matgraph_render_${s} COMMAND falcon matgraph render "${fx_mg_samples}/${s}.fmatgraph"
+    "${fx_mg_dir}/${s}_jobs.png" --size 256)
+  add_test(NAME matgraph_render_${s}_serial COMMAND falcon matgraph render "${fx_mg_samples}/${s}.fmatgraph"
+    "${fx_mg_dir}/${s}_serial.png" --size 256 --threads 1)
+  add_test(NAME matgraph_render_${s}_again COMMAND falcon matgraph render "${fx_mg_samples}/${s}.fmatgraph"
+    "${fx_mg_dir}/${s}_again.png" --size 256)
+  set_tests_properties(matgraph_render_${s} matgraph_render_${s}_serial matgraph_render_${s}_again PROPERTIES
+    DEPENDS matgraph_dir)
+  add_test(NAME matgraph_threads_${s} COMMAND falcon_imgdiff "${fx_mg_dir}/${s}_jobs.png"
+    "${fx_mg_dir}/${s}_serial.png" --tolerance 0 --max-pixels 0)
+  add_test(NAME matgraph_again_${s} COMMAND falcon_imgdiff "${fx_mg_dir}/${s}_jobs.png"
+    "${fx_mg_dir}/${s}_again.png" --tolerance 0 --max-pixels 0)
+  set_tests_properties(matgraph_threads_${s} PROPERTIES DEPENDS "matgraph_render_${s};matgraph_render_${s}_serial")
+  set_tests_properties(matgraph_again_${s} PROPERTIES DEPENDS "matgraph_render_${s};matgraph_render_${s}_again")
+endforeach()
+add_test(NAME matgraph_seed_render COMMAND falcon matgraph render "${fx_mg_samples}/rusty_metal.fmatgraph"
+  "${fx_mg_dir}/rusty_seed.png" --size 256 --seed 99)
+set_tests_properties(matgraph_seed_render PROPERTIES DEPENDS matgraph_dir)
+add_test(NAME matgraph_seed_differs COMMAND falcon_imgdiff "${fx_mg_dir}/rusty_metal_jobs.png"
+  "${fx_mg_dir}/rusty_seed.png" --tolerance 0 --min-pixels 1000 --max-pixels 100000000)
+set_tests_properties(matgraph_seed_differs PROPERTIES DEPENDS "matgraph_render_rusty_metal;matgraph_seed_render")
+# Broken graphs: exit 1 and the node named (the output is `node <id>: <text>`).
+add_test(NAME matgraph_cycle COMMAND "${CMAKE_COMMAND}" -DFALCON=$<TARGET_FILE:falcon>
+  -DGRAPH=${fx_mg_tests}/cycle.fmatgraph -DEXPECT_EXIT=1 "-DEXPECT=node n1: is part of a cycle"
+  -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_matgraph_error.cmake")
+add_test(NAME matgraph_unknown_type COMMAND "${CMAKE_COMMAND}" -DFALCON=$<TARGET_FILE:falcon>
+  -DGRAPH=${fx_mg_tests}/unknown_type.fmatgraph -DEXPECT_EXIT=1 "-DEXPECT=node p1: unknown node type 'perln'"
+  -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_matgraph_error.cmake")
 
 # Render tests (need a GPU and the Khronos Sponza sample in samples/_src). Each compares two
 # deterministic captures with falcon_imgdiff:
@@ -851,6 +901,7 @@ endif()
 # falcon cook --empty) in a fresh folder; the editor opens it, makes a terrain, saves, adds a scene;
 # opened again, the terrain is there. --no-relaunch: opening records the command instead.
 #   launcher_create         a project made through the launcher's messages, on the recent list
+#   launcher_open           opening it starts the editor on it in the same process (the next session)
 #   editor_project          a terrain saved with the empty scene; New Scene; back to the launcher
 #   editor_project_reload   the saved terrain found again
 #   editor_assets           the Project panel: folders made, renamed, moved; search; a scene
@@ -894,10 +945,13 @@ if(FALCON_UI)
     --launcher-script "${scripts}/launcher_create.json" --frames 1000000)
   set_tests_properties(launcher_create PROPERTIES WORKING_DIRECTORY "${dir}" FIXTURES_REQUIRED project_dir
     FIXTURES_SETUP project_made)
+  add_test(NAME launcher_open COMMAND falcon --hidden --no-prefs --launcher-script "${scripts}/launcher_open.json"
+    --next-script "${scripts}/launcher_open_editor.json" --frames 1000000)
+  set_tests_properties(launcher_open PROPERTIES WORKING_DIRECTORY "${dir}" FIXTURES_REQUIRED project_made)
   add_test(NAME editor_project COMMAND falcon --hidden --editor --no-prefs --no-relaunch
     --project "${dir}/projects/Launcher Test" --editor-script "${scripts}/editor_project.json" --frames 1000000)
   set_tests_properties(editor_project PROPERTIES WORKING_DIRECTORY "${dir}" FIXTURES_REQUIRED project_made
-    FIXTURES_SETUP project_saved)
+    FIXTURES_SETUP project_saved DEPENDS launcher_open)
   add_test(NAME editor_project_reload COMMAND falcon --hidden --editor --no-prefs --no-relaunch
     --project "${dir}/projects/Launcher Test" --editor-script "${scripts}/editor_project_reload.json" --frames 1000000)
   set_tests_properties(editor_project_reload PROPERTIES WORKING_DIRECTORY "${dir}" FIXTURES_REQUIRED project_saved)
@@ -1157,6 +1211,31 @@ if(FALCON_UI)
   # Script API v25 (S7): parameters read back, the state machine's state, a clip played over the graph
   # (held at rate 0, faded out), no terrain or water, a particle component's fields as JSON.
   set_tests_properties(editor_anim_systems PROPERTIES DEPENDS editor_anim_edit_preview_reload)
+  # The Material tab (engine/editor/material_editor.cpp) on a project of its own: brick_wall.fmatgraph
+  # in Assets. editor_matgraph: opened, a node added unlinked (an error on it), linked, undone and
+  # redone, a parameter out of range, deleted, saved, exported (the maps and the .fmat), a new graph
+  # created. editor_matgraph_reload: the saved files open as they were.
+  set(mdir "${CMAKE_BINARY_DIR}/test/matgraph_editor")
+  file(MAKE_DIRECTORY "${mdir}")
+  add_test(NAME editor_matgraph_clean COMMAND "${CMAKE_COMMAND}" "-DDIR=${mdir}/projects" -P "${scripts}/clean_dir.cmake")
+  add_test(NAME editor_matgraph_project COMMAND falcon --hidden --no-prefs --no-relaunch
+    --launcher-script "${scripts}/launcher_matgraph.json" --frames 1000000)
+  set_tests_properties(editor_matgraph_project PROPERTIES WORKING_DIRECTORY "${mdir}" FIXTURES_SETUP mat_project)
+  add_test(NAME editor_matgraph_data_dir COMMAND "${CMAKE_COMMAND}" -E make_directory "${mdir}/projects/Material Test/Assets")
+  add_test(NAME editor_matgraph_data COMMAND "${CMAKE_COMMAND}" -E copy
+    "${CMAKE_SOURCE_DIR}/content/library/Procedural/brick_wall.fmatgraph" "${mdir}/projects/Material Test/Assets")
+  add_test(NAME editor_matgraph COMMAND falcon --hidden --editor --no-prefs --no-relaunch
+    --project "${mdir}/projects/Material Test" --editor-script "${scripts}/editor_matgraph.json" --frames 1000000)
+  set_tests_properties(editor_matgraph PROPERTIES WORKING_DIRECTORY "${mdir}" FIXTURES_REQUIRED mat_project)
+  add_test(NAME editor_matgraph_reload COMMAND falcon --hidden --editor --no-prefs --no-relaunch
+    --project "${mdir}/projects/Material Test" --editor-script "${scripts}/editor_matgraph_reload.json" --frames 1000000)
+  set_tests_properties(editor_matgraph_reload PROPERTIES WORKING_DIRECTORY "${mdir}" FIXTURES_REQUIRED mat_project)
+  set_tests_properties(editor_matgraph_clean PROPERTIES DEPENDS editor_anim_systems)
+  set_tests_properties(editor_matgraph_project PROPERTIES DEPENDS editor_matgraph_clean)
+  set_tests_properties(editor_matgraph_data_dir PROPERTIES DEPENDS editor_matgraph_project)
+  set_tests_properties(editor_matgraph_data PROPERTIES DEPENDS editor_matgraph_data_dir)
+  set_tests_properties(editor_matgraph PROPERTIES DEPENDS editor_matgraph_data)
+  set_tests_properties(editor_matgraph_reload PROPERTIES DEPENDS editor_matgraph)
   set_tests_properties(editor_audio_occlusion PROPERTIES DEPENDS editor_audio_reload FIXTURES_SETUP audio_occlusion_saved)
   set_tests_properties(editor_audio_occlusion_reload PROPERTIES DEPENDS editor_audio_occlusion FIXTURES_REQUIRED
     "project_made;audio_project;audio_occlusion_saved")

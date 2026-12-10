@@ -1,0 +1,15 @@
+{
+  "format": 1,
+  "name": "Cycle",
+  "size": 64,
+  "nodes": [
+    {"id": "n1", "type": "invert"},
+    {"id": "n2", "type": "invert"},
+    {"id": "out", "type": "output"}
+  ],
+  "links": [
+    {"from": "n1", "out": "out", "to": "n2", "in": "in"},
+    {"from": "n2", "out": "out", "to": "n1", "in": "in"},
+    {"from": "n2", "out": "out", "to": "out", "in": "baseColor"}
+  ]
+}

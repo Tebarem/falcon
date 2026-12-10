@@ -192,6 +192,7 @@ void stopFalcon(void* process)
     if (!process)
         return;
     TerminateProcess(process, 1);
+    WaitForSingleObject(process, 5000);  // (gone, its files closed, as on POSIX)
     CloseHandle(process);
 }
 

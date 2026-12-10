@@ -31,7 +31,8 @@ try {
     cmake --build --preset $Preset
     if ($LASTEXITCODE -ne 0) { throw 'build failed' }
     if ($Run) {
-        & "$root/build/$Preset/bin/falcon.exe" @GameArgs
+        # (a windowed program: piped, so PowerShell waits for it and has its exit code)
+        & "$root/build/$Preset/bin/falcon.exe" @GameArgs | Out-Host
         exit $LASTEXITCODE
     }
 }

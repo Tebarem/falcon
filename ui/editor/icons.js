@@ -200,6 +200,7 @@ const ICONS = {
   gear: '<circle cx="8" cy="8" r="2"/><path d="M8 1.8v2M8 12.2v2M1.8 8h2M12.2 8h2M3.6 3.6L5 5M11 11l1.4 1.4M3.6 12.4L5 11M11 5l1.4-1.4"/>',
   iconRail: '<rect x="2.5" y="2.5" width="11" height="11" rx="1.5"/><path d="M6.5 2.5v11M3.8 5h1.5M3.8 8h1.5M3.8 11h1.5"/>',
   levelTools: '<path d="M2.5 11.5l5.5 3 5.5-3v-6L8 2.5 2.5 5.5z"/><path d="M2.5 5.5L8 8.5l5.5-3M8 8.5v6"/>',
+  matgraph: '<rect x="1.5" y="2.5" width="4.5" height="4" rx="1"/><rect x="10" y="9.5" width="4.5" height="4" rx="1"/><path d="M6 4.5h1.5c1.5 0 1 7 2.5 7"/>',
 };
 
 function icon(name, cls = '') {

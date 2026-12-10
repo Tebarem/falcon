@@ -1,0 +1,7 @@
+// Launcher test (with the editor, in one process): opening the project launcher_create made starts
+// the editor on it as the next session of this process (no new process), which runs
+// launcher_open_editor.json (--next-script).
+[
+  {"type": "test.wait", "frames": 5, "ms": 200},
+  {"type": "launcher.open", "path": "projects/Launcher Test/project.falcon"}
+]

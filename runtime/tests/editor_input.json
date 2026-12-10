@@ -4,6 +4,8 @@
 // menu opens its 3D Object submenu on hover and creates the shape clicked there, and a click on
 // the colour wheel of a light's colour field turns the light red, and the light's Type
 // dropdown (the page's menu: native select popups aren't drawn off-screen) makes it a spot.
+// A fast mouse dragging the left splitter reaches the page as about one move a frame, and the
+// drag ends where the mouse did.
 [
   {"type": "test.wait", "ms": 1000},
   {"type": "editor.select", "id": 3},
@@ -103,5 +105,47 @@
   {"type": "test.probe"},
   {"type": "test.wait", "ms": 300},
   {"type": "test.expect", "entity": {"name": "Picked", "lightType": "spot"}, "probe": {"menuOpen": false}},
+  // A fast mouse (16 moves a frame, as a 1000 Hz one sends) dragging the left splitter 240 px: the
+  // page gets about one move a frame (the UI layer merges queued moves: each one lays the page
+  // out again, and the queue used to grow without end), and the drag ends where the mouse did.
+  {"type": "test.probe", "rects": [".splitter[data-split=\"left\"]"]},
+  {"type": "test.wait", "ms": 300},
+  {"type": "test.mouse", "at": ".splitter[data-split=\"left\"]", "action": "move"},
+  {"type": "test.mouse", "at": ".splitter[data-split=\"left\"]", "action": "down"},
+  {"type": "test.mouse", "at": ".splitter[data-split=\"left\"]", "fx": 2.5, "action": "move", "steps": 16},
+  {"type": "test.mouse", "at": ".splitter[data-split=\"left\"]", "fx": 4.5, "action": "move", "steps": 16},
+  {"type": "test.mouse", "at": ".splitter[data-split=\"left\"]", "fx": 6.5, "action": "move", "steps": 16},
+  {"type": "test.mouse", "at": ".splitter[data-split=\"left\"]", "fx": 8.5, "action": "move", "steps": 16},
+  {"type": "test.mouse", "at": ".splitter[data-split=\"left\"]", "fx": 10.5, "action": "move", "steps": 16},
+  {"type": "test.mouse", "at": ".splitter[data-split=\"left\"]", "fx": 12.5, "action": "move", "steps": 16},
+  {"type": "test.mouse", "at": ".splitter[data-split=\"left\"]", "fx": 14.5, "action": "move", "steps": 16},
+  {"type": "test.mouse", "at": ".splitter[data-split=\"left\"]", "fx": 16.5, "action": "move", "steps": 16},
+  {"type": "test.mouse", "at": ".splitter[data-split=\"left\"]", "fx": 18.5, "action": "move", "steps": 16},
+  {"type": "test.mouse", "at": ".splitter[data-split=\"left\"]", "fx": 20.5, "action": "move", "steps": 16},
+  {"type": "test.mouse", "at": ".splitter[data-split=\"left\"]", "fx": 22.5, "action": "move", "steps": 16},
+  {"type": "test.mouse", "at": ".splitter[data-split=\"left\"]", "fx": 24.5, "action": "move", "steps": 16},
+  {"type": "test.mouse", "at": ".splitter[data-split=\"left\"]", "fx": 26.5, "action": "move", "steps": 16},
+  {"type": "test.mouse", "at": ".splitter[data-split=\"left\"]", "fx": 28.5, "action": "move", "steps": 16},
+  {"type": "test.mouse", "at": ".splitter[data-split=\"left\"]", "fx": 30.5, "action": "move", "steps": 16},
+  {"type": "test.mouse", "at": ".splitter[data-split=\"left\"]", "fx": 32.5, "action": "move", "steps": 16},
+  {"type": "test.mouse", "at": ".splitter[data-split=\"left\"]", "fx": 34.5, "action": "move", "steps": 16},
+  {"type": "test.mouse", "at": ".splitter[data-split=\"left\"]", "fx": 36.5, "action": "move", "steps": 16},
+  {"type": "test.mouse", "at": ".splitter[data-split=\"left\"]", "fx": 38.5, "action": "move", "steps": 16},
+  {"type": "test.mouse", "at": ".splitter[data-split=\"left\"]", "fx": 40.5, "action": "move", "steps": 16},
+  {"type": "test.mouse", "at": ".splitter[data-split=\"left\"]", "fx": 42.5, "action": "move", "steps": 16},
+  {"type": "test.mouse", "at": ".splitter[data-split=\"left\"]", "fx": 44.5, "action": "move", "steps": 16},
+  {"type": "test.mouse", "at": ".splitter[data-split=\"left\"]", "fx": 46.5, "action": "move", "steps": 16},
+  {"type": "test.mouse", "at": ".splitter[data-split=\"left\"]", "fx": 48.5, "action": "move", "steps": 16},
+  {"type": "test.mouse", "at": ".splitter[data-split=\"left\"]", "fx": 50.5, "action": "move", "steps": 16},
+  {"type": "test.mouse", "at": ".splitter[data-split=\"left\"]", "fx": 52.5, "action": "move", "steps": 16},
+  {"type": "test.mouse", "at": ".splitter[data-split=\"left\"]", "fx": 54.5, "action": "move", "steps": 16},
+  {"type": "test.mouse", "at": ".splitter[data-split=\"left\"]", "fx": 56.5, "action": "move", "steps": 16},
+  {"type": "test.mouse", "at": ".splitter[data-split=\"left\"]", "fx": 58.5, "action": "move", "steps": 16},
+  {"type": "test.mouse", "at": ".splitter[data-split=\"left\"]", "fx": 60.5, "action": "move", "steps": 16},
+  {"type": "test.mouse", "at": ".splitter[data-split=\"left\"]", "fx": 60.5, "action": "up"},
+  {"type": "test.wait", "ms": 300},
+  {"type": "test.probe"},
+  {"type": "test.wait", "ms": 300},
+  {"type": "test.expect", "probe": {"panelLeft": 500, "mouseMoves<": 200}},  // (480 moves sent in the drag)
   {"type": "test.exit"}
 ]

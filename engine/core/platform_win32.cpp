@@ -7,6 +7,7 @@
 #include <shellapi.h>
 #include <shlobj.h>
 
+#include <cstdio>
 #include <share.h>
 namespace fx::platform {
 
@@ -26,7 +27,94 @@ std::wstring wide(std::string_view utf8)
 
 ULONGLONG fileTimeTicks(const FILETIME& ft) { return (ULONGLONG(ft.dwHighDateTime) << 32) | ft.dwLowDateTime; }
 
+bool usableHandle(DWORD which)
+{
+    const HANDLE h = GetStdHandle(which);
+    return h && h != INVALID_HANDLE_VALUE && GetFileType(h) != FILE_TYPE_UNKNOWN;
+}
+
+// A console device as standard handle `which` and the C stream on it.
+void reopenConsole(DWORD which, FILE* stream)
+{
+    const bool input = which == STD_INPUT_HANDLE;
+    FILE* f = nullptr;
+    if (freopen_s(&f, input ? "CONIN$" : "CONOUT$", input ? "r" : "w", stream) != 0)
+        return;
+    const HANDLE h = CreateFileW(input ? L"CONIN$" : L"CONOUT$", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                 nullptr, OPEN_EXISTING, 0, nullptr);
+    if (h != INVALID_HANDLE_VALUE)
+        SetStdHandle(which, h);
+}
+
 }  // namespace
+
+void setupStdio(bool ownConsole)
+{
+    const bool in = usableHandle(STD_INPUT_HANDLE), out = usableHandle(STD_OUTPUT_HANDLE), err = usableHandle(STD_ERROR_HANDLE);
+    if (ownConsole && !in) {
+        // (the terminal's console would be shared with the shell, both reading what is typed)
+        FreeConsole();
+        if (AllocConsole()) {
+            reopenConsole(STD_INPUT_HANDLE, stdin);
+            reopenConsole(STD_OUTPUT_HANDLE, stdout);
+            reopenConsole(STD_ERROR_HANDLE, stderr);
+        }
+    } else if ((!out || !err) && AttachConsole(ATTACH_PARENT_PROCESS)) {
+        if (!out)
+            reopenConsole(STD_OUTPUT_HANDLE, stdout);
+        if (!err)
+            reopenConsole(STD_ERROR_HANDLE, stderr);
+    }
+}
+
+void paintWindow(void* nativeWindow, const PaintRect* rects, size_t count)
+{
+    const HWND window = static_cast<HWND>(nativeWindow);
+    const HDC dc = window ? GetDC(window) : nullptr;
+    if (!dc)
+        return;
+    for (size_t i = 0; i < count; ++i) {
+        const PaintRect& r = rects[i];
+        const HBRUSH brush = CreateSolidBrush(RGB((r.rgb >> 16) & 0xff, (r.rgb >> 8) & 0xff, r.rgb & 0xff));
+        const RECT rc = {r.x, r.y, r.x + r.w, r.y + r.h};
+        FillRect(dc, &rc, brush);
+        DeleteObject(brush);
+    }
+    ReleaseDC(window, dc);
+    GdiFlush();
+}
+
+void paintWindowImage(void* nativeWindow, int width, int height, const void* bgra)
+{
+    const HWND window = static_cast<HWND>(nativeWindow);
+    const HDC dc = window ? GetDC(window) : nullptr;
+    if (!dc)
+        return;
+    BITMAPINFO info = {};
+    info.bmiHeader.biSize = sizeof(info.bmiHeader);
+    info.bmiHeader.biWidth = width;
+    info.bmiHeader.biHeight = -height;  // (top-down)
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
+    info.bmiHeader.biCompression = BI_RGB;
+    SetDIBitsToDevice(dc, 0, 0, DWORD(width), DWORD(height), 0, 0, 0, UINT(height), bgra, &info, DIB_RGB_COLORS);
+    ReleaseDC(window, dc);
+    GdiFlush();
+}
+
+void writeErrorLine(std::string_view utf8)
+{
+    const std::wstring text = wide(utf8);
+    OutputDebugStringW(text.c_str());
+    const HANDLE h = GetStdHandle(STD_ERROR_HANDLE);
+    if (!h || h == INVALID_HANDLE_VALUE)
+        return;
+    DWORD mode = 0, written = 0;
+    if (GetConsoleMode(h, &mode))
+        WriteConsoleW(h, text.data(), DWORD(text.size()), &written, nullptr);
+    else
+        WriteFile(h, utf8.data(), DWORD(utf8.size()), &written, nullptr);
+}
 
 std::filesystem::path executablePath()
 {

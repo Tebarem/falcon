@@ -275,6 +275,13 @@ void revealInFileBrowser(const fs::path& path)
 
 FILE* openFile(const fs::path& path, const char* mode) { return std::fopen(path.c_str(), mode); }
 
+void setupStdio(bool) {}
+
+void paintWindow(void*, const PaintRect*, size_t) {}
+void paintWindowImage(void*, int, int, const void*) {}
+
+void writeErrorLine(std::string_view utf8) { std::fwrite(utf8.data(), 1, utf8.size(), stderr); }
+
 void setEnv(const char* name, const std::string& value) { ::setenv(name, value.c_str(), 1); }
 
 bool hasEnv(const char* name)

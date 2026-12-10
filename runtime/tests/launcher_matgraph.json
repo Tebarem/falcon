@@ -1,0 +1,8 @@
+// The Material tab tests' project (editor_matgraph*): a new empty one.
+[
+  {"type": "test.wait", "frames": 10, "ms": 300},
+  {"type": "launcher.create", "name": "Material Test", "location": "projects"},
+  {"type": "test.wait", "frames": 10, "ms": 400},
+  {"type": "test.expect", "projectExists": "projects/Material Test", "error": false},
+  {"type": "test.exit"}
+]

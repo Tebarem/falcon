@@ -82,6 +82,40 @@
 
 namespace fx {
 
+// The next session in this process (startNextSession), and the window of the one before it, kept
+// on screen until the next one's shows.
+static std::mutex g_nextMutex;
+static std::vector<std::string> g_nextSession;
+static bool g_nextPending = false;
+static SDL_Window* g_lingeringWindow = nullptr;
+
+void startNextSession(const std::vector<std::string>& args)
+{
+    std::lock_guard lock(g_nextMutex);
+    g_nextSession = args;
+    g_nextPending = true;
+}
+
+bool nextSessionPending()
+{
+    std::lock_guard lock(g_nextMutex);
+    return g_nextPending;
+}
+
+std::vector<std::string> takeNextSession()
+{
+    std::lock_guard lock(g_nextMutex);
+    g_nextPending = false;
+    return std::exchange(g_nextSession, {});
+}
+
+// The window of the session before this one goes (this one's is up, or will never be).
+static void dropLingeringWindow()
+{
+    if (g_lingeringWindow)
+        SDL_DestroyWindow(std::exchange(g_lingeringWindow, nullptr));
+}
+
 // --host's value, when there is one: a port, an IP with one (127.0.0.1:0, [::1]:0) or without.
 static bool isHostValue(const char* v)
 {
@@ -457,6 +491,11 @@ bool parseEngineArgs(int argc, char** argv, EngineConfig& c)
             if (!(c.editorScript = take())) return false;
         } else if (!std::strcmp(a, "--launcher")) {
             c.launcher = true;
+        } else if (!std::strcmp(a, "--launcher-error")) {
+            if (!(c.launcherError = take())) return false;
+            c.launcher = true;
+        } else if (!std::strcmp(a, "--next-script")) {
+            if (!(c.nextScript = take())) return false;
         } else if (!std::strcmp(a, "--no-relaunch")) {
             c.relaunch = false;
         } else if (!std::strcmp(a, "--launcher-script")) {
@@ -1429,13 +1468,41 @@ int runScene(Process& p, const EngineConfig& config, ScenePak& pak, const bool h
                 }
     }
 
+    // The audio device and Steam Audio (~60 ms) start on a thread while the GPU side is made, and
+    // are up before the scripts start (a game's may play sounds at once).
+    const bool startAudio = config.audio && !config.launcher && !usePreview && firstScene;  // (the launcher and preview jobs are silent)
+    std::future<bool> audioStart;
+    if (startAudio) {
+        AudioConfig ac;
+        ac.nullDevice = config.audioNull || config.hidden;
+        ac.capturePath = config.audioCapture;
+        ac.spatializer = AudioConfig::Spatializer(config.audioSpatializer);
+        AudioSettings settings;
+        if (config.projectPath) {  // its volumes, HRTF switch and reflections (before init: the reverb type)
+            audio.setProjectDir(config.projectPath);
+            Project p;
+            std::string error;
+            if (loadProject(config.projectPath, p, error))
+                settings = p.audio;
+        }
+        if (config.audioReflections >= 0)
+            settings.reflections = uint32_t(config.audioReflections);
+        audio.applySettings(settings);
+        ac.synchronousReflections = ac.nullDevice && config.fixedTimestep;
+        audioStart = std::async(std::launch::async, [&audio, ac] { return audio.init(ac); });
+    }
     const bool server = config.server;
     if (firstScene && !server) {
+        // The page starts loading as soon as the device is there, while the window is claimed.
+        if (!gpu.waitForDevice())
+            return 1;
+        if (ui.active())
+            ui.beginPage(gpu.get());
         if (!gpu.attachWindow(window))
             return 1;
         boot::mark("gpu attached");
         if (ui.active())
-            ui.attach(gpu);  // (the page loads now: Ember draws with the device)
+            ui.attach(gpu);  // (the composite onto the window's frames)
         if (gpuprof::init(gpu.get()))  // (sections are timed always: the shadow map's budget)
             gpuprof::setActive(profiler::enabled() && config.profile);
     }
@@ -1449,6 +1516,8 @@ int runScene(Process& p, const EngineConfig& config, ScenePak& pak, const bool h
     VirtualShadowMap vsm;
     const bool naive = hasScene && config.naiveRenderer;
     if (hasScene) {
+        if (!server && !naive)
+            renderer.beginBvhBuild(pak);  // (on the job threads meanwhile)
         if (!server && !pak.upload(gpu.get()))  // (a server keeps the pak on the CPU)
             return 1;
         if (naive) {
@@ -1617,6 +1686,7 @@ int runScene(Process& p, const EngineConfig& config, ScenePak& pak, const bool h
             li.window = window;
             li.persistent = config.editorPrefs;
             li.relaunch = config.relaunch;
+            li.error = config.launcherError ? config.launcherError : "";
             launcher.init(li);
             if (config.launcherScript && !launcher.loadScript(config.launcherScript))
                 exitCode = 1;
@@ -1788,6 +1858,8 @@ int runScene(Process& p, const EngineConfig& config, ScenePak& pak, const bool h
                     return x.bones[uint32_t(b)];
             return 0;
         });
+    if (audioStart.valid() && !audioStart.get())
+        return 1;
     if (useScripts) {
         // A game starts now; the editor's starts with Play (and a broken build doesn't stop it).
         if (!config.editor) {  // (a game's OnStart reads the camera it starts from)
@@ -1809,25 +1881,7 @@ int runScene(Process& p, const EngineConfig& config, ScenePak& pak, const bool h
         }
         boot::mark("scripts started");
     }
-    if (config.audio && !config.launcher && !usePreview && firstScene) {  // (the launcher and preview jobs are silent)
-        AudioConfig ac;
-        ac.nullDevice = config.audioNull || config.hidden;
-        ac.capturePath = config.audioCapture;
-        ac.spatializer = AudioConfig::Spatializer(config.audioSpatializer);
-        AudioSettings settings;
-        if (config.projectPath) {  // its volumes, HRTF switch and reflections (before init: the reverb type)
-            audio.setProjectDir(config.projectPath);
-            Project p;
-            std::string error;
-            if (loadProject(config.projectPath, p, error))
-                settings = p.audio;
-        }
-        if (config.audioReflections >= 0)
-            settings.reflections = uint32_t(config.audioReflections);
-        audio.applySettings(settings);
-        ac.synchronousReflections = ac.nullDevice && config.fixedTimestep;
-        if (!audio.init(ac))
-            return 1;
+    if (startAudio) {
         // Test sounds: "<tone hz | file>[:x,y,z]", 2D without a position.
         const auto testSound = [&](const char* spec, bool tone) {
             std::string what = spec;
@@ -1885,6 +1939,11 @@ int runScene(Process& p, const EngineConfig& config, ScenePak& pak, const bool h
             SDL_Delay(1);
         }
         SDL_ShowWindow(window);
+        boot::mark("window shown");
+        if (g_lingeringWindow) {  // (the launcher's, say: this window has taken its place)
+            SDL_RaiseWindow(window);
+            dropLingeringWindow();
+        }
     }
     if (!firstScene) {
         lastTicks = SDL_GetTicksNS();  // (the load is not a frame's time)
@@ -2562,6 +2621,17 @@ int runScene(Process& p, const EngineConfig& config, ScenePak& pak, const bool h
                 exitCode = 1;
             if (hasScene && !naive)
                 renderer.frameSubmitted(nullptr);  // submitted by the capture, without a fence
+        } else if (!capture && config.launcher && swapchain && launcher.snapshotDue()) {
+            // The picture the next start shows at once (Launcher::paintSnapshot): 8-bit formats only.
+            const SDL_GPUTextureFormat f = gpu.swapchainFormat();
+            const bool bgra = f == SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM || f == SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM_SRGB;
+            const bool rgba = f == SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM || f == SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM_SRGB;
+            std::vector<uint8_t> pixels;  // (none: not saved, and not tried again)
+            if (!bgra && !rgba)
+                SDL_SubmitGPUCommandBuffer(cmd);
+            else if (!downloadTexture(gpu.get(), cmd, swapchain, width, height, pixels))  // (submits it)
+                pixels.clear();
+            launcher.saveSnapshot(pixels, width, height, bgra);
         } else if (capture && config.captureSequence) {
             std::string path = config.capturePath;
             const size_t dot = path.rfind('.');
@@ -2917,6 +2987,31 @@ int runSession(const EngineConfig& config)
     if (window)
         SDL_GetWindowPosition(window, &normalRect[0], &normalRect[1]);
     boot::mark("window created");
+    // The launcher appears at once, painted without the GPU until the page's first frame (the GPU
+    // driver's start, ~300 ms): the page as it last settled (Launcher::paintSnapshot), else its
+    // layout in its colours (ui/launcher/launcher.css).
+    if (config.launcher && editorChrome && !config.hidden && window) {
+        SDL_ShowWindow(window);
+        if (config.editorPrefs && Launcher::paintSnapshot(window)) {
+            boot::mark("launcher shown (its last picture)");
+        } else {
+            const float s = SDL_GetWindowDisplayScale(window);
+            int w = 0, h = 0;
+            SDL_GetWindowSizeInPixels(window, &w, &h);
+            const auto px = [s](float css) { return int(css * s + 0.5f); };
+            const platform::PaintRect rects[] = {
+                {0, 0, w, h, 0x191919},                                // --app
+                {0, 0, w, px(33), 0x1c1c1c},                           // the title bar (--toolbar)
+                {0, px(33), w, px(1), 0x1a1a1a},                       // its border (--line)
+                {0, px(34), px(199), h - px(34), 0x1c1c1c},            // the side bar
+                {px(199), px(34), px(1), h - px(34), 0x1a1a1a},        // its border
+                {px(10), px(7), px(20), px(20), 0x3a79bb},             // the logo (--accent)
+            };
+            platform::paintWindow(SDL_GetPointerProperty(SDL_GetWindowProperties(window), SDL_PROP_WINDOW_WIN32_HWND_POINTER, nullptr),
+                                  rects, std::size(rects));
+            boot::mark("launcher shown");
+        }
+    }
 
     // HTML UI: started below, once the window is there.
     std::string& uiBundle = p.uiBundle;
@@ -3158,10 +3253,21 @@ int runSession(const EngineConfig& config)
     }
     AudioSystem& audio = p.audio;
     audio.shutdown();
+    // Another session next in this process (startNextSession): the D3D12 device stays alive
+    // between them (a reference held: SDL's next device takes it as it is) and so does this
+    // window, on screen until the next session's shows; SDL stays initialised.
+    const bool another = nextSessionPending() && p.exitCode == 0;
+    if (another && !config.server)
+        GpuDevice::holdDevice(config.gpu);
     gpu.shutdown();
     jobs::shutdown();
-    SDL_DestroyWindow(window);
-    SDL_Quit();
+    dropLingeringWindow();  // (one this session never replaced: it never showed its own)
+    if (another && window && !config.hidden && !(SDL_GetWindowFlags(window) & SDL_WINDOW_HIDDEN))
+        g_lingeringWindow = window;
+    else
+        SDL_DestroyWindow(window);
+    if (!another)
+        SDL_Quit();
     if (p.sim.active() && !p.sim.finish())
         p.exitCode = 1;  // (a replay that came out differently)
     // --net-clients: the host's run includes its clients' (they end when it does, or time out).
@@ -3216,6 +3322,7 @@ int runEngine(const EngineConfig& config)
         } else {
             steam::start(appId);
         }
+        boot::mark("steam started");
     }
     // First: the GPU driver's start, on a thread (GpuDevice::warmUp). (A server has no GPU.)
     if (!config.server)
@@ -3238,71 +3345,146 @@ int runEngine(const EngineConfig& config)
         }
     } tracyLifetime;
 #endif
-    // A project: its startup scene (or --scene, relative to it), cooked empty first when missing.
-    EngineConfig c = config;
-    Project project;
-    std::string scene;
-    if (c.projectPath && !c.launcher) {
-        std::string error;
-        if (!loadProject(c.projectPath, project, error)) {
-            FX_ERROR("%s", error.c_str());
-            return 1;
-        }
-        scene = (std::filesystem::path(project.dir) / (c.scenePath ? c.scenePath : project.startupScene.c_str()))
-                    .lexically_normal()
-                    .generic_string();
-        // The editor: the prototype textures put into the project once (blockouts' default
-        // material), before the cook so it takes them in.
-        if (c.editor && !project.prototypeInstalled) {
-            const std::string content = engine_files::contentDir("prototype");
-            int made = 0;
-            if (level::installPrototype(content, project.dir, error, &made)) {
-                project.prototypeInstalled = true;
-                if (!saveProject(project, error))
-                    FX_WARN("%s", error.c_str());
-                FX_INFO("project: prototype textures put into %s (%d materials)", level::kPrototypeFolder, made);
-            } else {
-                FX_WARN("project: %s", error.c_str());
+    // Sessions, one after another in this process: the first from the command line, then each
+    // one a session asked for as it ended (startNextSession: the launcher opening the editor on a
+    // project, the editor going back to the launcher).
+    const auto runOne = [&](const EngineConfig& sessionConfig, bool first) -> int {
+        // A project: its startup scene (or --scene, relative to it), cooked empty first when missing.
+        EngineConfig c = sessionConfig;
+        Project project;
+        std::string scene;
+        if (c.projectPath && !c.launcher) {
+            std::string error;
+            if (!loadProject(c.projectPath, project, error)) {
+                FX_ERROR("%s", error.c_str());
+                return 1;
             }
-            error.clear();
+            // A later session's project with an App ID: Steam for it, when this process has none yet
+            // (the first session's started before the GPU: above).
+            if (!first && !c.server && project.steamAppId && steam::status().state == steam::State::Off)
+                steam::start(project.steamAppId);
+            scene = (std::filesystem::path(project.dir) / (c.scenePath ? c.scenePath : project.startupScene.c_str()))
+                        .lexically_normal()
+                        .generic_string();
+            // The editor: the prototype textures put into the project once (blockouts' default
+            // material), before the cook so it takes them in.
+            if (c.editor && !project.prototypeInstalled) {
+                const std::string content = engine_files::contentDir("prototype");
+                int made = 0;
+                if (level::installPrototype(content, project.dir, error, &made)) {
+                    project.prototypeInstalled = true;
+                    if (!saveProject(project, error))
+                        FX_WARN("%s", error.c_str());
+                    FX_INFO("project: prototype textures put into %s (%d materials)", level::kPrototypeFolder, made);
+                } else {
+                    FX_WARN("project: %s", error.c_str());
+                }
+                error.clear();
+            }
+            // Cooked with the project's models (skipped when it already is: the models' stamp), with
+            // a progress window when it isn't.
+            const std::string relative = std::filesystem::path(scene).lexically_relative(project.dir).generic_string();
+            boot::mark("project read");
+            if (!cookSceneWithProgress(project, relative, c.hidden, error)) {
+                FX_ERROR("%s", error.c_str());
+                return 1;
+            }
+            boot::mark("scene cook checked");
+            c.scenePath = scene.c_str();
+            c.projectPath = project.dir.c_str();
+            c.netProject = networkJson(project.network);
+            if (!c.lodPixelsSet)
+                c.lodPixels = project.lodPixels;
+            if (!c.cullPixelsSet)
+                c.cullPixels = project.cullPixels;
+            if (!c.terrainPixelsSet)
+                c.terrainPixels = project.terrainPixels;
+            if (!c.detailDistanceSet)
+                c.detailDistance = project.detailDistance;
         }
-        // Cooked with the project's models (skipped when it already is: the models' stamp), with
-        // a progress window when it isn't.
-        const std::string relative = std::filesystem::path(scene).lexically_relative(project.dir).generic_string();
-        if (!cookSceneWithProgress(project, relative, c.hidden, error)) {
-            FX_ERROR("%s", error.c_str());
-            return 1;
+        // Previews: the jobs file names the scene; hidden, square, fixed time, nothing simulated.
+        if (c.previewPath) {
+            PreviewSession plan;
+            if (!plan.load(c.previewPath))
+                return 1;
+            scene = plan.scene();
+            c.scenePath = scene.c_str();
+            c.sceneEdits = plan.edits();
+            c.terrain = plan.terrain();
+            c.hidden = true;
+            c.fixedTimestep = true;
+            c.width = c.height = int(PreviewSession::kRenderSize);
+            c.physics = false;
+            c.editor = c.launcher = false;
+            c.projectPath = nullptr;
         }
-        c.scenePath = scene.c_str();
-        c.projectPath = project.dir.c_str();
-        c.netProject = networkJson(project.network);
-        if (!c.lodPixelsSet)
-            c.lodPixels = project.lodPixels;
-        if (!c.cullPixelsSet)
-            c.cullPixels = project.cullPixels;
-        if (!c.terrainPixelsSet)
-            c.terrainPixels = project.terrainPixels;
-        if (!c.detailDistanceSet)
-            c.detailDistance = project.detailDistance;
+        return runSession(c);
+    };
+    int code = runOne(config, true);
+    if (code == 0 && config.nextScript && !nextSessionPending()) {
+        FX_ERROR("session: --next-script, but no next session started");
+        code = 1;
     }
-    // Previews: the jobs file names the scene; hidden, square, fixed time, nothing simulated.
-    if (c.previewPath) {
-        PreviewSession plan;
-        if (!plan.load(c.previewPath))
-            return 1;
-        scene = plan.scene();
-        c.scenePath = scene.c_str();
-        c.sceneEdits = plan.edits();
-        c.terrain = plan.terrain();
-        c.hidden = true;
-        c.fixedTimestep = true;
-        c.width = c.height = int(PreviewSession::kRenderSize);
-        c.physics = false;
-        c.editor = c.launcher = false;
-        c.projectPath = nullptr;
+    // (its arguments, and the next session's, live as long as the config that points into them)
+    std::vector<std::string> args, carried;
+    std::vector<char*> argv;
+    const auto carry = [&carried](const EngineConfig& from) {
+        // What tests run with goes on to the next session: hidden, no prefs, the GPU's flags, the
+        // frame limit, and --next-script as its own script.
+        carried.clear();
+        for (size_t i = 0; i < from.args.size(); ++i) {
+            const std::string& a = from.args[i];
+            const bool valued = a == "--frames" || a == "--driver";
+            if (a == "--hidden" || a == "--no-prefs" || a == "--gpu-debug" || (valued && i + 1 < from.args.size())) {
+                carried.push_back(a);
+                if (valued)
+                    carried.push_back(from.args[++i]);
+            }
+        }
+        if (from.nextScript)
+            carried.push_back(from.nextScript);  // (its flag added below: the editor's or the launcher's)
+    };
+    carry(config);
+    bool script = config.nextScript != nullptr;  // (the session that ended had one for this)
+    bool fromLauncher = config.launcher;
+    while (code == 0 && nextSessionPending()) {
+        args = takeNextSession();
+        const bool toEditor = std::find(args.begin(), args.end(), "--editor") != args.end();
+        if (script) {
+            args.push_back(toEditor ? "--editor-script" : "--launcher-script");
+            args.push_back(carried.back());
+            carried.pop_back();
+        }
+        args.insert(args.end(), carried.begin(), carried.end());
+        args.insert(args.begin(), falconExe());
+        argv.clear();
+        for (std::string& a : args)
+            argv.push_back(a.data());
+        EngineConfig next;
+        if (!parseEngineArgs(int(argv.size()), argv.data(), next)) {
+            code = 2;
+            break;
+        }
+        FX_INFO("session: falcon%s (%.2f ms after the process started)", [&] {
+            std::string line;
+            for (size_t i = 1; i < args.size(); ++i)
+                line += " " + args[i];
+            return line;
+        }().c_str(), boot::msSinceProcessStart());
+        boot::restart();
+        code = runOne(next, false);
+        carry(next);
+        script = next.nextScript != nullptr;
+        // The editor the launcher opened didn't (its scene didn't cook, say): back to the launcher,
+        // which says so (a test's run fails as it is).
+        if (code != 0 && next.editor && fromLauncher && !next.hidden) {
+            const std::string project = next.projectPath ? next.projectPath : "the project";
+            startNextSession({"--launcher-error", "The editor could not open " + project + " (exit code " + std::to_string(code) + ")"});
+            code = 0;
+        }
+        fromLauncher = next.launcher;
     }
-    const int code = runSession(c);  // (Tracy shuts down after it: tracyLifetime)
-    steam::stop();
+    steam::stop();  // (Tracy shuts down after it: tracyLifetime)
     return code;
 }
 

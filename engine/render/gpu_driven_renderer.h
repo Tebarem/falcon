@@ -137,8 +137,10 @@ public:
     // Live meshes (level meshes, scripts' meshes) in the scene buffer's live arena.
     LiveGeometry& live() { return live_; }
     const LiveGeometry& live() const { return live_; }
-    // The scene's ray tracing BVH (render/ray_tracing/scene_bvh.h).
+    // The scene's ray tracing BVH (render/ray_tracing/scene_bvh.h); its cooked meshes' BLASes
+    // started before init (on the job threads while the scene uploads).
     const SceneBvh& bvh() const { return bvh_; }
+    void beginBvhBuild(const ScenePak& pak) { bvh_.beginBuild(pak); }
     const ProbeGi& probes() const { return probes_; }
     // Layered level meshes (render/surface_layers.h): their masks and records, and an instance's
     // layer (-1: none), which its streamed rows carry (kInstanceLayered, InstanceGpu::skin).

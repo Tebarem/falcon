@@ -36,6 +36,6 @@ $falcon = Join-Path $root "build/$Preset/bin/falcon.exe"
 if (-not (Test-Path $falcon)) { throw "$falcon not found: build first (./build.ps1 -Preset $Preset)" }
 $fpak = Join-Path $root "samples/cooked/$Name.fpak"
 New-Item -ItemType Directory -Force (Split-Path $fpak) | Out-Null
-& $falcon cook $gltf $fpak --force --verify
+& $falcon cook $gltf $fpak --force --verify | Out-Host  # (piped: PowerShell waits for the windowed falcon.exe)
 if ($LASTEXITCODE -ne 0) { throw 'falcon cook failed' }
 Write-Host "Open it: $falcon --editor --scene $fpak"

@@ -1,0 +1,12 @@
+{
+  "format": 1,
+  "name": "Unknown type",
+  "size": 64,
+  "nodes": [
+    {"id": "p1", "type": "perln", "params": {"cells": 4}},
+    {"id": "out", "type": "output"}
+  ],
+  "links": [
+    {"from": "p1", "out": "value", "to": "out", "in": "roughness"}
+  ]
+}

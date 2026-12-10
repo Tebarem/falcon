@@ -106,6 +106,12 @@ void GpuDevice::warmUp([[maybe_unused]] const GpuConfig& config)
 #endif
 }
 
+void GpuDevice::holdDevice(const GpuConfig& config)
+{
+    warmUp(config);
+    warm.finish();
+}
+
 void GpuDevice::beginCreate(const GpuConfig& config)
 {
     config_ = config;
@@ -140,11 +146,16 @@ void GpuDevice::beginCreate(const GpuConfig& config)
     });
 }
 
-bool GpuDevice::attachWindow(SDL_Window* window)
+bool GpuDevice::waitForDevice()
 {
     if (creator_.joinable())
         creator_.join();
-    if (!device_)
+    return device_ != nullptr;
+}
+
+bool GpuDevice::attachWindow(SDL_Window* window)
+{
+    if (!waitForDevice())
         return false;
     driverName_ = SDL_GetGPUDeviceDriver(device_);
     const SDL_GPUShaderFormat formats = SDL_GetGPUShaderFormats(device_);

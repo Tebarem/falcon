@@ -182,6 +182,10 @@ private:
     void sendPreview(const std::string& key, const std::string& png);
     void startPreviews();
     void finishPreviews(bool ok);
+    // Before files move or go: a preview run holds the scene it renders open (its .fpak and .fvt
+    // can't be renamed or deleted on Windows meanwhile). It is stopped; what it finished is kept,
+    // the rest asked for again.
+    void stopPreviews();
     std::unordered_map<std::string, PreviewEntry> index_;
     bool indexLoaded_ = false;
     std::vector<PreviewRequest> queue_, running_;

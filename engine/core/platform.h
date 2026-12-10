@@ -99,6 +99,29 @@ constexpr const char* dotnetRid()
 #endif
 }
 
+// First thing in main: where the program's output goes. falcon.exe on Windows is a windowed
+// program (no console window of its own when started from Explorer): started from a terminal it
+// writes to that terminal; output handed to it (a pipe or file: tests, a cook's error file) is used
+// as it is. `ownConsole` (a dedicated server, which reads commands typed on its input): a console
+// window of its own when its input isn't handed to it. Nothing to do elsewhere.
+void setupStdio(bool ownConsole);
+// A line (with its line end) to the error output, console or not, and the debugger's output:
+// the log's on Windows (main.cpp). SDL's own log output writes only when the parent process has
+// a console, so a child of a windowed parent (the editor's cook, its previews) would lose its log.
+void writeErrorLine(std::string_view utf8);
+
+// Flat rectangles painted into a native window (an HWND) straight away, without the GPU: what a
+// window shows from the moment it appears until its first frame (the launcher's page, as it will
+// look, while the GPU driver starts). Window pixels; colour 0xRRGGBB. Nothing to do elsewhere.
+struct PaintRect {
+    int x, y, w, h;
+    uint32_t rgb;
+};
+void paintWindow(void* nativeWindow, const PaintRect* rects, size_t count);
+// An image painted the same way at the window's top left: width x height pixels, 4 bytes each
+// (B, G, R, unused), rows top to bottom.
+void paintWindowImage(void* nativeWindow, int width, int height, const void* bgra);
+
 // Sets an environment variable for this process and the ones it starts.
 void setEnv(const char* name, const std::string& value);
 // Whether it is set to something.

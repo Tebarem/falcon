@@ -2,7 +2,14 @@
 # from cef-lite, which the others were made on top of) and our GPU timestamp queries
 # (cmake/patches/sdl3-falcon-timestamps.patch; a local patch, not for upstream SDL), as a static
 # library linked into falcon.exe (sdl3-falcon-static.patch: the two extensions' API macros drop
-# dllimport / dllexport under SDL_FALCON_STATIC).
+# dllimport / dllexport under SDL_FALCON_STATIC). sdl3-falcon-descriptor-heaps.patch fixes a D3D12 bug that
+# upstream SDL still has: a draw's descriptors could be written past the end of a GPU descriptor heap (a crash in
+# the driver once Ember's draws bound up to 12 samplers each); room for all of a draw's or dispatch's tables is
+# now reserved before any is written, and every table is bound again after a heap change.
+# sdl3-falcon-fence-refs.patch fixes another (D3D12 and Vulkan): a fence from SubmitGPUCommandBufferAndAcquireFence
+# was the command buffer's own, so releasing it before the GPU signalled it put it back in the pool while it was
+# still in flight; reused, the old signal marked a newer command buffer done and its allocator was reset while it
+# ran (D3D12 error #552, sometimes a hung device). The caller now gets a reference of its own.
 #
 # The pristine submodule is never modified: it is copied into the build tree once,
 # patched there, and re-copied whenever the SDL revision or a patch changes.
@@ -21,14 +28,18 @@ execute_process(
 set(FX_SDL_TIMESTAMPS_PATCH "${CMAKE_SOURCE_DIR}/cmake/patches/sdl3-falcon-timestamps.patch")
 set(FX_SDL_STATIC_PATCH "${CMAKE_SOURCE_DIR}/cmake/patches/sdl3-falcon-static.patch")
 set(FX_SDL_NATIVE_PATCH "${CMAKE_SOURCE_DIR}/cmake/patches/sdl3-falcon-native.patch")
+set(FX_SDL_HEAPS_PATCH "${CMAKE_SOURCE_DIR}/cmake/patches/sdl3-falcon-descriptor-heaps.patch")
+set(FX_SDL_FENCES_PATCH "${CMAKE_SOURCE_DIR}/cmake/patches/sdl3-falcon-fence-refs.patch")
 file(SHA256 "${FX_SDL_PATCH}" fx_sdl_patch_hash)
 file(SHA256 "${FX_SDL_TIMESTAMPS_PATCH}" fx_sdl_timestamps_hash)
 file(SHA256 "${FX_SDL_STATIC_PATCH}" fx_sdl_static_hash)
 file(SHA256 "${FX_SDL_NATIVE_PATCH}" fx_sdl_native_hash)
+file(SHA256 "${FX_SDL_HEAPS_PATCH}" fx_sdl_heaps_hash)
+file(SHA256 "${FX_SDL_FENCES_PATCH}" fx_sdl_fences_hash)
 set(fx_sdl_stamp_expected
-  "${fx_sdl_rev}-${fx_sdl_patch_hash}-${fx_sdl_timestamps_hash}-${fx_sdl_static_hash}-${fx_sdl_native_hash}")
+  "${fx_sdl_rev}-${fx_sdl_patch_hash}-${fx_sdl_timestamps_hash}-${fx_sdl_static_hash}-${fx_sdl_native_hash}-${fx_sdl_heaps_hash}-${fx_sdl_fences_hash}")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${FX_SDL_PATCH}" "${FX_SDL_TIMESTAMPS_PATCH}"
-  "${FX_SDL_STATIC_PATCH}" "${FX_SDL_NATIVE_PATCH}")
+  "${FX_SDL_STATIC_PATCH}" "${FX_SDL_NATIVE_PATCH}" "${FX_SDL_HEAPS_PATCH}" "${FX_SDL_FENCES_PATCH}")
 
 set(fx_sdl_stamp_current "")
 if(EXISTS "${FX_SDL_STAMP}")
@@ -58,7 +69,8 @@ if(NOT fx_sdl_stamp_current STREQUAL fx_sdl_stamp_expected)
     message(FATAL_ERROR "Failed to apply the external-texture SDL patch to ${fx_sdl_rev}")
   endif()
   # The rest go on top (their hunks were made against the external-texture-patched tree).
-  foreach(fx_sdl_local_patch "${FX_SDL_TIMESTAMPS_PATCH}" "${FX_SDL_STATIC_PATCH}" "${FX_SDL_NATIVE_PATCH}")
+  foreach(fx_sdl_local_patch "${FX_SDL_TIMESTAMPS_PATCH}" "${FX_SDL_STATIC_PATCH}" "${FX_SDL_NATIVE_PATCH}"
+          "${FX_SDL_HEAPS_PATCH}" "${FX_SDL_FENCES_PATCH}")
     execute_process(
       COMMAND git apply -p1 --whitespace=nowarn "${fx_sdl_local_patch}"
       WORKING_DIRECTORY "${FX_SDL_ROOT}"

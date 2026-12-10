@@ -44,9 +44,16 @@ public:
     // adapter, the same one again while it is alive, so a device made here on a thread, held
     // until SDL's is made, takes the driver's start (~250 ms) off SDL's two device creations.
     static void warmUp(const GpuConfig& config);
+    // Before this process's device is shut down for another session (startNextSession): a
+    // reference to the D3D12 device held (warmUp's, at once: D3D12 hands back the live one), so it
+    // stays alive and the next session's device is made without the driver's start.
+    static void holdDevice(const GpuConfig& config);
     ~GpuDevice() { shutdown(); }
     // The worker has finished (made the device or failed): attachWindow will not wait.
     bool created() const { return created_.load(std::memory_order_acquire); }
+    // Joins device creation (false: there is none). attachWindow does it too; this lets what
+    // needs only the device start before the window is claimed (the page, UiLayer::beginPage).
+    bool waitForDevice();
     // Joins device creation, then claims the window on the calling (main) thread.
     bool attachWindow(SDL_Window* window);
     void shutdown();

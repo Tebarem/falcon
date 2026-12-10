@@ -28,9 +28,15 @@
 
 #include <SDL3/SDL_gpu.h>
 
+#include <chrono>
 #include <cstdint>
+#include <memory>
 #include <unordered_map>
 #include <vector>
+
+namespace enki {
+class TaskSet;
+}
 
 namespace fx {
 
@@ -58,6 +64,10 @@ public:
         uint32_t instance, mesh;
     };
 
+    ~SceneBvh();
+    // The cooked meshes' BLASes built on the job threads from now (they need only the scene file),
+    // while the scene uploads and the renderer makes its pipelines; init waits for them.
+    void beginBuild(const ScenePak& pak);
     bool init(SDL_GPUDevice* device, const ScenePak& pak);
     void shutdown();
 
@@ -120,6 +130,11 @@ private:
     const std::unordered_map<uint32_t, uint32_t>* deformed_ = nullptr;
     std::vector<ExtraInstance> extra_;
     std::vector<Blas> blas_;  // per mesh
+    struct TaskDelete {
+        void operator()(enki::TaskSet* task) const;
+    };
+    std::unique_ptr<enki::TaskSet, TaskDelete> building_;  // beginBuild's, until init
+    std::chrono::steady_clock::time_point buildStart_;
 
     // TLAS: per record (in leaf order) its instance (slot, or an extra one: kExtraBit | index), the
     // record, its subtree's box in mesh space and in the world.

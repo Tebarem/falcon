@@ -1,0 +1,7 @@
+// The editor the launcher opened in its own process (launcher_open.json): the project's empty scene
+// is up (no terrain yet: editor_project makes one).
+[
+  {"type": "test.wait", "ms": 300},
+  {"type": "test.expect", "terrain": {"exists": false}},
+  {"type": "test.exit"}
+]

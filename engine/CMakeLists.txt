@@ -120,6 +120,8 @@ add_library(falcon_engine STATIC
   app/preview.cpp
   assets/scene_pak.cpp
   assets/material_asset.cpp
+  assets/material_graph.cpp
+  assets/material_graph_cli.cpp
   assets/water_asset.cpp
   assets/sound_asset.cpp
   assets/acoustic_material.cpp
@@ -156,6 +158,7 @@ add_library(falcon_engine STATIC
   editor/launcher.cpp
   editor/anim_editor.cpp
   editor/anim_preview.cpp
+  editor/material_editor.cpp
   editor/asset_browser.cpp
   editor/material_library.cpp
   editor/prefab.cpp

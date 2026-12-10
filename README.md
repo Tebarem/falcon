@@ -82,6 +82,7 @@ SDKs (Steam Audio, Steamworks, FSR, DLSS, MsQuic), presets and tests are in
 | [Steam](docs/steam.md) | Steamworks from C#, publishing |
 | [Level design](docs/level-design.md) | the level tools |
 | [Animation](docs/animation.md) | graphs, IK, rigid node animation |
+| [Procedural materials](docs/materials-procedural.md) | material graphs (.fmatgraph): nodes, export, `falcon matgraph` |
 | [Particles and decals](docs/particles-decals.md) | effects components |
 | [Profiler and freeze reports](docs/debugging.md) | the Profiler tab, freeze reports |
 | [Runtime flags](docs/runtime-flags.md) | every command-line flag |

@@ -84,6 +84,8 @@ struct EngineConfig {
     bool launcher = false;              // the project launcher (falcon.exe with no arguments; --launcher)
     bool relaunch = true;               // --no-relaunch: the launcher / editor only record what they would open (tests)
     const char* launcherScript = nullptr;  // test: launcher page messages to replay (JSON array)
+    const char* launcherError = nullptr;  // --launcher-error: the launcher opens showing it (the editor it opened failed)
+    const char* nextScript = nullptr;   // test: the next session's script (startNextSession: the editor's or launcher's); it must start
     const char* projectPath = nullptr;  // --project <dir>: its startup scene (or --scene, relative to it)
     const char* previewPath = nullptr;  // --preview jobs.json: render asset previews (app/preview.h), then exit
     const char* libraryPath = nullptr;  // --library <dir>: the editor's My Library folder (tests; else the prefs' or Documents/Falcon Library)

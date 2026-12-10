@@ -65,6 +65,7 @@ const char* kindOf(const fs::path& p, bool folder)
     if (ext == ".fprefab") return "prefab";
     if (ext == ".fsound") return "sound";
     if (ext == ".fgraph") return "animgraph";
+    if (ext == ".fmatgraph") return "matgraph";
     if (ext == ".wav" || ext == ".ogg") return "clip";
     if (ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".tga" || ext == ".bmp") return "image";
     if (ext == ".cs") return "script";
@@ -552,6 +553,7 @@ bool AssetBrowser::relocate(const std::string& from, const std::string& to, bool
     const std::string a = resolve(from), b = resolve(to);
     if (a.empty() || b.empty())
         return false;
+    stopPreviews();
     std::error_code ec;
     const bool caseOnly = lower(a) == lower(b);  // Windows: "rock.png" -> "Rock.png" is the same file
     if (fs::exists(toPath(b), ec) && !caseOnly) {
@@ -596,6 +598,7 @@ std::string AssetBrowser::uniqueName(const std::string& folderAbsolute, const st
 
 bool AssetBrowser::remove(const std::vector<std::string>& absolutePaths)
 {
+    stopPreviews();
     if (!recycle_) {  // tests: inside their own folder, outright
         std::error_code ec;
         for (const std::string& p : absolutePaths)
@@ -1293,6 +1296,25 @@ void AssetBrowser::startPreviews()
     }
     ++previewRuns_;
     FX_INFO("editor: rendering %zu preview%s", running_.size(), running_.size() == 1 ? "" : "s");
+}
+
+void AssetBrowser::stopPreviews()
+{
+    if (!previewProcess_)
+        return;
+    stopFalcon(previewProcess_);  // (gone when it returns: its files are closed)
+    previewProcess_ = nullptr;
+    std::error_code ec;
+    std::vector<PreviewRequest> again;
+    for (auto it = running_.begin(); it != running_.end();)
+        if (fs::exists(toPath(previewFile(it->key)), ec)) {
+            ++it;
+        } else {
+            again.push_back(*it);  // (still queued_: asked for once)
+            it = running_.erase(it);
+        }
+    finishPreviews(true);
+    queue_.insert(queue_.begin(), again.begin(), again.end());
 }
 
 void AssetBrowser::finishPreviews(bool ok)

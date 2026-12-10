@@ -344,6 +344,7 @@ void EditorBridge::attachScene(const Init& init)
     skinning_ = init.skinning;
     bones_ = init.bones;
     animEditor_.init(init.animPreview, init.graphs, init.animation, init.pak, init.projectDir ? init.projectDir : "");
+    matEditor_.init(init.projectDir ? init.projectDir : "");
     sceneKey_ = std::filesystem::path(scenePath_).filename().string();
     if (hasProject_) {
         sceneInProject_ = std::filesystem::path(scenePath_).lexically_relative(project_.dir).generic_string();
@@ -496,6 +497,7 @@ void EditorBridge::detachScene()
     skinning_ = nullptr;
     bones_ = nullptr;
     animEditor_.init(nullptr, nullptr, nullptr, nullptr, hasProject_ ? project_.dir : "");
+    matEditor_.init(hasProject_ ? project_.dir : "");
     records_.clear();
     indexOf_.clear();
     indexOfSlot_.clear();
@@ -3043,8 +3045,7 @@ void EditorBridge::switchTo(const std::vector<std::string>& args, bool saveFirst
     }
     if (prefs_)
         persist();
-    if (!startFalcon(args))
-        return notice("Could not start the editor again", "error");
+    startNextSession(args);  // (in this process, after this session ends)
     exitRequested_ = true;
 }
 
@@ -3899,6 +3900,11 @@ void EditorBridge::handle(const Json& m, const CameraState& camera)
     const std::string type = m.getString("type");
     if (type.starts_with("editor.anim.") && animEditor_.handle(type, m, *ui_)) {
         if (animEditor_.takeCreated())
+            assets_.rescanNow();
+        return;
+    }
+    if (type.starts_with("editor.matgraph.") && matEditor_.handle(type, m, *ui_)) {
+        if (matEditor_.takeCreated())
             assets_.rescanNow();
         return;
     }
@@ -6545,11 +6551,23 @@ void EditorBridge::handle(const Json& m, const CameraState& camera)
             SDL_PushEvent(&e);
             return;
         }
-        e.type = SDL_EVENT_MOUSE_MOTION;
-        e.motion.windowID = window;
-        e.motion.x = x;
-        e.motion.y = y;
-        SDL_PushEvent(&e);
+        // "steps": N motion events this frame from the last test.mouse point to this one (a fast
+        // mouse: a 1000 Hz one sends ~16 a frame).
+        const int steps = std::max(1, int(m.getNumber("steps", 1)));
+        const bool from = steps > 1 && testMouse_[0] >= 0.0f;
+        for (int i = 1; i <= steps; ++i) {
+            const float t = from ? float(i) / float(steps) : 1.0f;
+            e = {};
+            e.type = SDL_EVENT_MOUSE_MOTION;
+            e.motion.windowID = window;
+            e.motion.x = from ? testMouse_[0] + (x - testMouse_[0]) * t : x;
+            e.motion.y = from ? testMouse_[1] + (y - testMouse_[1]) * t : y;
+            SDL_PushEvent(&e);
+            if (!from)
+                break;
+        }
+        testMouse_[0] = x;
+        testMouse_[1] = y;
         const std::string action = m.getString("action", "click");
         if (action == "move")
             return;
@@ -8884,6 +8902,7 @@ void EditorBridge::update(const CameraState& camera)
         ui_->send(w.str());
     }
     animEditor_.update(*ui_);
+    matEditor_.update(*ui_);
     assets_.update();
     // Settings, tools, sun and the scene camera are remembered (checked twice a second); the
     // project's own settings go to project.file() (with or without the editor's prefs).

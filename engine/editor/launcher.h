@@ -2,9 +2,9 @@
 
 // The launcher: what falcon.exe shows when started with no arguments. Recently opened projects,
 // New Project (a name and a folder: an empty project with one empty scene), Open Project (a
-// folder picker). Opening one starts the editor on it (falcon.exe --editor --project <dir>,
-// another process: one session per process) and closes the launcher once the editor's window
-// shows ("Opening…" until then; an editor that stops first is an error). A startup scene whose
+// folder picker). Opening one starts the editor on it in this process (the next session,
+// app/process.h: falcon.exe --editor --project <dir>); the launcher's window stays until the
+// editor's shows (an editor that fails to open comes back here with its error). A startup scene whose
 // models changed since it was cooked is cooked here first (on a thread, its progress on the
 // busy overlay; a failure shown as the error).
 //
@@ -48,6 +48,7 @@ public:
         SDL_Window* window = nullptr;
         bool persistent = true;  // the recent list in the user's app data (false: tests)
         bool relaunch = true;    // open = start the editor (false: tests record it)
+        std::string error;       // shown from the start (the editor it opened before failed)
     };
     ~Launcher();
     void init(const Init& init);
@@ -57,6 +58,17 @@ public:
     bool exitRequested() const { return exit_; }
     bool testFailed() const { return testFailed_; }
     std::string takeCaptureRequest() { return std::exchange(capture_, std::string()); }
+
+    // The picture of the launcher a start shows at once, until its page's first frame (the GPU
+    // driver's start takes ~300 ms): the page as it last settled, saved in the user's local app
+    // data once a run. paintSnapshot paints the saved one into a new window if it is the window's
+    // size in pixels (false: none, or another size).
+    static bool paintSnapshot(SDL_Window* window);
+    // Whether this frame's picture is the one to save: once, the page up for a moment with
+    // nothing busy and no error, the pointer off it (its hover look) unless it stays on; then
+    // saveSnapshot with the frame's pixels (4 bytes each; RGBA unless bgra).
+    bool snapshotDue() const;
+    void saveSnapshot(const std::vector<uint8_t>& pixels, uint32_t width, uint32_t height, bool bgra);
 
 private:
     void handle(const Json& m);
@@ -73,6 +85,7 @@ private:
     std::unique_ptr<RecentProjects> recent_;
     std::string defaultLocation_, error_;
     bool connected_ = false, exit_ = false, testFailed_ = false;
+    bool persistent_ = true, snapshotSaved_ = false;
     uint64_t connectedNs_ = 0;
     std::string opened_;  // --no-relaunch: what would have been opened
     uint32_t opens_ = 0;  // and how many times
@@ -89,9 +102,9 @@ private:
     std::mutex cookMutex_;
     CookProgress cookProgress_;
     std::string busyText_;
-    // The editor started on a project: the launcher stays (busy) until its window shows.
-    void* opening_ = nullptr;
-    uint64_t openingNs_ = 0;
+    // The editor on a project: the next session (startNextSession), as this one ends.
+    bool opening_ = false;
+    uint64_t openingFrame_ = 0, openingNs_ = 0;  // (the page's frame count then, and when)
 
     // Folder picker answers (on SDL's thread), handed to the main thread.
     std::mutex pickedMutex_;

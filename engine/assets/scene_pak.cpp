@@ -525,8 +525,11 @@ bool ScenePak::upload(SDL_GPUDevice* device)
         auto* triangles = reinterpret_cast<uint32_t*>(mapped + offsets[uint32_t(S::ClusterTriangles)] +
                                                       h.sections[uint32_t(S::ClusterTriangles)].size);
         const uint32_t firstTriangle = h.sections[uint32_t(S::ClusterTriangles)].count;
+        // (one patch's made here, then copied to each: the mapped buffer is write-combined, and
+        // reading it back is uncached, ~100 ms for a 16k-patch terrain)
+        uint32_t patch[kPatchTriangles];
         uint32_t t = 0;
-        auto tri = [&](uint32_t a, uint32_t b, uint32_t c) { triangles[t++] = a | b << 8 | c << 16; };
+        auto tri = [&](uint32_t a, uint32_t b, uint32_t c) { patch[t++] = a | b << 8 | c << 16; };
         for (uint32_t j = 0; j < 8; ++j)
             for (uint32_t i = 0; i < 8; ++i) {
                 const uint32_t v00 = j * 9 + i, v10 = v00 + 1, v01 = v00 + 9, v11 = v00 + 10;
@@ -538,8 +541,8 @@ bool ScenePak::upload(SDL_GPUDevice* device)
                     tri(v10, v01, v11);
                 }
             }
-        for (uint32_t i = 1; i < p; ++i)
-            std::memcpy(triangles + i * kPatchTriangles, triangles, kPatchTriangles * 4);
+        for (uint32_t i = 0; i < p; ++i)
+            std::memcpy(triangles + i * kPatchTriangles, patch, sizeof(patch));
         auto* clusters = reinterpret_cast<fpak::ClusterGpu*>(mapped + offsets[uint32_t(S::Clusters)] +
                                                              h.sections[uint32_t(S::Clusters)].size);
         for (uint32_t i = 0; i < p; ++i) {

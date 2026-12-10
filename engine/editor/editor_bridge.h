@@ -77,6 +77,7 @@
 #include "core/math.h"
 #include "scene/fly_camera.h"
 #include "editor/anim_editor.h"
+#include "editor/material_editor.h"
 #include "editor/asset_browser.h"
 #include "editor/entity_marker.h"
 #include "editor/prefab.h"
@@ -688,6 +689,7 @@ private:
     const SkinningSystem* skinning_ = nullptr;
     BoneEntities* bones_ = nullptr;
     AnimEditor animEditor_;  // editor.anim.*: the Animator tab
+    MaterialEditor matEditor_;  // editor.matgraph.*: the Material tab
     // An entity's Animator (or none) onto the characters of its subtree.
     void bindAnimator(uint32_t index);
     bool moveIkToGraph(AnimatorEdit& a, std::string& error);  // its own IK into its graph (editor.animator.set moveIk)
@@ -928,6 +930,7 @@ private:
     bool scriptWaitGi_ = false;  // until the GI probes all sleep
     uint32_t scriptWaitProbe_ = 0;  // frames left for the page to answer a test.probe (the script holds)
     bool scriptLockstep_ = true;    // while a script runs, the page keeps up with each frame (test.lockstep)
+    float testMouse_[2] = {-1.0f, -1.0f};  // where the last test.mouse put the pointer (window coordinates)
     uint64_t scriptWaitUntilNs_ = 0;
     uint64_t connectedNs_ = 0;
     uint32_t steps_ = 0;

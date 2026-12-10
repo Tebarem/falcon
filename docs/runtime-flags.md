@@ -15,8 +15,9 @@
 | `--scene file.fpak` | load a cooked scene; with `--project`, relative to the project (without either, a bring-up triangle runs) |
 | `--project dir` | open a project (its folder or `project.falcon`) on its startup scene, or on `--scene`; a missing scene file is cooked empty |
 | `--launcher` | the project launcher (also what no arguments at all opens) |
-| `--no-relaunch` | test: the launcher and the editor log the `falcon.exe` they would start instead of starting it |
+| `--no-relaunch` | test: the launcher and the editor log the session they would start (the editor on a project, the launcher) instead of starting it |
 | `--launcher-script file.json` | test: replay launcher page messages (`runtime/tests/launcher_*.json`) |
+| `--next-script file.json` | test: the script of the next session in this process (the launcher opening the editor, the editor going back to the launcher run in the same process); `--hidden`, `--no-prefs`, `--gpu-debug`, `--driver` and `--frames` carry on to it. Fails when no next session starts |
 | `--preview jobs.json` | render asset previews (meshes of a scene, or a scene) to PNGs, then exit; the editor runs it in the background (`engine/app/preview.h` has the format) |
 | `--debug-view N` | force a view: 0 lit, 1 clusters, 2 normals, 3 instances, 4 triangles, 5 LOD, 6 pass, 7 HiZ, 8 VT mip, 9 albedo, 10 lights, 11 shadow, 12 indirect light, 13 reflections, 14 ray traced (camera rays through the BVH, coloured as 4), 15 probes (the probe GI's finest grid as spheres) |
 | `--lod-pixels P` | LOD error threshold in pixels (default 1; 0 = full detail) |
@@ -71,7 +72,7 @@
 | `--net-sim latency,jitter,loss[,duplicate[,kbps]]` | simulate network conditions on every transport |
 | `--net-clients N` | the host starts N client processes of this game (hidden) and fails with them |
 | `--net-child` | (given to those client processes) the run ends when the host goes |
-| `--server` | a dedicated server: no window, GPU, browser or audio device; hosts on 27015 (or `--host`); console commands on standard input |
+| `--server` | a dedicated server: no window, GPU, browser or audio device; hosts on 27015 (or `--host`); console commands on standard input (on Windows, in a console window of its own unless its input is redirected: falcon.exe is a windowed program) |
 | `--max-players N` | the host refuses clients beyond N |
 | `--net-transport quic\|steam\|steamip` | what a host listens with (default QUIC) |
 | `--net-mode authoritative\|rollback` | how a session simulates: the host's simulation, or everyone simulating the whole world from inputs (clients get it too) |

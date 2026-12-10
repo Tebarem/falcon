@@ -36,12 +36,12 @@ const Assets = (() => {
   const KIND_LABEL = {
     folder: 'Folder', scene: 'Scene', model: 'Model', material: 'Material', prefab: 'Prefab', image: 'Image',
     script: 'Script', data: 'Data', json: 'JSON', project: 'Project', file: 'File', mesh: 'Mesh', sound: 'Sound', clip: 'Audio Clip',
-    animgraph: 'Animation Graph',
+    animgraph: 'Animation Graph', matgraph: 'Material Graph',
   };
   const KIND_ICON = {
     folder: 'folder', scene: 'scene', model: 'model', material: 'material', prefab: 'prefab', image: 'image',
     script: 'file', data: 'data', json: 'file', project: 'file', file: 'file', sound: 'audio', clip: 'wave',
-    animgraph: 'character',
+    animgraph: 'character', matgraph: 'matgraph',
   };
   const SHAPE_ICONS = new Set(['cube', 'sphere', 'capsule', 'cylinder', 'plane', 'quad', 'cone']);
   const KINDS = [['scene', 'Scenes'], ['model', 'Models'], ['material', 'Materials'], ['prefab', 'Prefabs'], ['image', 'Images'], ['sound', 'Sounds']];
@@ -334,6 +334,12 @@ const Assets = (() => {
     const folder = currentFolder();
     h.send('editor.anim.graph.create', { folder: folder === 'Assets' || folder.startsWith('Assets/') ? folder : 'Assets', model });
   }
+  // A new .fmatgraph in the folder (the same folder rule as newGraph), opened in the Material tab.
+  function newMatGraph() {
+    if (!S.project) return h.setStatus('Material graphs are made in a project', 'warning');
+    const folder = currentFolder();
+    h.send('editor.matgraph.create', { folder: folder === 'Assets' || folder.startsWith('Assets/') ? folder : 'Assets' });
+  }
   // A new .fsound (its variations: the clips selected, if any).
   function newSound() {
     if (!S.project) return h.setStatus('Sounds are made in a project', 'warning');
@@ -389,6 +395,7 @@ const Assets = (() => {
     if (e.kind === 'model') return navigate({ type: 'model', path: e.path });
     if (e.kind === 'mesh') return place(e);
     if (e.kind === 'animgraph') return Animator.open(e.path);
+    if (e.kind === 'matgraph') return MaterialGraph.open(e.path);
     inspect(e.key);
   }
   // A library item used in the project: copied into it first (Assets/Falcon/..., Assets/Library/...;
@@ -849,6 +856,7 @@ const Assets = (() => {
       { label: 'Material', icon: 'material', action: newMaterial, disabled: !S.project && !writableFolder(currentFolder()) },
       { label: 'Sound', icon: 'audio', action: newSound, disabled: !S.project },
       { label: 'Animation Graph', icon: 'character', action: () => newGraph(''), disabled: !S.project },
+      { label: 'Material Graph', icon: 'matgraph', action: newMatGraph, disabled: !S.project },
       { label: 'Prefab (from the selection)', icon: 'prefab', disabled: !S.project || !h.getState().selectedEntity,
         action: () => h.send('editor.prefab.create', { id: h.getState().selectedEntity, folder: currentFolder() }) },
     ];

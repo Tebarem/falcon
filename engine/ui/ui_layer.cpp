@@ -424,11 +424,7 @@ bool UiLayer::attach(const GpuDevice& gpu)
     if (!started_)
         return false;
     FX_ZONE_CAT("UiLayer::attach", UI);
-    device_ = gpu.get();
-    updateScale();
-    pageScale_ = displayScale_;
-    pageWidth_ = uint32_t(std::max(1l, std::lround(float(width_) / pageScale_)));
-    pageHeight_ = uint32_t(std::max(1l, std::lround(float(height_) / pageScale_)));
+    beginPage(gpu.get());  // (when it has not been)
 
     // The composite: the page's texture blended (premultiplied) over the frame.
     SDL_GPUShader* vs = gpu.createShader(shaders::ui_composite_vs_main);
@@ -464,6 +460,19 @@ bool UiLayer::attach(const GpuDevice& gpu)
         shutdown();
         return false;
     }
+    attached_ = true;
+    return true;
+}
+
+void UiLayer::beginPage(SDL_GPUDevice* device)
+{
+    if (!started_ || device_)
+        return;
+    device_ = device;
+    updateScale();
+    pageScale_ = displayScale_;
+    pageWidth_ = uint32_t(std::max(1l, std::lround(float(width_) / pageScale_)));
+    pageHeight_ = uint32_t(std::max(1l, std::lround(float(height_) / pageScale_)));
     // The page updates at the display's rate (input and messages bring an update sooner).
     const SDL_DisplayMode* mode = SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(window_));
     const float hz = mode && mode->refresh_rate > 0.0f ? std::clamp(mode->refresh_rate, 30.0f, 240.0f) : 60.0f;
@@ -479,14 +488,15 @@ bool UiLayer::attach(const GpuDevice& gpu)
         ++queuedSeq_;
     }
     wake_.notify_all();
-    attached_ = true;
-    return true;
 }
 
 void UiLayer::shutdown()
 {
     bundleWatch_.watch({});
     setTextInput(false);
+    if (chrome_ && window_)  // (the window may outlive this: the next session's appears first)
+        SDL_SetWindowHitTest(window_, nullptr, nullptr);
+    chrome_ = false;
     // The UI thread ends after the update in progress (it destroys the page and the runtime).
     if (uiThread_.joinable()) {
         {
@@ -643,9 +653,20 @@ void UiLayer::setEdgeCursor(SDL_HitTestResult edge)
 
 void UiLayer::forwardInput(PageInput input)
 {
+    // A move replaces the move still waiting right before it (as browsers send one mousemove a
+    // frame). Each move makes the page hit-test, which lays it out again after what the last
+    // move's handlers changed (a drag: ~15 ms for the editor), and a fast mouse sends ~16 a
+    // frame: unmerged, the queue grew faster than the page took it in (seconds behind). Presses,
+    // keys and leaves keep their order and are never merged; movementX/Y still add up (Ember
+    // takes them from the last position it saw).
+    const auto isMove = [](const PageInput& in) { return !in.leave && in.event.type == SDL_EVENT_MOUSE_MOTION; };
     {
         std::lock_guard lock(queueMutex_);
-        input_.push_back(std::move(input));
+        if (isMove(input) && !input_.empty() && isMove(input_.back()) &&
+            input_.back().event.motion.which == input.event.motion.which)
+            input_.back() = std::move(input);
+        else
+            input_.push_back(std::move(input));
         work_ = true;
         ++queuedSeq_;
     }

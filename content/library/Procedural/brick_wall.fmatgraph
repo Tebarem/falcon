@@ -1,0 +1,41 @@
+{
+  "format": 1,
+  "name": "Brick Wall",
+  "size": 1024,
+  "seed": 7,
+  "nodes": [
+    {"id": "bricks", "type": "bricks", "at": [0, 0],
+     "params": {"columns": 4, "rows": 8, "mortar": 0.06, "offset": 0.5, "variation": 0.25, "mortarValue": 0.18}},
+    {"id": "brick_colour", "type": "ramp", "at": [260, 0],
+     "params": {"stops": [[0, 0.45, 0.12, 0.07], [0.5, 0.62, 0.22, 0.12], [1, 0.72, 0.3, 0.18]]}},
+    {"id": "grain", "type": "fbm", "at": [0, 260], "params": {"cells": 16, "octaves": 5, "gain": 0.5}},
+    {"id": "tinted", "type": "blend", "at": [520, 0], "params": {"mode": "multiply", "opacity": 0.6}},
+    {"id": "mortar", "type": "uniform", "at": [520, 260], "params": {"color": [0.55, 0.53, 0.5, 1]}},
+    {"id": "mortared", "type": "mix", "at": [780, 0]},
+    {"id": "hblur", "type": "blur", "at": [260, 260], "params": {"radius": 2}},
+    {"id": "normal", "type": "normal_from_height", "at": [520, 520], "params": {"strength": 1.5}},
+    {"id": "occl", "type": "ambient_occlusion", "at": [780, 520], "params": {"radius": 0.04, "strength": 1.5}},
+    {"id": "rough_a", "type": "math", "at": [260, 520], "params": {"op": "multiply", "b": 0.2}},
+    {"id": "rough_b", "type": "math", "at": [520, 780], "params": {"op": "add", "b": 0.75}},
+    {"id": "out", "type": "output", "at": [1040, 0]}
+  ],
+  "links": [
+    {"from": "bricks", "out": "value", "to": "brick_colour", "in": "in"},
+    {"from": "brick_colour", "out": "color", "to": "tinted", "in": "a"},
+    {"from": "grain", "out": "value", "to": "tinted", "in": "b"},
+    {"from": "tinted", "out": "out", "to": "mortared", "in": "b"},
+    {"from": "mortar", "out": "color", "to": "mortared", "in": "a"},
+    {"from": "bricks", "out": "mask", "to": "mortared", "in": "t"},
+    {"from": "bricks", "out": "value", "to": "hblur", "in": "in"},
+    {"from": "hblur", "out": "out", "to": "normal", "in": "height"},
+    {"from": "hblur", "out": "out", "to": "occl", "in": "height"},
+    {"from": "grain", "out": "value", "to": "rough_a", "in": "a"},
+    {"from": "rough_a", "out": "value", "to": "rough_b", "in": "a"},
+    {"from": "mortared", "out": "out", "to": "out", "in": "baseColor"},
+    {"from": "normal", "out": "normal", "to": "out", "in": "normal"},
+    {"from": "rough_b", "out": "value", "to": "out", "in": "roughness"},
+    {"from": "occl", "out": "value", "to": "out", "in": "occlusion"},
+    {"from": "hblur", "out": "out", "to": "out", "in": "height"}
+  ],
+  "material": {"metallic": 0, "roughness": 1, "alpha": "opaque", "size": [1, 0.5]}
+}

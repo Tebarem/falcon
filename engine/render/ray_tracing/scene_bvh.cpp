@@ -82,22 +82,39 @@ void transform(const float world[3][4], const float p[3], float out[3])
 
 }  // namespace
 
+void SceneBvh::TaskDelete::operator()(enki::TaskSet* task) const { delete task; }
+
+SceneBvh::~SceneBvh()
+{
+    if (building_)
+        jobs::scheduler().WaitforTask(building_.get());
+}
+
+void SceneBvh::beginBuild(const ScenePak& pak)
+{
+    if (building_)
+        return;
+    blas_.assign(pak.meshes().size(), Blas{});
+    buildStart_ = Clock::now();
+    const uint32_t cooked = std::min<uint32_t>(pak.cookedMeshCount(), uint32_t(blas_.size()));
+    building_.reset(new enki::TaskSet(cooked, [this, &pak](enki::TaskSetPartition range, uint32_t) {
+        FX_ZONE_CAT("BLAS build", Rendering);
+        for (uint32_t m = range.start; m < range.end; ++m)
+            buildBlas(blas_[m], cookedTriangles(pak, m));
+    }));
+    jobs::scheduler().AddTaskSetToPipe(building_.get());
+}
+
 bool SceneBvh::init(SDL_GPUDevice* device, const ScenePak& pak)
 {
     FX_ZONE_CAT("SceneBvh::init", Rendering);
     device_ = device;
     pak_ = &pak;
-    blas_.assign(pak.meshes().size(), Blas{});
-    const auto t0 = Clock::now();
-    const uint32_t cooked = std::min<uint32_t>(pak.cookedMeshCount(), uint32_t(blas_.size()));
-    enki::TaskSet task(cooked, [&](enki::TaskSetPartition range, uint32_t) {
-        FX_ZONE_CAT("BLAS build", Rendering);
-        for (uint32_t m = range.start; m < range.end; ++m)
-            buildBlas(blas_[m], cookedTriangles(pak, m));
-    });
-    jobs::scheduler().AddTaskSetToPipe(&task);
-    jobs::scheduler().WaitforTask(&task);
-    stats_.loadBuildMs = msSince(t0);
+    beginBuild(pak);  // (when the renderer didn't start it sooner)
+    jobs::scheduler().WaitforTask(building_.get());
+    building_.reset();
+    blas_.resize(pak.meshes().size());  // (meshes added since: built as they are written)
+    stats_.loadBuildMs = msSince(buildStart_);  // (since it began: mostly beside other work)
     for (const Blas& b : blas_)
         if (!b.triangles.empty()) {
             ++stats_.meshes;
@@ -126,6 +143,10 @@ bool SceneBvh::init(SDL_GPUDevice* device, const ScenePak& pak)
 
 void SceneBvh::shutdown()
 {
+    if (building_) {
+        jobs::scheduler().WaitforTask(building_.get());
+        building_.reset();
+    }
     if (!device_)
         return;
     gpumem::releaseBuffer(device_, buffer_);

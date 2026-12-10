@@ -1,29 +1,121 @@
 #include "editor/launcher.h"
 
 #include "app/process.h"
+#include "core/boot.h"
 #include "core/log.h"
+#include "core/platform.h"
 #include "ui/ui_layer.h"
 
 #include <SDL3/SDL.h>
 
 #include <algorithm>
 #include <array>
+#include <cstdio>
+#include <cstring>
 #include <filesystem>
 
 namespace fx {
 
 namespace fs = std::filesystem;
 
-Launcher::~Launcher() { releaseFalcon(opening_); }
+Launcher::~Launcher() = default;
 
 void Launcher::init(const Init& init)
 {
     ui_ = init.ui;
     window_ = init.window;
     relaunch_ = init.relaunch;
+    persistent_ = init.persistent;
+    error_ = init.error;
     recent_ = std::make_unique<RecentProjects>(init.persistent);
     if (const char* docs = SDL_GetUserFolder(SDL_FOLDER_DOCUMENTS))
         defaultLocation_ = (fs::path(docs) / "Falcon Projects").lexically_normal().generic_string();
+}
+
+namespace {
+
+// launcher-snapshot.bin: this header, then width x height BGRx pixels, rows top to bottom.
+struct SnapshotHeader {
+    char magic[8] = {'F', 'X', 'L', 'S', 'N', 'A', 'P', '1'};
+    uint32_t width = 0, height = 0;
+};
+
+fs::path snapshotPath()
+{
+    const fs::path dir = platform::localCacheDir();
+    return dir.empty() ? fs::path() : dir / "launcher-snapshot.bin";
+}
+
+}  // namespace
+
+bool Launcher::paintSnapshot(SDL_Window* window)
+{
+    void* hwnd = SDL_GetPointerProperty(SDL_GetWindowProperties(window), SDL_PROP_WINDOW_WIN32_HWND_POINTER, nullptr);
+    int w = 0, h = 0;
+    const fs::path path = snapshotPath();
+    if (!hwnd || path.empty() || !SDL_GetWindowSizeInPixels(window, &w, &h))
+        return false;
+    FILE* f = nullptr;
+#if defined(_WIN32)
+    _wfopen_s(&f, path.c_str(), L"rb");
+#else
+    f = std::fopen(path.c_str(), "rb");
+#endif
+    if (!f)
+        return false;
+    SnapshotHeader header, expected;
+    std::vector<uint8_t> pixels;
+    bool ok = std::fread(&header, sizeof(header), 1, f) == 1 && std::memcmp(header.magic, expected.magic, sizeof(header.magic)) == 0 &&
+              int(header.width) == w && int(header.height) == h;
+    if (ok) {
+        pixels.resize(size_t(w) * size_t(h) * 4);
+        ok = std::fread(pixels.data(), 1, pixels.size(), f) == pixels.size();
+    }
+    std::fclose(f);
+    if (ok)
+        platform::paintWindowImage(hwnd, w, h, pixels.data());
+    return ok;
+}
+
+bool Launcher::snapshotDue() const
+{
+    if (!persistent_ || snapshotSaved_ || !connected_ || busy() || !error_.empty() ||
+        (SDL_GetWindowFlags(window_) & (SDL_WINDOW_MINIMIZED | SDL_WINDOW_HIDDEN | SDL_WINDOW_OCCLUDED)))
+        return false;
+    const uint64_t up = SDL_GetTicksNS() - connectedNs_;
+    return up > 1'500'000'000ull || (up > 400'000'000ull && SDL_GetMouseFocus() != window_);
+}
+
+void Launcher::saveSnapshot(const std::vector<uint8_t>& pixels, uint32_t width, uint32_t height, bool bgra)
+{
+    snapshotSaved_ = true;
+    const fs::path path = snapshotPath();
+    if (path.empty() || pixels.size() != size_t(width) * height * 4)
+        return;
+    std::vector<uint8_t> bgrx = pixels;
+    if (!bgra)
+        for (size_t i = 0; i < bgrx.size(); i += 4)
+            std::swap(bgrx[i], bgrx[i + 2]);
+    std::error_code ec;
+    fs::create_directories(path.parent_path(), ec);
+    fs::path temp = path;
+    temp += ".tmp";
+    FILE* f = nullptr;
+#if defined(_WIN32)
+    _wfopen_s(&f, temp.c_str(), L"wb");
+#else
+    f = std::fopen(temp.c_str(), "wb");
+#endif
+    if (!f)
+        return;
+    SnapshotHeader header;
+    header.width = width;
+    header.height = height;
+    const bool ok = std::fwrite(&header, sizeof(header), 1, f) == 1 && std::fwrite(bgrx.data(), 1, bgrx.size(), f) == bgrx.size();
+    if (std::fclose(f) == 0 && ok)
+        fs::rename(temp, path, ec);
+    if (!ok || ec)
+        fs::remove(temp, ec);
 }
 
 bool Launcher::loadScript(const char* path)
@@ -114,9 +206,11 @@ void Launcher::opened(const Project& p)
         sendState();
         return;
     }
-    FX_INFO("launcher: opening %s", p.dir.c_str());
-    if (!(opening_ = startFalconTracked({"--editor", "--project", p.dir})))
-        return fail("Could not start the editor");
+    // The editor: the next session in this process (its window replaces this one as it appears).
+    FX_INFO("launcher: opening %s (%.2f ms after the process started)", p.dir.c_str(), boot::msSinceProcessStart());
+    startNextSession({"--editor", "--project", p.dir});
+    opening_ = true;
+    openingFrame_ = ui_->stats().frames;
     openingNs_ = SDL_GetTicksNS();
     busyText_ = "Opening " + p.name + "…";
     sendState();
@@ -349,20 +443,10 @@ void Launcher::update()
             sendState();
         }
     }
-    // The editor's window up (or a while gone by: it may be cooking first): the launcher goes.
-    if (opening_) {
-        int code = 0;
-        if (falconFinished(opening_, code)) {
-            opening_ = nullptr;
-            if (code != 0)
-                fail("The editor stopped (exit code " + std::to_string(code) + ")");
-            else
-                exit_ = true;
-            sendState();
-        } else if (processShowsWindow(opening_) || SDL_GetTicksNS() - openingNs_ > 30'000'000'000ull) {
-            exit_ = true;
-        }
-    }
+    // Opening the editor: this session ends once the page has drawn "Opening X…" (its window stays
+    // on screen, showing that, until the editor's appears).
+    if (opening_ && (ui_->stats().frames > openingFrame_ + 1 || SDL_GetTicksNS() - openingNs_ > 150'000'000ull))
+        exit_ = true;
     // Test script: a step per frame once the page is up (and between waits).
     if (scriptWait_ > 0 || SDL_GetTicksNS() < scriptWaitUntilNs_) {
         if (scriptWait_ > 0)

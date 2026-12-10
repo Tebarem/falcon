@@ -1,0 +1,19 @@
+// The Material tab after a restart (editor_matgraph's project): the saved brick_wall.fmatgraph opens
+// as saved (12 nodes, 16 links, clean), and the graph created there opens with its three nodes.
+[
+  {"type": "test.wait", "frames": 20, "ms": 800},
+  {"type": "editor.matgraph.open", "path": "Assets/brick_wall.fmatgraph"},
+  {"type": "test.wait", "frames": 20, "ms": 600},
+  {"type": "test.probe"},
+  {"type": "test.wait", "frames": 3, "ms": 100},
+  {"type": "test.expect", "probe": {"matgraphShown": true, "matgraphPath": "Assets/brick_wall.fmatgraph", "matgraphNodes": 12,
+                                    "matgraphLinks": 16, "matgraphErrors": 0, "matgraphDirty": false}},
+  {"type": "editor.matgraph.open", "path": "Assets/New Material Graph.fmatgraph"},
+  {"type": "test.wait", "frames": 20, "ms": 600},
+  {"type": "test.probe"},
+  {"type": "test.wait", "frames": 3, "ms": 100},
+  {"type": "test.expect", "probe": {"matgraphPath": "Assets/New Material Graph.fmatgraph", "matgraphNodes": 3, "matgraphErrors": 0,
+                                    "matgraphDirty": false}},
+  {"type": "editor.matgraph.close"},
+  {"type": "test.exit"}
+]

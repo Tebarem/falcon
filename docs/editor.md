@@ -613,3 +613,31 @@ own device, linked into falcon.exe.
   - The composite is one full-screen triangle a frame.
   - The editor test pings the page (`test.ping` and `editor.pong`), so a dead page fails the
     run.
+
+## Material graph tab
+
+The **Material** tab (beside Scene, Game and Animator) edits a procedural material graph, a
+`.fmatgraph` file (`docs/materials-procedural.md`), the way Material Maker does: a node canvas,
+a preview of the output maps and an export.
+
+- **Open:** double-click a `.fmatgraph` in the Assets panel, or **New Material Graph** in its
+  create menu (a Perlin noise, a colour ramp and the output, saved in the folder you chose).
+- **Canvas:** nodes with typed ports, a thumbnail on each, and the parameters edited on the node
+  (sliders, a checkbox, a choice, a colour, a colour ramp's stops). Pan with the middle button or
+  Space, zoom with the wheel. Drag from an output port to an input port; an input takes one link.
+  A node with an error (an unlinked required input, a parameter out of range) shows a badge, and
+  its message is the tooltip. Add nodes from the palette (grouped by category, with a search box).
+- **Preview:** the output node's maps (base colour, normal, roughness, metallic, height, and the
+  others that are connected). An unconnected map is the material's factor, and says so.
+  Evaluation runs on a worker thread, so the editor stays responsive; an edit that has been
+  overtaken drops its pictures.
+- **Edit:** Ctrl+Z and Ctrl+Y (or Ctrl+Shift+Z) undo and redo. The dirty marker shows unsaved
+  edits. Ctrl+S saves the graph into the project.
+- **Export:** writes the maps (`<name>_baseColor.png`, `_normal.png`, `_metallicRoughness.png`,
+  `_occlusion.png`, `_height.png`, `_emissive.png`) and `<name>.fmat` next to the graph, or into a
+  project folder, at the size you choose. The asset list then shows them.
+
+The engine side is `engine/editor/material_editor.h` (its header comment is the `editor.matgraph.*`
+protocol); the page is `ui/editor/materialgraph.js`. The tests are `editor_matgraph` and
+`editor_matgraph_reload` in `runtime/CMakeLists.txt`: they open the sample `brick_wall`, edit it,
+check the errors and the undo, save, export and create a graph in a project of their own.

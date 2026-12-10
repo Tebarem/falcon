@@ -201,16 +201,18 @@ function showTab(dock, tab) {
   root.querySelectorAll('.tab').forEach(t => t.classList.toggle('active', t.dataset.tab === tab));
   root.querySelectorAll('.dock-body').forEach(b => { b.hidden = b.dataset.body !== tab; });
   if (root.dataset.dock === 'scene') {
-    const game = tab === 'game', animator = tab === 'animator';
-    $('#scene-toolbar').hidden = game || animator;
+    const game = tab === 'game', animator = tab === 'animator', material = tab === 'material';
+    $('#scene-toolbar').hidden = game || animator || material;
     $('#game-toolbar').hidden = !game;
-    viewport.hidden = animator;
+    viewport.hidden = animator || material;
     $('#animator').hidden = !animator;
     Animator.shown(animator);
+    $('#matgraph').hidden = !material;
+    MaterialGraph.shown(material);
     $('#tools-overlay').hidden = game;
     $('#stats-overlay').hidden = !(game && ui.showStats);
     $('#game-hud').classList.toggle('beside-tools', !game);
-    if (!animator && state.tools.gameView !== game) sendTools({ gameView: game });
+    if (!animator && !material && state.tools.gameView !== game) sendTools({ gameView: game });
     reportLayout();
   }
   if (root.dataset.dock === 'bottom') {
@@ -218,7 +220,7 @@ function showTab(dock, tab) {
     NetworkPanel.shown(tab === 'network');
     Assets.shown(tab === 'project');
   }
-  if (tab !== 'animator') store.set('tab.' + root.dataset.dock, tab);  // (the Animator opens with a graph)
+  if (tab !== 'animator' && tab !== 'material') store.set('tab.' + root.dataset.dock, tab);  // (the Animator and the Material tab open with a graph)
 }
 $$('.dock').forEach(dock => {
   dock.querySelectorAll('.tab').forEach(t => t.addEventListener('click', () => showTab(dock, t.dataset.tab)));
@@ -232,6 +234,8 @@ function restoreTabs() {
 
 let hoveredDock = null;
 document.addEventListener('mousemove', e => { hoveredDock = e.target.closest ? e.target.closest('.dock') : null; }, true);
+let mouseMoves = 0;  // (tests: the host sends at most one move per page update, however fast the mouse)
+document.addEventListener('mousemove', () => { mouseMoves++; }, true);
 function toggleMaximize(dock = hoveredDock || $('#dock-scene')) {
   const on = !dock.classList.contains('maximized');
   $$('.dock.maximized').forEach(d => d.classList.remove('maximized'));
@@ -554,7 +558,7 @@ const cmd = {
       'A library\'s code is built into the game and runs with full access to your computer, as your own scripts are. Only add libraries from people you trust.'),
     ...(source === 'git' ? [url, ref] : [])], [{ label: 'Cancel', action: () => cmd.libraries() }, { label: 'Add', primary: true, action: add }]);
   },
-  save: () => Animator.active() ? Animator.save() : send('editor.scene.save'),  // (the Animator's graph while it is open)
+  save: () => Animator.active() ? Animator.save() : MaterialGraph.active() ? MaterialGraph.save() : send('editor.scene.save'),  // (the graph while its tab is open)
   newScene: (folder = 'Scenes') => {
     const name = el('input', { class: 'field', value: 'New Scene', spellcheck: 'false' });
     const create = () => withSaveChoice(save => send('editor.project.newScene', { name: name.value.trim(), folder, save }));
@@ -567,11 +571,12 @@ const cmd = {
   openScene: scene => withSaveChoice(save => send('editor.project.openScene', { scene, save })),
   openLauncher: () => withSaveChoice(save => send('editor.project.openLauncher', { save })),
   reload: () => send('editor.scene.reload'),
-  undo: () => Animator.active() ? Animator.undo() : send('editor.undo'),  // (the Animator's graph while it is open)
-  redo: () => Animator.active() ? Animator.redo() : send('editor.redo'),
+  undo: () => Animator.active() ? Animator.undo() : MaterialGraph.active() ? MaterialGraph.undo() : send('editor.undo'),  // (the graph while its tab is open)
+  redo: () => Animator.active() ? Animator.redo() : MaterialGraph.active() ? MaterialGraph.redo() : send('editor.redo'),
   // (Several selected: no id, so the engine takes every one of them, one undo step.)
   duplicate: () => { if (state.selectedEntity) send('editor.entity.duplicate', manySelected() ? {} : { id: state.selectedEntity }); },
   remove: () => {
+    if (MaterialGraph.active()) return;  // (Delete in the Material tab: its nodes, not the scene's entities)
     if (state.selectedEntity) send('editor.entity.delete', manySelected() ? {} : { id: state.selectedEntity });
     else if (state.terrain?.scatter?.picked) send('editor.terrain.scatter.exclude');
   },
@@ -1013,10 +1018,16 @@ function rebuildRows() {
   renderTree();
 }
 
-function renderTree() {
+// The rows the tree shows: the visible ones and four more on each side.
+function treeRange() {
   const top = tree.scrollTop, height = tree.clientHeight;
-  const first = Math.max(0, Math.floor(top / ROW) - 4);
-  const last = Math.min(rows.length, Math.ceil((top + height) / ROW) + 4);
+  return [Math.max(0, Math.floor(top / ROW) - 4), Math.min(rows.length, Math.ceil((top + height) / ROW) + 4)];
+}
+let treeShown = '';  // the range renderTree last built
+
+function renderTree() {
+  const [first, last] = treeRange();
+  treeShown = first + ':' + last;
   const frag = document.createDocumentFragment();
   for (let i = first; i < last; ++i) {
     const r = rows[i];
@@ -1184,7 +1195,9 @@ tree.addEventListener('contextmenu', e => {
   ], e.clientX, e.clientY);
 });
 tree.addEventListener('scroll', () => requestAnimationFrame(renderTree));
-new ResizeObserver(() => renderTree()).observe(tree);
+// Rows are placed by their index, not the tree's width: dragging a dock's splitter resizes the
+// tree every frame, and the rows are rebuilt only when that changes which of them are shown.
+new ResizeObserver(() => { if (treeRange().join(':') !== treeShown) renderTree(); }).observe(tree);
 $('#hier-search').addEventListener('input', e => { ui.search = e.target.value; rebuildRows(); });
 $('#hier-search').addEventListener('keydown', e => {
   if (e.key === 'Escape') { e.target.value = ''; ui.search = ''; rebuildRows(); }
@@ -3868,6 +3881,8 @@ function handleEngineMessage(p) {
           ? [...openMenuState.node.querySelectorAll('.menu-item[data-component]')].filter(n => !n.hidden && !/^(Script|Data):/.test(n.dataset.component))
             .map(n => n.dataset.component).join(',') : '',
         hierarchyScroll: tree.scrollTop,
+        panelLeft: sizes.left,  // the left dock's width (its splitter dragged)
+        mouseMoves,
         // The open dialog: on screen whole (its buttons too), and its body scrolls when too long.
         dialogFits: (() => { const m = $('.modal.dialog'); if (!m) return false; const r = m.getBoundingClientRect();
           return r.top >= 0 && r.bottom <= window.innerHeight + 0.5; })(),
@@ -3906,6 +3921,7 @@ function handleEngineMessage(p) {
         ...NetworkPanel.probe(),
         ...Assets.probe(),
         ...Animator.probe(),
+        ...MaterialGraph.probe(),
         ...(window.levelTools && window.levelTools.probe ? window.levelTools.probe() : {}),
       });
       break;
@@ -3926,6 +3942,13 @@ function handleEngineMessage(p) {
     case 'editor.anim.events': Animator.onEvents(p); break;
     case 'editor.anim.preview': Animator.onPreview(p); break;
     case 'editor.anim.state': Animator.onState(p); break;
+    case 'editor.matgraph.show': MaterialGraph.onShow(p); break;
+    case 'editor.matgraph.do': MaterialGraph.run(p); break;
+    case 'editor.matgraph.graph': MaterialGraph.onGraph(p); break;
+    case 'editor.matgraph.previews': MaterialGraph.onPreviews(p); break;
+    case 'editor.matgraph.thumbs': MaterialGraph.onThumbs(p); break;
+    case 'editor.matgraph.saved': MaterialGraph.onSaved(p); break;
+    case 'editor.matgraph.exported': MaterialGraph.onExported(p); break;
     case 'profiler.frames': Profiler.onFrames(p); break;
     case 'net.status': NetworkPanel.onStatus(p); break;
     case 'profiler.frameDetail': Profiler.onDetail(p); break;
@@ -3952,6 +3975,7 @@ function handleEngineMessage(p) {
 Profiler.init({ $, el, send, store, isTextField, toggleMaximize });
 NetworkPanel.init({ el, send });
 Animator.init({ $, el, send, icon, fmt, numberRow, vec3Row, reportLayout, showTab, pressedIn, choice, actionButton, setStatus });
+MaterialGraph.init({ $, el, send, icon, fmt, numberRow, choice, actionButton, setStatus, showTab, colorField, toSrgb });
 Particles.init({ el, send, tip, icon, numberInput, numberRow, scrub, fmt, setRange, colorField, vec3Row, choice, actionButton, component,
   componentMore, toSrgb, openPopover, closePopover: closeColorPop, popoverFor });
 Assets.init({

@@ -27,6 +27,6 @@
   {"type": "test.wait", "frames": 5, "ms": 300},
   {"type": "test.probe"},
   {"type": "test.wait", "frames": 2, "ms": 200},
-  {"type": "test.expect", "probe": {"assetsFolder": "@falcon", "assetsItems": "Brick|Concrete|Ground|Metal|Plaster|Roofing|Tiles|Wood|License"}},
+  {"type": "test.expect", "probe": {"assetsFolder": "@falcon", "assetsItems": "Brick|Concrete|Ground|Metal|Plaster|Procedural|Roofing|Tiles|Wood|License"}},
   {"type": "test.exit"}
 ]

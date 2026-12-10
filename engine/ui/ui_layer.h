@@ -84,8 +84,12 @@ public:
     // (Ember draws with it); init() starts the UI thread and what does not need the device there
     // (the runtime, the system font index).
     bool init(SDL_Window* window, const char* bundle);
-    // The UI thread makes the page and loads it (attach does not wait). False: the UI shut down;
-    // a page that fails later shuts the UI down from pump() (active() turns false).
+    // The UI thread makes the page and loads it, with the device alone (the page's first picture
+    // is ready sooner: the window is claimed meanwhile). attach does it when this was not called.
+    void beginPage(SDL_GPUDevice* device);
+    // The UI onto the window's frames (its composite), and the page made if beginPage was not
+    // called (neither waits). False: the UI shut down; a page that fails later shuts the UI down
+    // from pump() (active() turns false).
     bool attach(const GpuDevice& gpu);
     void shutdown();  // waits for the page's update in progress, if any
     bool active() const { return started_; }
