@@ -1,0 +1,23 @@
+{
+  "format": 1,
+  "name": "Spit",
+  "clips": [
+    "Assets/Audio/Clips/laserRetro_000.ogg",
+    "Assets/Audio/Clips/laserRetro_001.ogg",
+    "Assets/Audio/Clips/laserRetro_002.ogg"
+  ],
+  "volume": -11,
+  "volumeRandom": 1.5,
+  "pitchRandom": 1.5,
+  "selection": "shuffle",
+  "spatial": true,
+  "minDistance": 4,
+  "maxDistance": 50,
+  "occlusion": false,
+  "transmission": false,
+  "reflections": false,
+  "bus": "sfx",
+  "maxInstances": 3,
+  "cooldown": 90,
+  "pitch": -5
+}

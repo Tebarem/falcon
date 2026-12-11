@@ -1,0 +1,13 @@
+# Spitter: keeps its distance and shoots, about 1.2 m across. Forward is +Y. Two parts.
+_hull = revolve([(0.0, -0.3), (0.3, -0.26), (0.46, 0.0), (0.4, 0.26), (0.2, 0.42), (0.0, 0.46)], segs=7)
+_barrel = cyl(0.09, 0.8, segs=8) | rot(90, 0, 0) | move(0, 0.55, 0.02)
+_pack = box(0.9, 0.3, 0.12, at=(0, -0.2, 0.1)) | bevel(vertical, 0.08)
+_strut = box(0.08, 0.08, 0.5, at=[(-0.42, -0.2, -0.15), (0.42, -0.2, -0.15)])
+spitter_hull = _hull | add(_barrel) | add(_pack) | add(_strut)
+  | mat("spitter_metal", color=(0.22, 0.3, 0.26), metallic=0.5, roughness=0.5)
+
+_muzzle = cyl(0.12, 0.1, segs=8) | rot(90, 0, 0) | move(0, 0.95, 0.02)
+_foot = sphere(0.1, segs=6, at=[(-0.42, -0.2, -0.42), (0.42, -0.2, -0.42)])
+_band = pipe(0.47, 0.4, 0.07)
+spitter_glow = _muzzle | add(_foot) | add(_band)
+  | mat("spitter_glow", color=(1.0, 0.8, 0.1), emissive=(1.0, 0.75, 0.05), emissive_strength=6.0)

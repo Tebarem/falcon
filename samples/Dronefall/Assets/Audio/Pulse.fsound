@@ -1,0 +1,16 @@
+{
+  "format": 1,
+  "name": "Pulse",
+  "clips": [
+    "Assets/Audio/Clips/forceField_000.ogg",
+    "Assets/Audio/Clips/forceField_001.ogg"
+  ],
+  "volume": -8,
+  "volumeRandom": 1,
+  "pitchRandom": 1.0,
+  "selection": "shuffle",
+  "spatial": false,
+  "bus": "sfx",
+  "maxInstances": 2,
+  "cooldown": 200
+}

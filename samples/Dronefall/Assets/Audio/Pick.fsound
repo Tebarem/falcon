@@ -1,0 +1,16 @@
+{
+  "format": 1,
+  "name": "Pick",
+  "clips": [
+    "Assets/Audio/Clips/select_001.ogg",
+    "Assets/Audio/Clips/select_002.ogg"
+  ],
+  "volume": -6,
+  "volumeRandom": 1,
+  "pitchRandom": 0.3,
+  "selection": "shuffle",
+  "spatial": false,
+  "bus": "ui",
+  "maxInstances": 2,
+  "cooldown": 60
+}

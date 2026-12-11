@@ -45,6 +45,10 @@ function send(type, payload = {}) {
 function setText(node, text) {
   if (node.textContent !== text) node.textContent = text;  // unchanged text: no repaint
 }
+const lastHtml = new WeakMap();
+function setHtml(node, html) {  // (the same for markup a render writes again and again)
+  if (lastHtml.get(node) !== html) { lastHtml.set(node, html); node.innerHTML = html; }
+}
 
 // Page preferences live in the engine's editor prefs (the page keeps no storage between runs, so
 // localStorage would not survive a restart). They arrive with editor.prefs on connect.
@@ -116,6 +120,17 @@ function capturePointer(on) {
 }
 document.addEventListener('focusin', e => { if (isTextField(e.target)) send('ui.input', { keyboard: true }); });
 document.addEventListener('focusout', e => { if (isTextField(e.target)) send('ui.input', { keyboard: false }); });
+// A button clicked with the mouse does not keep the focus: Space and Enter press the focused
+// button, and keys go to the game as well as the page (all but a text field's), so a jump after
+// clicking Play or the viewport's maximize button pressed it again and stopped the game. (Before
+// the button's own listeners, which may give the focus to a field they make. A button reached
+// with Tab keeps it: its click has no count.)
+function dropButtonFocus() {
+  const a = document.activeElement;
+  if (a && a !== document.body && a.closest && a.closest('button') && !isTextField(a))
+    a.blur();
+}
+document.addEventListener('click', e => { if (e.detail > 0 && e.target.closest && e.target.closest('button')) dropButtonFocus(); }, true);
 // Double-click selects a whole field (a browser would select one word), ready to type over.
 document.addEventListener('dblclick', e => {
   const t = e.target;
@@ -1287,8 +1302,8 @@ function renderTools() {
   }
   lastTool = t.tool;
   renderBrushPill();
-  $('#btn-pivot').innerHTML = `${t.pivotCenter ? 'Center' : 'Pivot'}`;
-  $('#btn-space').innerHTML = `${t.local ? 'Local' : 'Global'}`;
+  setHtml($('#btn-pivot'), `${t.pivotCenter ? 'Center' : 'Pivot'}`);
+  setHtml($('#btn-space'), `${t.local ? 'Local' : 'Global'}`);
   $('#btn-grid').classList.toggle('on', t.grid);
   for (const [id, key] of [['#snap-move', 'snapMove'], ['#snap-rotate', 'snapRotate']]) {
     if (document.activeElement !== $(id)) $(id).value = fmt(t[key], 3);
@@ -1296,7 +1311,7 @@ function renderTools() {
   const s = state.settings;
   if (s) {
     const mode = DRAW_MODES.find(m => m[0] === s.debugView);
-    $('#btn-draw').innerHTML = `${mode ? mode[1] : 'Shaded'} ${icon('chev', 'chev')}`;
+    setHtml($('#btn-draw'), `${mode ? mode[1] : 'Shaded'} ${icon('chev', 'chev')}`);
     if (document.activeElement !== $('#cam-speed')) $('#cam-speed').value = fmt(s.cameraSpeed, 2);
   }
   $('#btn-maxplay').classList.toggle('on', ui.maximizeOnPlay);
@@ -2860,7 +2875,7 @@ function renderLighting() {
       sliderProp('Sky intensity', 'skyIntensity', 0, 4, 0.01),
       tip(sliderProp('Probe spacing', 'giProbeSpacing', 0.5, 2, 0.25), 'Metres between the nearest probes (the next grids double it): closer probes catch smaller rooms and cost the same, but reach less far'),
       tip(selectProp('Rays a frame', 'giProbeRays', [[65536, 'Low (64k)'], [131072, 'Medium (128k)'], [262144, 'High (256k)'], [524288, 'Ultra (512k)']]),
-        'How many probes update each frame (64 rays each): more relights faster after a change'),
+        'How many probes update each frame at 60 frames a second (64 rays each; a shorter frame gets its share): more relights faster after a change'),
     ]).node,
     component('Reflections', 'reflections', [
       tip(toggleProp('Reflections', 'reflections'), 'Shiny surfaces reflect what is on screen (traced against depth), elsewhere what a ray through the scene hits, lit by the sun and the probes; off: ambient only'),
@@ -3679,6 +3694,8 @@ function renderTopbar() {
   $('#btn-play').classList.toggle('on', state.playing);
   $('#btn-pause').classList.toggle('on', state.paused);
   setText($('#mode-pill'), state.playing ? (state.paused ? 'Paused' : 'Playing') : 'Editing');
+  if (state.playing && !document.body.classList.contains('playing'))
+    dropButtonFocus();  // (Play started: its keys are the game's, whatever button had the focus)
   document.body.classList.toggle('playing', state.playing);
   // The project's scripts: shown while they build or load, and when they failed (a click: the Console).
   const s = state.scripts || {};
@@ -3725,7 +3742,14 @@ function applyPagePrefs(prefs) {
 
 function onState(p) {
   const hadEntities = 'entities' in p;
+  // The tools alone (a tool key, an element clicked): the toolbars, not every panel (~10 ms).
+  const toolsOnly = !!p.tools && Object.keys(p).every(k => k === 'type' || k === 'tools');
   Object.assign(state, p);
+  if (toolsOnly) {
+    renderTools();
+    reportLayout();  // (the mode bar comes and goes over the view)
+    return;
+  }
   if (hadEntities) {
     entityById.clear();
     for (const e of state.entities) entityById.set(e.id, e);
@@ -3882,6 +3906,7 @@ function handleEngineMessage(p) {
             .map(n => n.dataset.component).join(',') : '',
         hierarchyScroll: tree.scrollTop,
         panelLeft: sizes.left,  // the left dock's width (its splitter dragged)
+        dockMaximized: document.body.classList.contains('dock-maximized'),  // a panel fills the window (Shift+Space, its button)
         mouseMoves,
         // The open dialog: on screen whole (its buttons too), and its body scrolls when too long.
         dialogFits: (() => { const m = $('.modal.dialog'); if (!m) return false; const r = m.getBoundingClientRect();

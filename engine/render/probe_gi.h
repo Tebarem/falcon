@@ -128,6 +128,9 @@ private:
     uint32_t revision_ = ~0u, regionRevision_ = 0;
     float intensity_ = -1.0f, sky_ = -1.0f;
     uint32_t frame_ = 0, budget_ = 0, lastUpdates_ = 0;
+    // Updates a frame of this length earns (GiSettings::frameSeconds), and those earned so far and
+    // not taken.
+    float pace_ = 0.0f, credit_ = 0.0f;
     bool ready_ = false;
 };
 

@@ -1,0 +1,36 @@
+# The player's hover-bot, about 1.3 m tall. Forward is +Y. Each moving part is modelled around
+# its own pivot at the origin (the game places and turns them: Scripts/PlayerView.cs), so the
+# picture of this file shows them on top of each other.
+
+# Body: a faceted shell that narrows to the hover ring below. Pivot: its centre.
+_shell = revolve([(0.0, -0.42), (0.2, -0.4), (0.3, -0.2), (0.36, 0.08), (0.3, 0.3), (0.16, 0.38), (0.0, 0.38)], segs=10)
+_pack = box(0.3, 0.2, 0.36, at=(0, -0.3, 0.02)) | bevel(vertical, 0.05)
+_ring = torus(0.3, 0.045, at=(0, 0, -0.46))
+bot_body = _shell | add(_pack) | add(_ring)
+  | mat("bot_shell", color=(0.86, 0.87, 0.9), metallic=0.1, roughness=0.35)
+
+# The core: lights on the chest and under the ring (same place as the body).
+_chest = box(0.2, 0.06, 0.12, at=(0, 0.33, 0.06)) | bevel(vertical, 0.02)
+_under = cyl(0.2, 0.05, segs=10, at=(0, 0, -0.5))
+bot_core = _chest | add(_under)
+  | mat("bot_light", color=(0.2, 0.9, 1.0), emissive=(0.15, 0.85, 1.0), emissive_strength=5.0)
+
+# Head: a low dome with an antenna. Pivot: the neck.
+_dome = revolve([(0.0, 0.0), (0.21, 0.0), (0.23, 0.08), (0.17, 0.2), (0.0, 0.24)], segs=10)
+_mast = cyl(0.015, 0.22, segs=6, at=(-0.1, -0.08, 0.3))
+bot_head = _dome | add(_mast)
+  | mat("bot_dark", color=(0.13, 0.15, 0.2), metallic=0.3, roughness=0.4)
+
+# The visor: a glowing band across the face (same place as the head).
+bot_visor = box(0.3, 0.07, 0.06, at=(0, 0.2, 0.1)) | bevel(vertical, 0.03)
+  | mat("bot_light", color=(0.2, 0.9, 1.0), emissive=(0.15, 0.85, 1.0), emissive_strength=5.0)
+
+# A thruster pod (the bot has two). Pivot: where it hangs from the body.
+_can = cyl(0.11, 0.34, segs=8) | bevel(top_rim, 0.03)
+_arm = box(0.16, 0.07, 0.07, at=(0, 0, 0.1))
+bot_pod = _can | add(_arm)
+  | mat("bot_accent", color=(0.95, 0.45, 0.1), metallic=0.2, roughness=0.4)
+
+# The pod's jet (same place as the pod).
+bot_jet = cone(0.085, 0.03, 0.16, at=(0, 0, -0.24))
+  | mat("bot_light", color=(0.2, 0.9, 1.0), emissive=(0.15, 0.85, 1.0), emissive_strength=5.0)

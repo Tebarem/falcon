@@ -48,7 +48,9 @@ public:
     bool has(uint32_t mesh) const { return pools_.count(mesh) != 0; }
     // An entity drawing `mesh` at `world` (a slot of its pool), with a material index (-1: the
     // mesh's own); invalid when the mesh has no pool or it is full.
-    flecs::entity spawn(Scene& scene, ScenePak& pak, uint32_t mesh, const float world[3][4], int32_t material, bool hidden);
+    // `traced` false: left out of the traced scene (fpak::kInstanceUntraced).
+    flecs::entity spawn(Scene& scene, ScenePak& pak, uint32_t mesh, const float world[3][4], int32_t material, bool hidden,
+                        bool traced = true);
 
     // A spawned mesh's own visibility (a script's Renderer.Visible), apart from its entities'
     // being enabled. False when the entity is not a spawned mesh.

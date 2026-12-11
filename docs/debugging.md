@@ -49,8 +49,10 @@ The editor's Profiler tab (Ctrl+7; Maximize gives it the window) records every f
 **Cost:** on Sponza at 1600×900, `--profile` costs nothing measurable (2.002 vs 2.003 ms per
 frame).
 
-**Outside the editor:** `--profile` records the same data and logs CPU categories and GPU
-sections every 2 s.
+**Outside the editor:** `--profile` records the same data and logs CPU categories, the main
+thread's zones, and GPU sections and passes every 2 s. A `--hidden` run waits for the GPU every
+frame, so its frames are the CPU's time plus the GPU's and its passes read about half as long
+again as in a window: compare hidden runs with each other, and take frame rates from a window.
 
 ## Freeze reports
 

@@ -767,9 +767,13 @@ bool UiLayer::handleEvent(const SDL_Event& e)
             else if (!e.button.down)
                 pointerView_ = dragView_;
             gameButtons_ = e.button.down ? gameButtons_ | bit : gameButtons_ & ~bit;
+            if (e.button.down)
+                gameFocus_ = true;
             applyTextInput();
             return true;
         }
+        if (e.button.down)
+            gameFocus_ = false;
         pageButtons_ = e.button.down ? pageButtons_ | bit : pageButtons_ & ~bit;
         forward();
         return false;
@@ -788,6 +792,23 @@ bool UiLayer::handleEvent(const SDL_Event& e)
         // drag's are even with a field focused (the speed box, say): WASD fly, not type into it.
         if (gameButtons_ != 0 && (!wantsKeyboard_ || flyDrag()))
             return true;
+        if (e.key.scancode < SDL_SCANCODE_COUNT) {
+            // A played game that has the mouse has the keys (see setGameKeys): a jump is not the
+            // editor's Space, nor a dash with it Shift+Space. A release follows its press.
+            if (gameKeys_ && SDL_GetWindowRelativeMouseMode(window_))
+                gameFocus_ = true;  // (a game that took the mouse keeps the keys when Esc frees it)
+            const bool games = gameKeys_ && !wantsKeyboard_ && gameFocus_;
+            if (e.key.down) {
+                if (games && !(e.key.mod & (SDL_KMOD_CTRL | SDL_KMOD_GUI)))
+                    return true;
+                pageKeys_.set(e.key.scancode);
+            } else {
+                const bool pressed = pageKeys_.test(e.key.scancode);
+                pageKeys_.reset(e.key.scancode);
+                if (games && !pressed)
+                    return true;
+            }
+        }
         forward();
         return !wantsKeyboard_;  // page shortcuts and game keys both work unless a field has focus
     case SDL_EVENT_TEXT_INPUT:

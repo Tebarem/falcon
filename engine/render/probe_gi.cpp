@@ -164,6 +164,7 @@ void ProbeGi::resetState()
     intensity_ = sky_ = -1.0f;
     sun_ = sunColor_ = {};
     frame_ = budget_ = lastUpdates_ = awake_ = 0;
+    credit_ = pace_ = 0.0f;
     ready_ = false;
 }
 
@@ -284,7 +285,11 @@ void ProbeGi::schedule()
         setAge(p, age_[p] + 1u);
     };
     // Fresh probes first (the grids just moved over them), nearest grid first (the queue's order).
-    while (freshHead_ < freshQueue_.size() && entries_.size() < budget_) {
+    // They and the changed ones are not held to what the frame's length earned, but to twice it:
+    // a row of each grid coming in at once (1500 probes) was a frame of twice the length at 400
+    // frames a second.
+    const uint32_t burst = std::min(budget_, std::max(uint32_t(2.0f * pace_), 64u));
+    while (freshHead_ < freshQueue_.size() && entries_.size() < burst) {
         const uint32_t k = freshQueue_[freshHead_++];
         if (fresh_[(k >> 16) * kProbes + (k & 0xffff)])
             add(k);
@@ -296,7 +301,7 @@ void ProbeGi::schedule()
     // Then those near a change, each kBoostUpdates times in a row.
     std::vector<uint32_t> again;
     size_t taken = 0;
-    for (; taken < changedQueue_.size() && entries_.size() < budget_; ++taken) {
+    for (; taken < changedQueue_.size() && entries_.size() < burst; ++taken) {
         const uint32_t k = changedQueue_[taken], p = (k >> 16) * kProbes + (k & 0xffff);
         add(k);
         if (boost_[p] > 0 && age_[p] < kSleepAge)
@@ -319,14 +324,19 @@ void ProbeGi::schedule()
             g.cursor = (g.cursor + 1) % kProbes;
         }
     };
+    // (Only what the frames' lengths have earned, which the fresh and changed ones above come out
+    // of first.)
     uint32_t shares = 0;
     for (uint32_t share : kGridShare)
         shares += share;
-    const uint32_t left = budget_ - uint32_t(entries_.size());
+    const uint32_t first = uint32_t(entries_.size());
+    const uint32_t end = std::max(std::min(budget_, uint32_t(credit_)), first);
+    const uint32_t left = end - first;
     for (uint32_t c = 0; c < kCascades; ++c)
         robin(c, left * kGridShare[c] / shares);
-    for (uint32_t c = 0; c < kCascades && entries_.size() < budget_; ++c)
-        robin(c, budget_ - uint32_t(entries_.size()));
+    for (uint32_t c = 0; c < kCascades && entries_.size() < end; ++c)
+        robin(c, end - uint32_t(entries_.size()));
+    credit_ = std::max(credit_ - float(entries_.size()), 0.0f);
 }
 
 void ProbeGi::warmUp()
@@ -366,6 +376,10 @@ void ProbeGi::update(SDL_GPUCommandBuffer* cmd, const SceneBvh& bvh, const Light
         }
     }
     budget_ = std::clamp(settings.probeRays / kRays, 64u, kMaxEntries);
+    // What this frame's length earns of it (gi_settings.h frameSeconds); never more than a frame's.
+    const float share = settings.frameSeconds * 60.0f;
+    pace_ = share > 0.999f ? float(budget_) : float(budget_) * std::max(share, 0.0f);  // (a sixtieth: exactly a frame's)
+    credit_ = std::min(credit_ + pace_, float(budget_));
     // The point and spot lights the rays see (cells twice the first grid's spacing); the probes
     // round a light that changed update first.
     localLights_.update(cmd, lights, camera_, spacing_ * 2.0f, [this](const float box[6]) { invalidateRegion(box); });

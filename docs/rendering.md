@@ -237,7 +237,11 @@ hits a real triangle, so a wall blocks it exactly.
     inactive, not sampled, traced lightly until one comes near. (Exactly within its cells, a
     ceiling exactly a spacing above a row of probes missed by float error, and the row in the
     middle of a room went dark.)
-- **Scheduling:** a budget of rays a frame (256k by default: 4096 probe updates). Fresh probes
+- **Scheduling:** a budget of rays a frame (256k by default: 4096 probe updates), meant for 60
+  frames a second: a shorter frame gets that share of it (the probes then cost a second what
+  they do at 60, not more with every frame; fresh and changed probes may take twice the share).
+  Captures and test scripts get the whole budget every frame, so they light the same whatever
+  the clock says. Fresh probes
   first, then those round a change (an edit, a drag, a live mesh or the terrain written, a light
   changed: 8 updates in a row, their memory started again), then each grid in turn, the finest
   most often. After 64 updates (about 3,000 rays: fewer left blotches in rooms lit through a
@@ -247,6 +251,9 @@ hits a real triangle, so a wall blocks it exactly.
   first frame, another spacing) is lit at once: 24 rounds over every probe in that frame (about
   250 ms in Sponza; all 64 took 565), the rest of its updates in the frames after (Sponza's sleep
   within two seconds).
+  - A prefab mesh marked `"traced": false` (`fpak::kInstanceUntraced`) is left out of the traced
+    scene and wakes nothing: for swarms, whose every move would otherwise keep all the probes
+    round them relighting and whose every spawn would rebuild the scene's top level.
 - **Point and spot lights** (`render/probe_lights.cpp`, `probe_lights.slang`): a world grid of
   32×16×32 cells round the camera, twice the first grid's spacing (64×32×64 m), each listing up
   to 32 of the lights whose range reaches into it. Built on the CPU when a light changes or the

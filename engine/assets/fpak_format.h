@@ -205,6 +205,11 @@ enum InstanceFlags : uint32_t {
     // Runtime only: a layered level mesh (render/surface_layers.h): InstanceGpu::skin is its layer
     // record; its vertices have the live meshes' extra stream (mask UVs, colours).
     kInstanceLayered = 1u << 6,
+    // Runtime only: left out of the traced scene (render/ray_tracing/scene_bvh.h: what the GI
+    // probes and the far reflections see), and its moves wake no probe. For a swarm: hundreds of
+    // small things moving every frame would rebuild that scene and keep every probe relighting,
+    // for light they barely change. A prefab mesh's "traced": false sets it.
+    kInstanceUntraced = 1u << 7,
 };
 // Bits 16..31 of InstanceGpu::flags: a material the instance draws with instead of its clusters'
 // (the material's index + 1; 0: the clusters'). Set by the editor (a material assigned).

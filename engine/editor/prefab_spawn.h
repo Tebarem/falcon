@@ -39,9 +39,9 @@ public:
     // Where a spawned entity's script components go (the script host: they start with it).
     void setScripts(std::function<void(uint64_t entity, const std::vector<ScriptEntry>&)> add) { addScripts_ = std::move(add); }
     // The prefab's root (0 when it can't be read): at `world`, under `parent` when it is one.
-    // `created`: every entity made, the root first.
+    // `created`: every entity made, the root first; `names`: each one's name in the prefab.
     flecs::entity spawn(Scene& scene, const std::string& path, const float world[3][4], flecs::entity parent,
-                        std::vector<uint64_t>* created = nullptr);
+                        std::vector<uint64_t>* created = nullptr, std::vector<std::string>* names = nullptr);
 
 private:
     const Prefab* load(const std::string& path);

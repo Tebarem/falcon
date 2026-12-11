@@ -1,0 +1,13 @@
+# Brute: slow and armoured, about 2 m across. Forward is +Y. Two parts, one material each.
+_hull = revolve([(0.0, -0.5), (0.5, -0.42), (0.86, -0.1), (0.9, 0.18), (0.55, 0.5), (0.0, 0.6)], segs=8)
+_plate = box(0.5, 0.2, 0.9, at=[(-0.95, 0, 0.05), (0.95, 0, 0.05)]) | bevel(vertical, 0.06)
+_ram = box(1.0, 0.3, 0.3, at=(0, 0.85, -0.12)) | bevel(vertical, 0.1)
+_fin = box(0.12, 0.7, 0.5, at=(0, -0.7, 0.45))
+brute_hull = _hull | add(_plate) | add(_ram) | add(_fin)
+  | mat("brute_metal", color=(0.34, 0.2, 0.18), metallic=0.5, roughness=0.5)
+
+_eye = box(0.56, 0.14, 0.14, at=(0, 0.78, 0.22)) | bevel(vertical, 0.04)
+_vent = cyl(0.42, 0.1, segs=8, at=(0, 0, -0.5))
+_lamp = sphere(0.12, segs=8, at=[(-0.95, 0.12, 0.3), (0.95, 0.12, 0.3)])
+brute_glow = _eye | add(_vent) | add(_lamp)
+  | mat("brute_glow", color=(1.0, 0.5, 0.05), emissive=(1.0, 0.45, 0.05), emissive_strength=6.0)

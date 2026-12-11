@@ -1,0 +1,12 @@
+{
+  "format": 1,
+  "name": "Hum",
+  "clips": [
+    "Assets/Audio/Clips/spaceEngineLow_000.ogg"
+  ],
+  "volume": -24,
+  "loop": true,
+  "spatial": false,
+  "bus": "ambience",
+  "vary": false
+}

@@ -1,0 +1,24 @@
+{
+  "format": 1,
+  "name": "DroneDown",
+  "clips": [
+    "Assets/Audio/Clips/explosionCrunch_000.ogg",
+    "Assets/Audio/Clips/explosionCrunch_001.ogg",
+    "Assets/Audio/Clips/explosionCrunch_002.ogg",
+    "Assets/Audio/Clips/explosionCrunch_003.ogg",
+    "Assets/Audio/Clips/explosionCrunch_004.ogg"
+  ],
+  "volume": -7,
+  "volumeRandom": 1.5,
+  "pitchRandom": 1.5,
+  "selection": "shuffle",
+  "spatial": true,
+  "minDistance": 5,
+  "maxDistance": 70,
+  "occlusion": false,
+  "transmission": false,
+  "reflections": false,
+  "bus": "sfx",
+  "maxInstances": 5,
+  "cooldown": 60
+}

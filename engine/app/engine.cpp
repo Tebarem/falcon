@@ -726,6 +726,7 @@ void logProfile(uint64_t& lastFrame)
     std::pair<uint32_t, double> worstSection = {};  // the slowest frame's largest section
     std::string worstPasses;
     std::array<double, size_t(profiler::Category::Count)> categories{};
+    std::vector<std::pair<uint32_t, Sum>> zones;  // the main thread's, by name
     for (const profiler::FrameRecord& f : profiler::history()) {
         if (f.index <= lastFrame && lastFrame != ~0ull)
             continue;
@@ -734,6 +735,14 @@ void logProfile(uint64_t& lastFrame)
         lastFrame = f.index;
         cpu.ms += f.cpuMs();
         ++cpu.n;
+        for (const profiler::ThreadZones& t : f.threads)
+            if (t.thread == 0)
+                for (const profiler::Zone& z : t.zones) {
+                    auto it = std::find_if(zones.begin(), zones.end(), [&](const auto& e) { return e.first == z.name; });
+                    if (it == zones.end())
+                        it = zones.insert(zones.end(), {z.name, {}});
+                    it->second.ms += profiler::ticksToMs(z.end - z.start);
+                }
         // A hitch (a frame over 25 ms on the CPU or the GPU): what took it, so a stutter doesn't
         // vanish into the averages (the main thread's zones of 2 ms or more, the GPU's passes of 1).
         if (f.cpuMs() > 25.0 || f.gpuMs > 25.0) {
@@ -793,6 +802,17 @@ void logProfile(uint64_t& lastFrame)
             line += buf;
         }
         FX_INFO("profile cpu: %.3f ms over %u frames%s", cpu.ms / cpu.n, cpu.n, line.c_str());
+        // The main thread's zones that take a measurable share (0.05 ms a frame or more; a zone
+        // inside another is counted in both).
+        std::sort(zones.begin(), zones.end(), [](const auto& x, const auto& y) { return x.second.ms > y.second.ms; });
+        line.clear();
+        for (const auto& [name, sum] : zones)
+            if (sum.ms / cpu.n >= 0.05) {
+                std::snprintf(buf, sizeof(buf), " | %s %.3f", profiler::nameOf(name).c_str(), sum.ms / cpu.n);
+                line += buf;
+            }
+        if (!line.empty())
+            FX_INFO("profile cpu zones:%s", line.c_str() + 2);
     }
     if (gpu.n) {
         std::string line;
@@ -1996,6 +2016,7 @@ int runScene(Process& p, const EngineConfig& config, ScenePak& pak, const bool h
                 SDL_GetWindowPosition(window, &normalRect[0], &normalRect[1]);
                 SDL_GetWindowSize(window, &normalRect[2], &normalRect[3]);
             }
+            ui.setGameKeys(useEditor && editor.playing());
             camera.keyEvent(e);  // (the fly keys by their events too, whoever takes them)
             if (!ui.handleEvent(e) || config.launcher)  // the page took it (the launcher's page takes all)
                 continue;
@@ -2051,6 +2072,9 @@ int runScene(Process& p, const EngineConfig& config, ScenePak& pak, const bool h
         settings.post.exposureBlend = config.fixedTimestep ? 1.0f : 1.0f - std::exp(-dt * 1.5f);
         settings.seconds = config.fixedTimestep ? float(frame) / 60.0f : float(double(nowTicks - startTicks) * 1e-9);
         settings.frameTimeMs = config.fixedTimestep ? 1000.0f / 60.0f : dt * 1000.0f;
+        // (A test script's frames and a thumbnail's light the same whatever their length: their
+        // waits count frames.)
+        settings.gi.frameSeconds = config.fixedTimestep || config.editorScript || usePreview ? 1.0f / 60.0f : dt;
         if (!config.fixedTimestep) {
             if ((ui.gameKeyboard() || useEditor) && !mainCameraView)  // the editor camera only flies while right-dragging
                 camera.update(dt);
@@ -2939,12 +2963,22 @@ int runSession(const EngineConfig& config)
             projectGame = gamescripts::dllPath(config.projectPath);  // (one for another engine: the editor builds it again at once)
     } else if (!config.editor && !config.launcher && config.projectPath && !config.scriptPath && !config.audioBake) {
         // The game on its own: published (File > Build Game; a shipped game has only that), else
-        // the editor's last build. (Not for --audio-bake: a tool, the scene as saved.)
+        // the editor's last build; of both, the newer (a project built once and worked on since
+        // runs its scripts as they are now). (Not for --audio-bake: a tool, the scene as saved.)
         std::error_code ec;
-        if (std::filesystem::exists(gamescripts::aotDllPath(config.projectPath), ec))
-            projectGame = gamescripts::aotDllPath(config.projectPath);
-        else if (std::filesystem::exists(gamescripts::dllPath(config.projectPath), ec) && gamescripts::builtForThisEngine(config.projectPath))
-            projectGame = gamescripts::dllPath(config.projectPath);
+        const std::string aot = gamescripts::aotDllPath(config.projectPath), jit = gamescripts::dllPath(config.projectPath);
+        const bool hasAot = std::filesystem::exists(aot, ec);
+        const bool hasJit = std::filesystem::exists(jit, ec) && gamescripts::builtForThisEngine(config.projectPath);
+        bool newerJit = false;
+        if (hasAot && hasJit) {
+            const auto aotTime = std::filesystem::last_write_time(aot, ec);
+            const auto jitTime = ec ? aotTime : std::filesystem::last_write_time(jit, ec);
+            newerJit = !ec && jitTime > aotTime;
+        }
+        if (hasAot && !newerJit)
+            projectGame = aot;
+        else if (hasJit)
+            projectGame = jit;
     }
     const char* scriptPath = config.scriptPath ? config.scriptPath : projectGame.empty() ? nullptr : projectGame.c_str();
     bool& useScripts = p.useScripts;

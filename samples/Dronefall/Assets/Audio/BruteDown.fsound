@@ -1,0 +1,21 @@
+{
+  "format": 1,
+  "name": "BruteDown",
+  "clips": [
+    "Assets/Audio/Clips/lowFrequency_explosion_000.ogg",
+    "Assets/Audio/Clips/lowFrequency_explosion_001.ogg"
+  ],
+  "volume": -2,
+  "volumeRandom": 1.5,
+  "pitchRandom": 1.5,
+  "selection": "shuffle",
+  "spatial": true,
+  "minDistance": 8,
+  "maxDistance": 90,
+  "occlusion": false,
+  "transmission": false,
+  "reflections": false,
+  "bus": "sfx",
+  "maxInstances": 2,
+  "cooldown": 120
+}

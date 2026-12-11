@@ -1,0 +1,11 @@
+# A relay pylon: 5 m of old machinery with a light strip, the arena's landmarks. Pivot: the base.
+_foot = cyl(0.9, 0.35, segs=6, z0=0) | bevel(top_rim, 0.12)
+_mast = cone(0.42, 0.26, 4.2, z0=0.3)
+_cap = cyl(0.5, 0.3, segs=6, z0=4.45)
+_fin = box(0.08, 1.5, 1.1, at=(0, 0, 1.0))
+pylon_frame = _foot | add(_mast) | add(_cap) | add(_fin) | add(_fin | rot(0, 0, 90))
+  | mat("pylon_metal", color=(0.22, 0.25, 0.3), metallic=0.6, roughness=0.5)
+_band = pipe(0.47, 0.3, 0.16) | align_z0(3.4)
+_tip = sphere(0.28, segs=8, at=(0, 0, 4.95))
+pylon_light = _band | add(_tip)
+  | mat("pylon_glow", color=(0.3, 1.0, 0.85), emissive=(0.2, 1.0, 0.8), emissive_strength=8.0)

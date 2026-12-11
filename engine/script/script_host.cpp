@@ -188,6 +188,7 @@ void apiEntityDestroy(void* c, uint64_t e)
         }
         if (x.physics)
             x.physics->removeBody(id);
+        x.names.erase(id);
         ecs_delete(w, id);
     }
 }
@@ -792,10 +793,15 @@ uint64_t apiPrefabSpawn(void* c, const char* path, const float* position, const 
     flecs::world& world_ = x.scene->world();
     const flecs::entity under = parent && ecs_is_alive(world_, parent) ? flecs::entity(world_, parent) : flecs::entity();
     std::vector<uint64_t> made;
-    const flecs::entity root = x.prefabs->spawn(*x.scene, path, world, under, &made);
+    std::vector<std::string> names;
+    const flecs::entity root = x.prefabs->spawn(*x.scene, path, world, under, &made, &names);
     if (x.tracking)
         for (const uint64_t e : made)
             trackCreated(x, e);
+    // Its parts answer to their names in the prefab (Entity.Find under its root: a game poses them).
+    for (size_t i = 1; i < made.size() && i < names.size(); ++i)
+        if (!names[i].empty())
+            x.names[made[i]] = std::move(names[i]);
     return root ? root.id() : 0;
 }
 

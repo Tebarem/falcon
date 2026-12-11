@@ -1,0 +1,51 @@
+{
+  "format": 1,
+  "name": "Dronefall",
+  "startupScene": "Scenes/Main.fpak",
+  "scenes": ["Scenes/Main.fpak"],
+  "rendering": {
+    "lodPixels": 0.5,
+    "cullPixels": 4,
+    "terrainPixels": 1,
+    "detailDistance": 10
+  },
+  "audio": {
+    "master": 1,
+    "sfx": 1,
+    "physics": 1,
+    "ambience": 1,
+    "music": 1,
+    "ui": 1,
+    "hrtf": true,
+    "reflections": 2,
+    "reverbType": 2,
+    "reverb": 1,
+    "physicsSounds": true,
+    "variation": true,
+    "waterSounds": true
+  },
+  "navigation": {
+    "agentHeight": 1.8,
+    "agentRadius": 0.35,
+    "agentClimb": 0.4,
+    "maxSlope": 45,
+    "cellSize": 0.2,
+    "cellHeight": 0.1,
+    "autoBake": true
+  },
+  "level": {
+    "defaultMaterial": "Assets/Prototype/Light Grid.fmat",
+    "prototype": true
+  },
+  "network": {
+    "preset": "competitive",
+    "mode": "authoritative",
+    "sendRate": 30,
+    "bandwidthKbps": 512,
+    "maxPlayers": 64,
+    "interpolationMs": 100,
+    "inputDelay": 2,
+    "rollbackWindow": 32,
+    "port": 27015
+  }
+}

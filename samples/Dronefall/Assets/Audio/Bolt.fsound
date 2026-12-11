@@ -1,0 +1,19 @@
+{
+  "format": 1,
+  "name": "Bolt",
+  "clips": [
+    "Assets/Audio/Clips/laserSmall_000.ogg",
+    "Assets/Audio/Clips/laserSmall_001.ogg",
+    "Assets/Audio/Clips/laserSmall_002.ogg",
+    "Assets/Audio/Clips/laserSmall_003.ogg",
+    "Assets/Audio/Clips/laserSmall_004.ogg"
+  ],
+  "volume": -15,
+  "volumeRandom": 1,
+  "pitchRandom": 1.5,
+  "selection": "shuffle",
+  "spatial": false,
+  "bus": "sfx",
+  "maxInstances": 3,
+  "cooldown": 50
+}

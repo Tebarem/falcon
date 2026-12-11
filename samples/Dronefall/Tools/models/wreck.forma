@@ -1,0 +1,10 @@
+# Scrap on the arena floor: a downed carrier's hull plate and a cargo crate. Pivot: the base.
+_plate = box(3.2, 1.8, 0.16) | bevel(vertical, 0.4) | deform("bend", axis=x, angle=38)
+_rib = box(0.14, 1.7, 0.5, at=[(-0.9, 0, 0.2), (0, 0, 0.3), (0.9, 0, 0.2)])
+wreck_hull = _plate | add(_rib) | rot(0, 14, 0) | align_z0(-0.1)
+  | mat("wreck_metal", color=(0.3, 0.27, 0.25), metallic=0.7, roughness=0.6)
+
+_box = box(1.1, 1.1, 1.0, z0=0) | bevel(vertical, 0.08)
+_strap = box(1.16, 0.16, 1.03, z0=0)
+crate = _box | add(_strap) | add(_strap | rot(0, 0, 90))
+  | mat("crate_paint", color=(0.75, 0.55, 0.15), metallic=0.1, roughness=0.6)

@@ -455,6 +455,11 @@ own device, linked into falcon.exe.
       and scales them about their centre. Each drag is one undo step.
     - Edit: Ctrl+S, Ctrl+Z / Ctrl+Y, Ctrl+D duplicate, Delete, F2 rename.
     - Ctrl+P play, Ctrl+Shift+P pause, Ctrl+Alt+P step. Ctrl+F searches the Hierarchy.
+    - While a game plays, its keys are its own: the scene tools take none (W, E, R, 1–4, X), and
+      once the game has the mouse (a click in its view, or it holds the mouse) the page's
+      shortcuts take none either, all but Ctrl's (Ctrl+P stops). A click on the page gives
+      them back. A button clicked with the mouse keeps no focus, so Space and Enter never
+      press Play again.
     - Ctrl+1/2/3/4/5 open panels, Ctrl+Shift+N creates an empty.
     - The page owns the panels and Ctrl shortcuts; the engine owns the scene-view keys. A
       focused text field keeps the keyboard.

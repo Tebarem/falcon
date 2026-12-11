@@ -241,7 +241,7 @@ void SceneBvh::setExtraInstances(const std::vector<ExtraInstance>& extra)
 bool SceneBvh::include(uint32_t slot, const fpak::InstanceGpu& row) const
 {
     const bool character = (row.flags & fpak::kInstanceSkinned) && !(deformed_ && deformed_->count(slot));
-    return !(row.flags & fpak::kInstanceHidden) && !character && row.mesh < blas_.size() &&
+    return !(row.flags & (fpak::kInstanceHidden | fpak::kInstanceUntraced)) && !character && row.mesh < blas_.size() &&
            !blas_[row.mesh].triangles.empty();
 }
 

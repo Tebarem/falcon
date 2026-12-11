@@ -185,9 +185,10 @@ public static unsafe partial class Particles
 public static unsafe class Prefab
 {
     /// <summary>The prefab (.fprefab, by project path) made at <paramref name="position"/>, turned by
-    /// <paramref name="rotation"/>, under <paramref name="parent"/> (default: a root): its empties,
-    /// lights, cameras, audio, particle effects and decals (not meshes yet). Its root, or an invalid
-    /// entity. The editor's Stop deletes what the game made.</summary>
+    /// <paramref name="rotation"/>, under <paramref name="parent"/> (default: a root): its meshes
+    /// (see "pool" in the prefab), empties, lights, cameras, audio, particle effects and decals. Its
+    /// root, or an invalid entity; its other entities answer to their names in the prefab
+    /// (<c>Entity.Find(name, root)</c>). The editor's Stop deletes what the game made.</summary>
     public static Entity Spawn(string path, Vector3 position, Quaternion rotation, Entity parent = default)
     {
         Span<byte> utf8 = stackalloc byte[Encoding.UTF8.GetMaxByteCount(path.Length) + 1];

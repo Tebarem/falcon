@@ -16,7 +16,13 @@ struct GiSettings {
     uint32_t regionRevision = 0;
     float region[6] = {};
     float probeSpacing = 1.0f;    // the finest probe grid's spacing (metres)
-    uint32_t probeRays = 262144;  // rays a frame
+    uint32_t probeRays = 262144;  // rays a frame at 60 frames a second (fewer a frame above that)
+    // The time this frame's rays stand for. A sixtieth: a whole frame's rays (captures, test
+    // scripts: the same frames whatever the clock says). Less: that share of them for the probes
+    // only averaging their noise away, so the probes cost a second what they do at 60 frames a
+    // second however many frames it has (at 400 they took half the frame). New and changed
+    // probes may take twice that share.
+    float frameSeconds = 1.0f / 60.0f;
 };
 
 }  // namespace fx

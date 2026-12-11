@@ -2,10 +2,10 @@
 
 // Prefabs (.fprefab): a group of entities saved as an asset, placed as linked instances.
 //
-//   {"format": 1, "name": "Crate",
+//   {"format": 1, "name": "Crate", "pool": 400 (optional: the most copies a game spawns at once; 32 without it),
 //    "entities": [{"id": "0", "name": "Crate", "kind": "empty"},
 //                 {"id": "1", "parent": "0", "name": "Lid", "kind": "mesh", "mesh": "cube",
-//                  "material": "Assets/Wood.fmat", "local": [12 floats, rows of a 3x4], "hidden": false},
+//                  "material": "Assets/Wood.fmat", "local": [12 floats, rows of a 3x4], "hidden": false, "traced": true},
 //                 {"id": "2", "parent": "0", "kind": "light", "light": {...as in the edits}}]}
 //
 // Entity "0" is the root (its transform is the instance's own). Ids are stable within the prefab:
@@ -42,6 +42,9 @@ struct PrefabEntity {
     std::string material;        // kind mesh: a material asset ("": the mesh's own)
     float local[3][4] = {{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}};
     bool hidden = false;
+    // kind mesh, "traced": false: its copies are left out of the traced scene (GI probes, far
+    // reflections: fpak::kInstanceUntraced). For swarms.
+    bool traced = true;
     std::optional<Light> light;
     std::optional<CameraComponent> camera;
     std::optional<PhysicsBody> body;  // "body" / "collider" as in the edits
@@ -62,6 +65,9 @@ struct PrefabEntity {
 
 struct Prefab {
     std::string name;
+    // "pool": the most copies of it a game has alive at once: each of its meshes keeps that many
+    // runtime slots when a scene loads (vfx/runtime_meshes.h). 0: the default (32).
+    uint32_t pool = 0;
     std::vector<PrefabEntity> entities;  // parents before their children; [0] is the root
     const PrefabEntity* find(const std::string& id) const;
     // Each entity's transform relative to the root (the root's: identity), in entities' order.

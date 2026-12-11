@@ -1,0 +1,15 @@
+{
+  "format": 1,
+  "name": "Won",
+  "clips": [
+    "Assets/Audio/Clips/confirmation_003.ogg"
+  ],
+  "volume": -3,
+  "volumeRandom": 1,
+  "pitchRandom": 0,
+  "selection": "shuffle",
+  "spatial": false,
+  "bus": "ui",
+  "maxInstances": 1,
+  "cooldown": 500
+}

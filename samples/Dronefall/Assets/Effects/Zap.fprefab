@@ -1,0 +1,91 @@
+{
+  "format": 1,
+  "name": "Zap",
+  "entities": [
+    {
+      "id": "0",
+      "name": "Zap",
+      "kind": "empty",
+      "particleEffect": {
+        "maxParticles": 400,
+        "lifetime": {
+          "mode": "range",
+          "a": 0.12,
+          "b": 0.28
+        },
+        "damping": 4,
+        "color": true,
+        "brightness": 7,
+        "gradient": {
+          "mode": "gradient",
+          "gradientA": {
+            "colors": [
+              [
+                0,
+                0.75,
+                0.97,
+                1
+              ],
+              [
+                1,
+                0.15,
+                0.6,
+                1
+              ]
+            ],
+            "alphas": [
+              [
+                0,
+                1
+              ],
+              [
+                0.5,
+                1
+              ],
+              [
+                1,
+                0
+              ]
+            ]
+          }
+        },
+        "size": true,
+        "initialScale": {
+          "mode": "range",
+          "a": 0.08,
+          "b": 0.18
+        },
+        "scale": {
+          "mode": "curve",
+          "curveA": [
+            [
+              0,
+              1
+            ],
+            [
+              1,
+              0.2
+            ]
+          ]
+        }
+      },
+      "particleSphereEmitter": {
+        "loop": true,
+        "burst": 0,
+        "rate": 0,
+        "radius": 0.12,
+        "velocity": {
+          "mode": "range",
+          "a": 1.5,
+          "b": 6
+        }
+      },
+      "particleSprite": {
+        "material": "Assets/Effects/Glow.fmat",
+        "blend": "additive",
+        "alignment": "velocity",
+        "stretch": 0.04
+      }
+    }
+  ]
+}

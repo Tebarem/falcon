@@ -41,6 +41,7 @@
 
 #include <array>
 #include <atomic>
+#include <bitset>
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
@@ -111,6 +112,17 @@ public:
     SDL_Window* window() const { return window_; }
     // The game may poll the keyboard (camera, scripts) unless a page text field has focus.
     bool gameKeyboard() const { return !started_ || !wantsKeyboard_; }
+    // The editor, while a game plays: once the game has the mouse (a press in its view, or it holds
+    // the mouse), key presses are the game's alone, as they are in the game on its own. All but
+    // Ctrl's (Ctrl+P stops), which stay the page's too. Until then, and while off, every key goes
+    // to the page as well: its shortcuts (W E R, Delete, Shift+Space...) are the editor's.
+    void setGameKeys(bool on)
+    {
+        if (on != gameKeys_) {
+            gameKeys_ = on;
+            gameFocus_ = false;
+        }
+    }
     bool wantsPointer() const { return started_ && wantsPointer_; }  // the pointer is over a control
 
     // Once per frame after events: takes what the page said since the last call (in order; ui.*
@@ -251,6 +263,8 @@ private:
     std::array<float, 4> titlebar_ = {};          // CSS pixels
     std::vector<std::array<float, 4>> controls_;  // buttons / menus inside the title bar
     bool wantsPointer_ = false, wantsKeyboard_ = false;
+    bool gameKeys_ = false, gameFocus_ = false;  // see setGameKeys
+    std::bitset<SDL_SCANCODE_COUNT> pageKeys_;   // keys whose press went to the page (their release does too)
     bool textInput_ = false;    // the page has a field focused
     bool textInputOn_ = false;  // SDL's text input (off while flying: an input method may take the keys)
     bool sceneShown_ = true;

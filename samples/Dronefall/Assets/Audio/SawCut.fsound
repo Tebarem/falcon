@@ -1,0 +1,24 @@
+{
+  "format": 1,
+  "name": "SawCut",
+  "clips": [
+    "Assets/Audio/Clips/impactMetal_000.ogg",
+    "Assets/Audio/Clips/impactMetal_001.ogg",
+    "Assets/Audio/Clips/impactMetal_002.ogg",
+    "Assets/Audio/Clips/impactMetal_003.ogg",
+    "Assets/Audio/Clips/impactMetal_004.ogg"
+  ],
+  "volume": -15,
+  "volumeRandom": 1.5,
+  "pitchRandom": 1.5,
+  "selection": "shuffle",
+  "spatial": true,
+  "minDistance": 3,
+  "maxDistance": 30,
+  "occlusion": false,
+  "transmission": false,
+  "reflections": false,
+  "bus": "sfx",
+  "maxInstances": 3,
+  "cooldown": 110
+}

@@ -1,0 +1,714 @@
+// The sample game played in the editor with keys pressed: the first key events the editor's page ever
+// gets arrive while the game's page (the HUD, a frame with a JavaScript runtime of its own) is up.
+// The page's engine then built the event's object with its write barrier on the frame's heap, and its
+// next minor collection freed a shape the page still used: a crash within ten key presses.
+// The keys before the first Return go to the page (the game is at its title: it has not taken the
+// mouse); a game that has the mouse keeps its keys from the page.
+[
+ {
+  "type": "test.wait",
+  "frames": 30,
+  "ms": 1500
+ },
+ {
+  "type": "editor.play"
+ },
+ {
+  "type": "test.wait",
+  "frames": 100000,
+  "build": true
+ },
+ {
+  "type": "test.expect",
+  "playing": true
+ },
+ {
+  "type": "test.wait",
+  "frames": 120,
+  "ms": 2000
+ },
+ {
+  "type": "test.key",
+  "key": "W"
+ },
+ {
+  "type": "test.wait",
+  "frames": 6,
+  "ms": 90
+ },
+ {
+  "type": "test.key",
+  "key": "A"
+ },
+ {
+  "type": "test.wait",
+  "frames": 6,
+  "ms": 90
+ },
+ {
+  "type": "test.key",
+  "key": "S"
+ },
+ {
+  "type": "test.wait",
+  "frames": 6,
+  "ms": 90
+ },
+ {
+  "type": "test.key",
+  "key": "D"
+ },
+ {
+  "type": "test.wait",
+  "frames": 6,
+  "ms": 90
+ },
+ {
+  "type": "test.key",
+  "key": "Space"
+ },
+ {
+  "type": "test.wait",
+  "frames": 6,
+  "ms": 90
+ },
+ {
+  "type": "test.key",
+  "key": "W"
+ },
+ {
+  "type": "test.wait",
+  "frames": 6,
+  "ms": 90
+ },
+ {
+  "type": "test.key",
+  "key": "D"
+ },
+ {
+  "type": "test.wait",
+  "frames": 6,
+  "ms": 90
+ },
+ {
+  "type": "test.key",
+  "key": "1"
+ },
+ {
+  "type": "test.wait",
+  "frames": 6,
+  "ms": 90
+ },
+ {
+  "type": "test.key",
+  "key": "2"
+ },
+ {
+  "type": "test.wait",
+  "frames": 6,
+  "ms": 90
+ },
+ {
+  "type": "test.key",
+  "key": "Left Shift"
+ },
+ {
+  "type": "test.wait",
+  "frames": 6,
+  "ms": 90
+ },
+ {
+  "type": "test.key",
+  "key": "W"
+ },
+ {
+  "type": "test.wait",
+  "frames": 6,
+  "ms": 90
+ },
+ {
+  "type": "test.key",
+  "key": "A"
+ },
+ {
+  "type": "test.wait",
+  "frames": 6,
+  "ms": 90
+ },
+ {
+  "type": "test.key",
+  "key": "S"
+ },
+ {
+  "type": "test.wait",
+  "frames": 6,
+  "ms": 90
+ },
+ {
+  "type": "test.key",
+  "key": "D"
+ },
+ {
+  "type": "test.wait",
+  "frames": 6,
+  "ms": 90
+ },
+ {
+  "type": "test.key",
+  "key": "Space"
+ },
+ {
+  "type": "test.wait",
+  "frames": 6,
+  "ms": 90
+ },
+ {
+  "type": "test.key",
+  "key": "W"
+ },
+ {
+  "type": "test.wait",
+  "frames": 6,
+  "ms": 90
+ },
+ {
+  "type": "test.key",
+  "key": "D"
+ },
+ {
+  "type": "test.wait",
+  "frames": 6,
+  "ms": 90
+ },
+ {
+  "type": "test.key",
+  "key": "1"
+ },
+ {
+  "type": "test.wait",
+  "frames": 6,
+  "ms": 90
+ },
+ {
+  "type": "test.key",
+  "key": "2"
+ },
+ {
+  "type": "test.wait",
+  "frames": 6,
+  "ms": 90
+ },
+ {
+  "type": "test.key",
+  "key": "Left Shift"
+ },
+ {
+  "type": "test.wait",
+  "frames": 6,
+  "ms": 90
+ },
+ {
+  "type": "test.key",
+  "key": "W"
+ },
+ {
+  "type": "test.wait",
+  "frames": 6,
+  "ms": 90
+ },
+ {
+  "type": "test.key",
+  "key": "A"
+ },
+ {
+  "type": "test.wait",
+  "frames": 6,
+  "ms": 90
+ },
+ {
+  "type": "test.key",
+  "key": "S"
+ },
+ {
+  "type": "test.wait",
+  "frames": 6,
+  "ms": 90
+ },
+ {
+  "type": "test.key",
+  "key": "D"
+ },
+ {
+  "type": "test.wait",
+  "frames": 6,
+  "ms": 90
+ },
+ {
+  "type": "test.key",
+  "key": "Space"
+ },
+ {
+  "type": "test.wait",
+  "frames": 6,
+  "ms": 90
+ },
+ {
+  "type": "test.key",
+  "key": "W"
+ },
+ {
+  "type": "test.wait",
+  "frames": 6,
+  "ms": 90
+ },
+ {
+  "type": "test.key",
+  "key": "D"
+ },
+ {
+  "type": "test.wait",
+  "frames": 6,
+  "ms": 90
+ },
+ {
+  "type": "test.key",
+  "key": "1"
+ },
+ {
+  "type": "test.wait",
+  "frames": 6,
+  "ms": 90
+ },
+ {
+  "type": "test.key",
+  "key": "2"
+ },
+ {
+  "type": "test.wait",
+  "frames": 6,
+  "ms": 90
+ },
+ {
+  "type": "test.key",
+  "key": "Left Shift"
+ },
+ {
+  "type": "test.wait",
+  "frames": 6,
+  "ms": 90
+ },
+ {
+  "type": "test.key",
+  "key": "Return"
+ },
+ {
+  "type": "test.wait",
+  "frames": 6,
+  "ms": 90
+ },
+ {
+  "type": "test.key",
+  "key": "W"
+ },
+ {
+  "type": "test.wait",
+  "frames": 6,
+  "ms": 90
+ },
+ {
+  "type": "test.key",
+  "key": "A"
+ },
+ {
+  "type": "test.wait",
+  "frames": 6,
+  "ms": 90
+ },
+ {
+  "type": "test.key",
+  "key": "S"
+ },
+ {
+  "type": "test.wait",
+  "frames": 6,
+  "ms": 90
+ },
+ {
+  "type": "test.key",
+  "key": "D"
+ },
+ {
+  "type": "test.wait",
+  "frames": 6,
+  "ms": 90
+ },
+ {
+  "type": "test.key",
+  "key": "Space"
+ },
+ {
+  "type": "test.wait",
+  "frames": 6,
+  "ms": 90
+ },
+ {
+  "type": "test.key",
+  "key": "W"
+ },
+ {
+  "type": "test.wait",
+  "frames": 6,
+  "ms": 90
+ },
+ {
+  "type": "test.key",
+  "key": "D"
+ },
+ {
+  "type": "test.wait",
+  "frames": 6,
+  "ms": 90
+ },
+ {
+  "type": "test.key",
+  "key": "1"
+ },
+ {
+  "type": "test.wait",
+  "frames": 6,
+  "ms": 90
+ },
+ {
+  "type": "test.key",
+  "key": "2"
+ },
+ {
+  "type": "test.wait",
+  "frames": 6,
+  "ms": 90
+ },
+ {
+  "type": "test.key",
+  "key": "Left Shift"
+ },
+ {
+  "type": "test.wait",
+  "frames": 6,
+  "ms": 90
+ },
+ {
+  "type": "test.key",
+  "key": "Return"
+ },
+ {
+  "type": "test.wait",
+  "frames": 6,
+  "ms": 90
+ },
+ {
+  "type": "test.key",
+  "key": "W"
+ },
+ {
+  "type": "test.wait",
+  "frames": 6,
+  "ms": 90
+ },
+ {
+  "type": "test.key",
+  "key": "A"
+ },
+ {
+  "type": "test.wait",
+  "frames": 6,
+  "ms": 90
+ },
+ {
+  "type": "test.key",
+  "key": "S"
+ },
+ {
+  "type": "test.wait",
+  "frames": 6,
+  "ms": 90
+ },
+ {
+  "type": "test.key",
+  "key": "D"
+ },
+ {
+  "type": "test.wait",
+  "frames": 6,
+  "ms": 90
+ },
+ {
+  "type": "test.key",
+  "key": "Space"
+ },
+ {
+  "type": "test.wait",
+  "frames": 6,
+  "ms": 90
+ },
+ {
+  "type": "test.key",
+  "key": "W"
+ },
+ {
+  "type": "test.wait",
+  "frames": 6,
+  "ms": 90
+ },
+ {
+  "type": "test.key",
+  "key": "D"
+ },
+ {
+  "type": "test.wait",
+  "frames": 6,
+  "ms": 90
+ },
+ {
+  "type": "test.key",
+  "key": "1"
+ },
+ {
+  "type": "test.wait",
+  "frames": 6,
+  "ms": 90
+ },
+ {
+  "type": "test.key",
+  "key": "2"
+ },
+ {
+  "type": "test.wait",
+  "frames": 6,
+  "ms": 90
+ },
+ {
+  "type": "test.key",
+  "key": "Left Shift"
+ },
+ {
+  "type": "test.wait",
+  "frames": 6,
+  "ms": 90
+ },
+ {
+  "type": "test.key",
+  "key": "Return"
+ },
+ {
+  "type": "test.wait",
+  "frames": 6,
+  "ms": 90
+ },
+ {
+  "type": "test.key",
+  "key": "W"
+ },
+ {
+  "type": "test.wait",
+  "frames": 6,
+  "ms": 90
+ },
+ {
+  "type": "test.key",
+  "key": "A"
+ },
+ {
+  "type": "test.wait",
+  "frames": 6,
+  "ms": 90
+ },
+ {
+  "type": "test.key",
+  "key": "S"
+ },
+ {
+  "type": "test.wait",
+  "frames": 6,
+  "ms": 90
+ },
+ {
+  "type": "test.key",
+  "key": "D"
+ },
+ {
+  "type": "test.wait",
+  "frames": 6,
+  "ms": 90
+ },
+ {
+  "type": "test.key",
+  "key": "Space"
+ },
+ {
+  "type": "test.wait",
+  "frames": 6,
+  "ms": 90
+ },
+ {
+  "type": "test.key",
+  "key": "W"
+ },
+ {
+  "type": "test.wait",
+  "frames": 6,
+  "ms": 90
+ },
+ {
+  "type": "test.key",
+  "key": "D"
+ },
+ {
+  "type": "test.wait",
+  "frames": 6,
+  "ms": 90
+ },
+ {
+  "type": "test.key",
+  "key": "1"
+ },
+ {
+  "type": "test.wait",
+  "frames": 6,
+  "ms": 90
+ },
+ {
+  "type": "test.key",
+  "key": "2"
+ },
+ {
+  "type": "test.wait",
+  "frames": 6,
+  "ms": 90
+ },
+ {
+  "type": "test.key",
+  "key": "Left Shift"
+ },
+ {
+  "type": "test.wait",
+  "frames": 6,
+  "ms": 90
+ },
+ {
+  "type": "test.key",
+  "key": "Return"
+ },
+ {
+  "type": "test.wait",
+  "frames": 6,
+  "ms": 90
+ },
+ {
+  "type": "test.key",
+  "key": "W"
+ },
+ {
+  "type": "test.wait",
+  "frames": 6,
+  "ms": 90
+ },
+ {
+  "type": "test.key",
+  "key": "A"
+ },
+ {
+  "type": "test.wait",
+  "frames": 6,
+  "ms": 90
+ },
+ {
+  "type": "test.key",
+  "key": "S"
+ },
+ {
+  "type": "test.wait",
+  "frames": 6,
+  "ms": 90
+ },
+ {
+  "type": "test.key",
+  "key": "D"
+ },
+ {
+  "type": "test.wait",
+  "frames": 6,
+  "ms": 90
+ },
+ {
+  "type": "test.key",
+  "key": "Space"
+ },
+ {
+  "type": "test.wait",
+  "frames": 6,
+  "ms": 90
+ },
+ {
+  "type": "test.key",
+  "key": "W"
+ },
+ {
+  "type": "test.wait",
+  "frames": 6,
+  "ms": 90
+ },
+ {
+  "type": "test.key",
+  "key": "D"
+ },
+ {
+  "type": "test.wait",
+  "frames": 6,
+  "ms": 90
+ },
+ {
+  "type": "test.key",
+  "key": "1"
+ },
+ {
+  "type": "test.wait",
+  "frames": 6,
+  "ms": 90
+ },
+ {
+  "type": "test.key",
+  "key": "2"
+ },
+ {
+  "type": "test.wait",
+  "frames": 6,
+  "ms": 90
+ },
+ {
+  "type": "test.key",
+  "key": "Left Shift"
+ },
+ {
+  "type": "test.wait",
+  "frames": 6,
+  "ms": 90
+ },
+ {
+  "type": "test.expect",
+  "playing": true
+ },
+ {
+  "type": "editor.stop"
+ },
+ {
+  "type": "test.wait",
+  "frames": 10
+ },
+ {
+  "type": "test.expect",
+  "playing": false
+ },
+ {
+  "type": "test.exit"
+ }
+]

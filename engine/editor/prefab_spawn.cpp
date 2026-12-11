@@ -35,7 +35,7 @@ const Prefab* PrefabSpawner::load(const std::string& path)
 }
 
 flecs::entity PrefabSpawner::spawn(Scene& scene, const std::string& path, const float world[3][4], flecs::entity parent,
-                                   std::vector<uint64_t>* created)
+                                   std::vector<uint64_t>* created, std::vector<std::string>* names)
 {
     const Prefab* def = load(path);
     if (!def)
@@ -73,11 +73,12 @@ flecs::entity PrefabSpawner::spawn(Scene& scene, const std::string& path, const 
                 mesh = displaced >= 0 && meshes_->has(uint32_t(displaced)) ? displaced : pak_->findMesh(p.mesh);
             }
             if (mesh >= 0)
-                e = meshes_->spawn(scene, *pak_, uint32_t(mesh), w, meshes_->materialOf(p.material), p.hidden);
+                e = meshes_->spawn(scene, *pak_, uint32_t(mesh), w, meshes_->materialOf(p.material), p.hidden, p.traced);
             if (!e) {
                 if (warned_.insert(path + "|" + p.mesh).second)
-                    FX_WARN("prefab: %s: mesh %s has no free runtime slot (left out; a mesh new to the scene: reload it)", path.c_str(),
-                            p.mesh.c_str());
+                    FX_WARN("prefab: %s: mesh %s has no free runtime slot (left out). More copies alive than its pool: set \"pool\" in the "
+                            "prefab (32 without it); a mesh new to the scene: reload it",
+                            path.c_str(), p.mesh.c_str());
                 if (!isRoot) {
                     Made m;
                     m.e = up->second.e;
@@ -109,6 +110,8 @@ flecs::entity PrefabSpawner::spawn(Scene& scene, const std::string& path, const 
         }
         if (p.audioListener)
             e.set<AudioListener>(*p.audioListener);
+        if (p.acoustics)  // (a swarm's meshes out of the sound's scene: "excluded")
+            e.set<AcousticSurface>(*p.acoustics);
         if (p.body)
             e.set<PhysicsBody>(*p.body);
         if (p.collider)
@@ -121,6 +124,8 @@ flecs::entity PrefabSpawner::spawn(Scene& scene, const std::string& path, const 
             addScripts_(e.id(), p.scripts);
         if (created)
             created->push_back(e.id());
+        if (names)
+            names->push_back(p.name);
         Made m;
         m.e = e;
         std::memcpy(m.offset, identity, sizeof(identity));

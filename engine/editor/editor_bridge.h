@@ -399,7 +399,8 @@ public:
     bool meshBounds(uint32_t index, float3& center, float3& half) const;
     void setWorldLive(uint32_t index, const float world[3][4]);    // during a drag: no undo step
     void commitWorld(uint32_t index, const float before[3][4]);   // end of a drag: one undo step
-    void toolsChanged();                                          // tool keys: tell the page
+    void toolsChanged();                                          // tool keys: tell the page (the tools alone)
+    void selectionChanged();                                      // after selectMode / selectMany: tell the page
     TerrainEditor* terrainEditor() const { return terrain_; }
     // A finished brush stroke (TerrainEditor::endStroke's id): one undo step.
     void terrainEdited(uint32_t edit);

@@ -1,0 +1,27 @@
+# The small things of a fight, each one mesh with one glowing material. Forward is +Y.
+
+# Bolt: the player's shot, a long shard of light.
+bolt = sphere(1.0, segs=6) | scale(0.1, 0.5, 0.1)
+  | mat("bolt_light", color=(0.3, 0.95, 1.0), emissive=(0.2, 0.9, 1.0), emissive_strength=10.0)
+
+# Spit: a Spitter's shot.
+spit = sphere(0.24, segs=6)
+  | mat("spit_light", color=(1.0, 0.35, 0.1), emissive=(1.0, 0.3, 0.05), emissive_strength=10.0)
+
+# Shard: what a drone leaves behind, picked up for experience.
+shard = sphere(1.0, segs=4) | scale(0.13, 0.13, 0.24)
+  | mat("shard_light", color=(0.6, 1.0, 0.3), emissive=(0.5, 1.0, 0.2), emissive_strength=7.0)
+
+# Saw: a blade that circles the player. Flat on the ground plane, pivot at its middle.
+_disc = cyl(0.5, 0.05, segs=12)
+_tooth = box(0.18, 0.18, 0.05, at=[(0.52, 0, 0), (0.37, 0.37, 0), (0, 0.52, 0), (-0.37, 0.37, 0), (-0.52, 0, 0), (-0.37, -0.37, 0), (0, -0.52, 0), (0.37, -0.37, 0)])
+saw = _disc | add(_tooth)
+  | mat("saw_metal", color=(0.95, 0.75, 0.3), metallic=0.7, roughness=0.3, emissive=(1.0, 0.55, 0.1), emissive_strength=1.5)
+
+# Beam: one metre of lightning from its pivot forward; the game stretches it between two drones.
+beam = box(0.07, 1.0, 0.07, at=(0, 0.5, 0))
+  | mat("beam_light", color=(0.8, 0.7, 1.0), emissive=(0.7, 0.6, 1.0), emissive_strength=14.0)
+
+# Ring: a shockwave, one metre in radius; the game grows it.
+ring = torus(1.0, 0.045)
+  | mat("ring_light", color=(0.3, 0.95, 1.0), emissive=(0.2, 0.9, 1.0), emissive_strength=8.0)

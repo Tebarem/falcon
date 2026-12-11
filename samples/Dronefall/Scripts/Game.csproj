@@ -1,0 +1,24 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- The game. The editor builds it into ../Cache/Scripts/bin/Game.dll whenever a source
+       changes (and File > Build Scripts); Play starts it, Stop ends it. -->
+  <PropertyGroup>
+    <AssemblyName>Game</AssemblyName>
+    <RootNamespace>Dronefall</RootNamespace>
+    <TargetFramework>net10.0</TargetFramework>
+    <LangVersion>latest</LangVersion>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <!-- Hosted by the engine: a runtimeconfig.json, and Falcon.Engine.dll copied next to the game. -->
+    <EnableDynamicLoading>true</EnableDynamicLoading>
+    <OutputPath>$(MSBuildThisFileDirectory)../Cache/Scripts/bin/</OutputPath>
+    <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
+    <!-- The game registers itself from a [ModuleInitializer] (Game.Register). -->
+    <NoWarn>$(NoWarn);CA2255</NoWarn>
+  </PropertyGroup>
+  <ItemGroup>
+    <Reference Include="Falcon.Engine">
+      <HintPath>$(FalconEngineDir)Falcon.Engine.dll</HintPath>
+    </Reference>
+  </ItemGroup>
+</Project>

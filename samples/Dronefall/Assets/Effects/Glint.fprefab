@@ -1,0 +1,95 @@
+{
+  "format": 1,
+  "name": "Glint",
+  "entities": [
+    {
+      "id": "0",
+      "name": "Glint",
+      "kind": "empty",
+      "particleEffect": {
+        "maxParticles": 600,
+        "lifetime": {
+          "mode": "range",
+          "a": 0.3,
+          "b": 0.6
+        },
+        "damping": 3,
+        "color": true,
+        "brightness": 6,
+        "gradient": {
+          "mode": "gradient",
+          "gradientA": {
+            "colors": [
+              [
+                0,
+                0.8,
+                1,
+                0.5
+              ],
+              [
+                1,
+                0.4,
+                1,
+                0.15
+              ]
+            ],
+            "alphas": [
+              [
+                0,
+                1
+              ],
+              [
+                0.6,
+                1
+              ],
+              [
+                1,
+                0
+              ]
+            ]
+          }
+        },
+        "size": true,
+        "initialScale": {
+          "mode": "range",
+          "a": 0.07,
+          "b": 0.15
+        },
+        "scale": {
+          "mode": "curve",
+          "curveA": [
+            [
+              0,
+              1
+            ],
+            [
+              1,
+              0.2
+            ]
+          ]
+        },
+        "force": true,
+        "forceDirection": [
+          0,
+          2.5,
+          0
+        ]
+      },
+      "particleSphereEmitter": {
+        "loop": true,
+        "burst": 0,
+        "rate": 0,
+        "radius": 0.3,
+        "velocity": {
+          "mode": "range",
+          "a": 1,
+          "b": 3.5
+        }
+      },
+      "particleSprite": {
+        "material": "Assets/Effects/Glow.fmat",
+        "blend": "additive"
+      }
+    }
+  ]
+}

@@ -1,0 +1,117 @@
+{
+  "format": 1,
+  "name": "Flash",
+  "entities": [
+    {
+      "id": "0",
+      "name": "Flash",
+      "kind": "empty",
+      "particleEffect": {
+        "maxParticles": 64,
+        "lifetime": {
+          "mode": "range",
+          "a": 0.13,
+          "b": 0.18
+        },
+        "color": true,
+        "brightness": 9,
+        "gradient": {
+          "mode": "gradient",
+          "gradientA": {
+            "colors": [
+              [
+                0,
+                1,
+                0.9,
+                0.7
+              ],
+              [
+                0.4,
+                1,
+                0.55,
+                0.15
+              ],
+              [
+                1,
+                0.8,
+                0.2,
+                0.05
+              ]
+            ],
+            "alphas": [
+              [
+                0,
+                1
+              ],
+              [
+                0.5,
+                0.8
+              ],
+              [
+                1,
+                0
+              ]
+            ]
+          }
+        },
+        "size": true,
+        "initialScale": {
+          "mode": "range",
+          "a": 1.8,
+          "b": 2.4
+        },
+        "scale": {
+          "mode": "curve",
+          "curveA": [
+            [
+              0,
+              0.4
+            ],
+            [
+              0.3,
+              1
+            ],
+            [
+              1,
+              0.7
+            ]
+          ]
+        }
+      },
+      "particleSphereEmitter": {
+        "loop": true,
+        "burst": 0,
+        "rate": 0,
+        "radius": 0.05,
+        "velocity": 0
+      },
+      "particleSprite": {
+        "material": "Assets/Effects/Glow.fmat",
+        "blend": "additive"
+      },
+      "particleLight": {
+        "lightColor": [
+          1,
+          0.55,
+          0.2,
+          1
+        ],
+        "intensity": {
+          "mode": "curve",
+          "curveA": [
+            [
+              0,
+              90
+            ],
+            [
+              1,
+              0
+            ]
+          ]
+        },
+        "range": 8,
+        "maxLights": 6
+      }
+    }
+  ]
+}

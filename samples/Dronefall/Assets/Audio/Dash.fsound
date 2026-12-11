@@ -1,0 +1,16 @@
+{
+  "format": 1,
+  "name": "Dash",
+  "clips": [
+    "Assets/Audio/Clips/thrusterFire_000.ogg",
+    "Assets/Audio/Clips/thrusterFire_001.ogg"
+  ],
+  "volume": -9,
+  "volumeRandom": 1,
+  "pitchRandom": 1.0,
+  "selection": "shuffle",
+  "spatial": false,
+  "bus": "sfx",
+  "maxInstances": 2,
+  "cooldown": 150
+}

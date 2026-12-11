@@ -1,0 +1,17 @@
+{
+  "format": 1,
+  "name": "Hurt",
+  "clips": [
+    "Assets/Audio/Clips/impactPunch_heavy_000.ogg",
+    "Assets/Audio/Clips/impactPunch_heavy_001.ogg",
+    "Assets/Audio/Clips/impactPunch_heavy_002.ogg"
+  ],
+  "volume": -4,
+  "volumeRandom": 1,
+  "pitchRandom": 1.0,
+  "selection": "shuffle",
+  "spatial": false,
+  "bus": "sfx",
+  "maxInstances": 2,
+  "cooldown": 120
+}

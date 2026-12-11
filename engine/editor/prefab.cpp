@@ -69,6 +69,7 @@ bool readPrefabFile(const std::string& path, Prefab& out, std::string& error)
         SDL_free(text);
         out = {};
         out.name = j.getString("name", std::filesystem::path(path).stem().string().c_str());
+        out.pool = uint32_t(std::clamp(j.getNumber("pool", 0.0), 0.0, 65536.0));
         if (const Json* list = j.get("entities"))
             for (const Json& e : list->array) {
                 PrefabEntity p;
@@ -79,6 +80,7 @@ bool readPrefabFile(const std::string& path, Prefab& out, std::string& error)
                 p.mesh = e.getString("mesh");
                 p.material = e.getString("material");
                 p.hidden = e.getBool("hidden");
+                p.traced = e.getBool("traced", true);
                 if (const Json* l = e.get("local"); l && l->array.size() == 12)
                     for (int k = 0; k < 12; ++k)
                         p.local[k / 4][k % 4] = float(l->array[size_t(k)].number);
@@ -135,7 +137,10 @@ bool readPrefabFile(const std::string& path, Prefab& out, std::string& error)
 bool writePrefab(const std::string& path, const Prefab& prefab, std::string& error)
 {
     JsonWriter w;
-    w.beginObject().value("format", 1u).value("name", prefab.name).beginArray("entities");
+    w.beginObject().value("format", 1u).value("name", prefab.name);
+    if (prefab.pool)
+        w.value("pool", prefab.pool);
+    w.beginArray("entities");
     for (const PrefabEntity& e : prefab.entities) {
         w.beginObject().value("id", e.id);
         if (!e.parent.empty())
@@ -153,6 +158,8 @@ bool writePrefab(const std::string& path, const Prefab& prefab, std::string& err
         }
         if (e.hidden)
             w.value("hidden", true);
+        if (!e.traced)
+            w.value("traced", false);
         if (e.light)
             writeLightJson(w, *e.light);
         if (e.camera)
@@ -251,6 +258,7 @@ bool flatten(const std::string& projectDir, const std::string& path, Prefab& out
     stack.push_back(key);
     out = {};
     out.name = file.name;
+    out.pool = file.pool;
     for (PrefabEntity& e : file.entities) {
         if (e.kind != "prefab") {
             out.entities.push_back(std::move(e));

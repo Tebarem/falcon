@@ -41,7 +41,8 @@ produces each game twice from the same source:
     change SDL's keyboard state.
 - **Finding under an entity (API v10):** `Entity.Find(name, under)` finds a descendant of `under` by name, for
   example a character's bone once its skeleton is expanded: `Entity.Find("foot_l", soldier)`. Bone names repeat
-  across characters, so `Entity.Find(name)` alone finds the first one.
+  across characters, so `Entity.Find(name)` alone finds the first one. The entities of a prefab a game spawned
+  (`Prefab.Spawn`) are found this way too, by their names in the prefab.
 - **Hiding bones (API v11), for first person:** `Animation.HideBone(character, "head")` hides a bone and
   everything below it; `HideBone(character, "head", false)` shows it again, and `Animation.IsBoneHidden` asks.
   - Only the eye loses them; the shadows keep the whole character, head included. Each skinned vertex has two
@@ -482,7 +483,9 @@ MyWorld/
 - `<name>.exe` started alone plays `Game/` (`gamescripts::shippedProject`). `--hidden`, `--frames`,
   `--scene` and the like still apply.
 - **A project's game on its own:** `falcon.exe --project <dir>` without `--editor` loads the published
-  game, or else the editor's last build (when it was built for this engine). `--audio-bake` doesn't
+  game, or else the editor's last build (when it was built for this engine); when both are there,
+  the newer of the two, so a project built once and worked on since runs its scripts as they are
+  now. It never builds scripts itself: the editor does. `--audio-bake` doesn't
   (a tool: it bakes the scene as saved). The project's `UI/Game/index.html`, when there is one, is
   the game's HTML UI.
 - **Scene.Load (API v26):** `Scene.Current` is the scene playing (its path in the project), and

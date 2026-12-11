@@ -70,6 +70,9 @@
   {"type": "editor.stop"},
   {"type": "test.wait", "frames": 10, "ms": 300},
   {"type": "test.expect", "playing": false, "runtimeMeshes": {"spawned": 0}},
+  // For editor_prefab_pool (the next session reserves its slots when the scene loads).
+  {"type": "test.writeFile", "path": "Assets/Swarm.fprefab",
+   "text": "{\n  \"format\": 1,\n  \"name\": \"Swarm\",\n  \"pool\": 200,\n  \"entities\": [\n    {\n      \"id\": \"0\",\n      \"name\": \"Swarm\",\n      \"kind\": \"mesh\",\n      \"mesh\": \"cube\"\n    },\n    {\n      \"id\": \"1\",\n      \"parent\": \"0\",\n      \"name\": \"Eye\",\n      \"kind\": \"empty\",\n      \"local\": [1, 0, 0, 0, 0, 1, 0, 0.6, 0, 0, 1, 0]\n    }\n  ]\n}\n"},
   {"type": "editor.scene.save"},
   {"type": "test.wait", "frames": 5, "ms": 300},
   {"type": "test.exit"}

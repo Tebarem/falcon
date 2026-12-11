@@ -1,0 +1,16 @@
+{
+  "format": 1,
+  "name": "Glow",
+  "baseColor": [
+    1,
+    1,
+    1,
+    1
+  ],
+  "metallic": 0,
+  "roughness": 1.0,
+  "alpha": "blend",
+  "textures": {
+    "baseColor": "Assets/Effects/glow.png"
+  }
+}

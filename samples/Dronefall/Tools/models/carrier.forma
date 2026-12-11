@@ -1,0 +1,17 @@
+# Carrier: the boss, a disc about 5 m across that launches Gnats from the bays under it.
+# Forward is +Y. Two parts, one material each.
+_disc = revolve([(0.0, -0.55), (1.2, -0.5), (2.3, -0.12), (2.45, 0.08), (1.7, 0.42), (0.8, 0.6), (0.0, 0.62)], segs=12)
+_bridge = revolve([(0.0, 0.55), (0.7, 0.58), (0.62, 1.0), (0.0, 1.12)], segs=8)
+_arm = box(0.5, 1.4, 0.3, at=[(-2.15, 0, 0.0), (2.15, 0, 0.0)]) | bevel(vertical, 0.1)
+_prow = box(0.9, 0.8, 0.35, at=(0, 2.2, -0.05)) | bevel(vertical, 0.15)
+_fin = box(0.16, 1.1, 0.9, at=(0, -2.0, 0.6))
+carrier_hull = _disc | add(_bridge) | add(_arm) | add(_prow) | add(_fin)
+  | mat("carrier_metal", color=(0.2, 0.2, 0.27), metallic=0.6, roughness=0.42)
+
+_rim = torus(2.44, 0.07, at=(0, 0, 0.05))
+_eye = box(1.0, 0.14, 0.2, at=(0, 2.6, -0.02)) | bevel(vertical, 0.04)
+_bay = cyl(0.4, 0.12, segs=8, at=[(-1.1, 0.7, -0.5), (1.1, 0.7, -0.5), (-1.1, -0.7, -0.5), (1.1, -0.7, -0.5)])
+_core = cyl(0.7, 0.14, segs=10, at=(0, 0, -0.58))
+_window = pipe(0.68, 0.6, 0.12) | move(0, 0, 0.72)
+carrier_glow = _rim | add(_eye) | add(_bay) | add(_core) | add(_window)
+  | mat("carrier_glow", color=(1.0, 0.15, 0.3), emissive=(1.0, 0.1, 0.28), emissive_strength=7.0)

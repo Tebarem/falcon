@@ -1,0 +1,8 @@
+{
+  "format": 1,
+  "name": "Spit",
+  "pool": 128,
+  "entities": [
+    {"id": "0", "name": "Spit", "kind": "mesh", "traced": false, "mesh": "spit", "acoustics": {"excluded": true}}
+  ]
+}

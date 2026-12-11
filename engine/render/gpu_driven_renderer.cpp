@@ -1154,8 +1154,8 @@ void GpuDrivenRenderer::streamInstances(SDL_GPUCommandBuffer* cmd, const std::ve
         for (const fpak::InstanceGpu* r : {&old, static_cast<const fpak::InstanceGpu*>(&row)}) {
             float3 c;
             float radius;
-            if ((r->flags & (fpak::kInstanceSkinned | fpak::kInstanceHidden)) || !sphere(*r, c, radius))
-                continue;
+            if ((r->flags & (fpak::kInstanceSkinned | fpak::kInstanceHidden | fpak::kInstanceUntraced)) || !sphere(*r, c, radius))
+                continue;  // (not in the traced scene: the probes see no change)
             for (int a = 0; a < 3; ++a) {
                 moveBox[a] = moved ? std::min(moveBox[a], (&c.x)[a] - radius) : (&c.x)[a] - radius;
                 moveBox[3 + a] = moved ? std::max(moveBox[3 + a], (&c.x)[a] + radius) : (&c.x)[a] + radius;
@@ -1179,6 +1179,8 @@ void GpuDrivenRenderer::streamInstances(SDL_GPUCommandBuffer* cmd, const std::ve
             for (const fpak::InstanceGpu* r : {&old, static_cast<const fpak::InstanceGpu*>(&row)}) {
                 float3 c;
                 float radius;
+                if (r->flags & fpak::kInstanceUntraced)
+                    continue;
                 if (!(r->flags & fpak::kInstanceSkinned) && sphere(*r, c, radius))
                     for (int a = 0; a < 3; ++a) {
                         giBox[a] = giShown ? std::min(giBox[a], (&c.x)[a] - radius) : (&c.x)[a] - radius;

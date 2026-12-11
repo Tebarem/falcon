@@ -1,0 +1,9 @@
+{
+  "format": 1,
+  "name": "Carrier",
+  "pool": 4,
+  "entities": [
+    {"id": "0", "name": "Carrier", "kind": "mesh", "traced": false, "mesh": "carrier_hull", "acoustics": {"excluded": true}},
+    {"id": "1", "parent": "0", "name": "Glow", "kind": "mesh", "traced": false, "mesh": "carrier_glow", "local": [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0], "acoustics": {"excluded": true}}
+  ]
+}

@@ -2607,6 +2607,19 @@ void EditorBridge::commitWorld(uint32_t index, const float before[3][4])
 
 void EditorBridge::toolsChanged()
 {
+    // The tools alone (a part of the state: the page takes what a message has): a tool key is
+    // pressed often, and the whole state made the page build every panel again.
+    if (uvPanel_)
+        sendLevelUvs();  // (the chosen elements may have changed)
+    JsonWriter w;
+    w.beginObject().value("type", "editor.state");
+    writeTools(w);
+    w.endObject();
+    ui_->send(w.str());
+}
+
+void EditorBridge::selectionChanged()
+{
     sendState(false);
 }
 

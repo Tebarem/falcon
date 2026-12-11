@@ -210,7 +210,7 @@ void SceneView::boxSelect(float2 a, float2 b, uint32_t mode)
         if (float2 p; project(c, p) && p.x >= lo.x && p.x <= hi.x && p.y >= lo.y && p.y <= hi.y)
             inside.push_back(index);
     bridge_->selectMany(inside, EditorBridge::SelectMode(mode));
-    bridge_->toolsChanged();
+    bridge_->selectionChanged();
 }
 
 void SceneView::elementsMoved(const float delta[3][4], bool commit, bool cancel)

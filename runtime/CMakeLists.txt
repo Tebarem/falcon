@@ -1254,6 +1254,8 @@ if(FALCON_UI)
   #   editor_particle_models - particles drawn as cubes (a Model Renderer: counted, at most its Max models,
   #                       none without slots; editor_particle_models_drawn), a game's spawned prefab
   #                       with a mesh, a body and a collider resting on a floor, deleted at Stop
+  #   editor_prefab_pool - a prefab's "pool": 150 copies of it spawned by a game (32 without it), each one's
+  #     parts found by their names in the prefab
   set(vdir "${CMAKE_BINARY_DIR}/test/vfx")
   file(MAKE_DIRECTORY "${vdir}")
   add_test(NAME vfx_project_clean COMMAND "${CMAKE_COMMAND}" "-DDIR=${vdir}/projects" -P "${scripts}/clean_dir.cmake")
@@ -1288,6 +1290,9 @@ if(FALCON_UI)
   add_test(NAME editor_particle_models_drawn COMMAND falcon_imgdiff "${vdir}/models_on.png" "${vdir}/models_off.png"
     --tolerance 20 --min-pixels 3000 --max-pixels 100000000 --out "${vdir}/models_diff.png")
   set_tests_properties(editor_particle_models_drawn PROPERTIES DEPENDS editor_particle_models)
+  add_test(NAME editor_prefab_pool COMMAND falcon --hidden --editor --no-prefs --no-relaunch
+    --project "${vdir}/projects/VFX Test" --editor-script "${scripts}/editor_prefab_pool.json" --frames 1000000)
+  set_tests_properties(editor_prefab_pool PROPERTIES WORKING_DIRECTORY "${vdir}" FIXTURES_REQUIRED vfx_project DEPENDS editor_particle_models)
   foreach(case "drawn;decals_on;decals_off;2000" "parallax;decals_on;decals_flat;300")
     list(GET case 0 name)
     list(GET case 1 a)
@@ -1606,6 +1611,41 @@ if(FALCON_UI)
     DEPENDS editor_game_build)
   add_test(NAME game_build_ran COMMAND "${CMAKE_COMMAND}" -E cat "${sdir}/game_started.txt")
   set_tests_properties(game_build_ran PROPERTIES PASS_REGULAR_EXPRESSION "started, aot True, scene False" DEPENDS game_build_run)
+
+  # The sample game (samples/Dronefall), from a copy of what a checkout has of it:
+  #   sample_game_copy  - the files git tracks, into the test's folder (no Cache, cooked scene or Build)
+  #   sample_game_open  - the editor opens it: the scene cooked, the scripts built, Play and Stop
+  #   sample_game_demo  - the game on its own, playing itself (Scripts/Demo.cs) with seed 1 at 16 times
+  #                       real time: no error, and it leaves two minutes into the run
+  #   sample_game_again - the same once more
+  #   sample_game_same  - both runs logged the same lines (a checksum of the simulation every half minute)
+  #   sample_game_keys  - Play in the editor with keys pressed (the page gets key events while the game's
+  #                       page is up: two JavaScript runtimes on the UI thread)
+  #   sample_game_play_keys - played by hand in the editor: a clicked button keeps no focus (Space pressed
+  #                       Play again), and the game's keys are not the page's shortcuts or the scene tools'
+  set(gdir "${CMAKE_BINARY_DIR}/test/sample")
+  file(MAKE_DIRECTORY "${gdir}")
+  add_test(NAME sample_game_copy COMMAND "${CMAKE_COMMAND}" "-DFROM=${CMAKE_SOURCE_DIR}/samples/Dronefall" "-DTO=${gdir}/Dronefall"
+    -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/sample_game_copy.cmake")
+  add_test(NAME sample_game_open COMMAND falcon --hidden --editor --no-prefs --no-relaunch
+    --project "${gdir}/Dronefall" --editor-script "${CMAKE_CURRENT_SOURCE_DIR}/tests/sample_game_open.json" --frames 1000000)
+  set_tests_properties(sample_game_open PROPERTIES WORKING_DIRECTORY "${gdir}" DEPENDS sample_game_copy FIXTURES_SETUP sample_game)
+  foreach(run demo again)
+    add_test(NAME sample_game_${run} COMMAND "${CMAKE_COMMAND}" "-DFALCON=$<TARGET_FILE:falcon>" "-DPROJECT=${gdir}/Dronefall"
+      -DUNTIL=120 "-DOUT=${gdir}/${run}.txt" -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/sample_game_demo.cmake")
+    set_tests_properties(sample_game_${run} PROPERTIES WORKING_DIRECTORY "${gdir}" FIXTURES_REQUIRED sample_game)
+  endforeach()
+  set_tests_properties(sample_game_again PROPERTIES DEPENDS sample_game_demo)
+  add_test(NAME sample_game_same COMMAND "${CMAKE_COMMAND}" -E compare_files "${gdir}/demo.txt" "${gdir}/again.txt")
+  set_tests_properties(sample_game_same PROPERTIES DEPENDS "sample_game_demo;sample_game_again")
+  add_test(NAME sample_game_keys COMMAND falcon --hidden --editor --no-prefs --no-relaunch
+    --project "${gdir}/Dronefall" --editor-script "${CMAKE_CURRENT_SOURCE_DIR}/tests/sample_game_keys.json" --frames 1000000)
+  set_tests_properties(sample_game_keys PROPERTIES WORKING_DIRECTORY "${gdir}" FIXTURES_REQUIRED sample_game)
+  add_test(NAME sample_game_play_keys COMMAND falcon --hidden --editor --no-prefs --no-relaunch
+    --project "${gdir}/Dronefall" --editor-script "${CMAKE_CURRENT_SOURCE_DIR}/tests/sample_game_play_keys.json" --frames 1000000)
+  set_tests_properties(sample_game_play_keys PROPERTIES WORKING_DIRECTORY "${gdir}" FIXTURES_REQUIRED sample_game)
+  # The editor may build the scripts again while a run on its own loads them.
+  set_tests_properties(sample_game_demo sample_game_again sample_game_keys sample_game_play_keys PROPERTIES RESOURCE_LOCK sample_game_project)
 endif()
 
 # Audio tests (no scene, no GPU work to speak of): --hidden mixes on the null device from the fixed

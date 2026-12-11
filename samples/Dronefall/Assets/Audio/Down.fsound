@@ -1,0 +1,16 @@
+{
+  "format": 1,
+  "name": "Down",
+  "clips": [
+    "Assets/Audio/Clips/error_004.ogg"
+  ],
+  "volume": -4,
+  "volumeRandom": 1,
+  "pitchRandom": 0,
+  "selection": "shuffle",
+  "spatial": false,
+  "bus": "ui",
+  "maxInstances": 1,
+  "cooldown": 500,
+  "pitch": -4
+}

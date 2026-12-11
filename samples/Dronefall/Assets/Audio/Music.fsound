@@ -1,0 +1,12 @@
+{
+  "format": 1,
+  "name": "Music",
+  "clips": [
+    "Assets/Audio/Music/loop.ogg"
+  ],
+  "volume": -11,
+  "loop": true,
+  "spatial": false,
+  "bus": "music",
+  "vary": false
+}

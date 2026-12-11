@@ -1,0 +1,74 @@
+<!doctype html>
+<!-- Dronefall's screens: the HUD, the level-up cards, and the title, pause and end screens. The
+     game (Scripts/Screens.cs) says what to show; clicks and nothing else go back to it. -->
+<html lang="en">
+
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy"
+    content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'">
+  <title>Dronefall</title>
+  <link rel="stylesheet" href="game.css">
+</head>
+
+<body data-state="loading">
+  <!-- The HUD: while a run is on. -->
+  <div class="hud">
+    <div class="xp" aria-label="Experience">
+      <div class="xp-fill" id="xp-fill"></div>
+    </div>
+    <div class="level"><span>LEVEL</span><b id="level">1</b></div>
+    <div class="clock" id="clock">0:00</div>
+    <div class="boss" id="boss"><span>CARRIER</span><div class="boss-bar"><div class="boss-fill" id="boss-fill"></div></div></div>
+    <div class="kills"><b id="kills">0</b><span>DOWNED</span></div>
+    <div class="health" aria-label="Health">
+      <div class="health-bar"><div class="health-fill" id="health-fill"></div></div>
+      <div class="health-text"><b id="health">100</b><span id="health-max">/ 100</span></div>
+    </div>
+    <div class="dash" id="dash"><div class="dash-fill" id="dash-fill"></div><span>DASH</span></div>
+    <div class="slots" id="slots"></div>
+  </div>
+
+  <div class="hurt" id="hurt"></div>
+
+  <!-- A level gained: three offers. -->
+  <div class="screen choose">
+    <h2>LEVEL UP</h2>
+    <div class="cards" id="cards"></div>
+    <p class="hint">Click a card, or press <kbd>1</kbd> <kbd>2</kbd> <kbd>3</kbd></p>
+  </div>
+
+  <div class="screen title">
+    <h1>DRONEFALL</h1>
+    <p class="tag">Hold the arena for eight minutes.</p>
+    <button type="button" id="start">START <kbd>Enter</kbd></button>
+    <dl class="keys">
+      <dt><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd></dt><dd>move</dd>
+      <dt><kbd>Mouse</kbd></dt><dd>look</dd>
+      <dt><kbd>Space</kbd></dt><dd>jump</dd>
+      <dt><kbd>Shift</kbd></dt><dd>dash (nothing hurts you)</dd>
+      <dt><kbd>P</kbd></dt><dd>pause</dd>
+    </dl>
+    <p class="hint">Your weapons fire by themselves. Collect the shards.</p>
+  </div>
+
+  <div class="screen paused">
+    <h2>PAUSED</h2>
+    <button type="button" id="resume">RESUME <kbd>P</kbd></button>
+  </div>
+
+  <div class="screen over">
+    <h1 id="over-title">DOWN</h1>
+    <dl class="stats">
+      <dt>Time</dt><dd id="over-time">0:00</dd>
+      <dt>Level</dt><dd id="over-level">1</dd>
+      <dt>Drones downed</dt><dd id="over-kills">0</dd>
+    </dl>
+    <button type="button" id="restart">AGAIN <kbd>Enter</kbd></button>
+  </div>
+
+  <script src="falcon-ui.js"></script>
+  <script src="game.js"></script>
+</body>
+
+</html>

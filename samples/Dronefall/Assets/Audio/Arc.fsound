@@ -1,0 +1,18 @@
+{
+  "format": 1,
+  "name": "Arc",
+  "clips": [
+    "Assets/Audio/Clips/laserLarge_000.ogg",
+    "Assets/Audio/Clips/laserLarge_001.ogg",
+    "Assets/Audio/Clips/laserLarge_002.ogg"
+  ],
+  "volume": -11,
+  "volumeRandom": 1,
+  "pitchRandom": 1.0,
+  "selection": "shuffle",
+  "spatial": false,
+  "bus": "sfx",
+  "maxInstances": 2,
+  "cooldown": 150,
+  "pitch": 4
+}

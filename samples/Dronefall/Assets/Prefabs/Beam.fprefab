@@ -1,0 +1,8 @@
+{
+  "format": 1,
+  "name": "Beam",
+  "pool": 32,
+  "entities": [
+    {"id": "0", "name": "Beam", "kind": "mesh", "traced": false, "mesh": "beam", "acoustics": {"excluded": true}}
+  ]
+}

@@ -1,0 +1,8 @@
+{
+  "format": 1,
+  "name": "Saw",
+  "pool": 8,
+  "entities": [
+    {"id": "0", "name": "Saw", "kind": "mesh", "traced": false, "mesh": "saw", "acoustics": {"excluded": true}}
+  ]
+}

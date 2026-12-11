@@ -1,0 +1,16 @@
+// Editor test (VFX Test project, after editor_particle_models wrote Assets/Swarm.fprefab): a prefab's
+// "pool" keeps that many runtime slots for its mesh (32 without it), so a game spawns 150 copies of it;
+// and a copy's parts answer to their names in the prefab (Entity.Find under its root).
+[
+  {"type": "test.wait", "frames": 30, "ms": 1500},
+  {"type": "test.writeFile", "path": "Scripts/Game.cs",
+   "text": "using System;\nusing System.Numerics;\nusing System.Runtime.CompilerServices;\nusing Falcon;\n\nnamespace VfxTest;\n\n// Test game: 150 copies of a prefab whose \"pool\" is 200 (a prefab's mesh has 32 slots without it).\npublic sealed class VfxGame : Game\n{\n    [ModuleInitializer]\n    internal static void Register() => Register<VfxGame>();\n\n    public override void OnStart()\n    {\n        int made = 0, eyes = 0;\n        for (int i = 0; i < 150; ++i)\n        {\n            Entity copy = Prefab.Spawn(\"Assets/Swarm.fprefab\", new Vector3(10f + i % 15 * 1.5f, 3f + i / 15 * 1.5f, 0f), Quaternion.Identity);\n            if (!copy.IsValid)\n                continue;\n            ++made;\n            Entity eye = Entity.Find(\"Eye\", copy);\n            if (eye.IsValid && eye.Parent.Id == copy.Id && !Entity.Find(\"Ear\", copy).IsValid)\n                ++eyes;\n        }\n        Hud.Show($\"swarm {made} eyes {eyes}\");\n    }\n}\n"},
+  {"type": "editor.play"},
+  {"type": "test.wait", "frames": 100000, "build": true},
+  {"type": "test.wait", "frames": 60, "ms": 1500},
+  {"type": "test.expect", "playing": true, "hud": "swarm 150 eyes 150", "runtimeMeshes": {"spawned": 150}},
+  {"type": "editor.stop"},
+  {"type": "test.wait", "frames": 10, "ms": 300},
+  {"type": "test.expect", "playing": false, "runtimeMeshes": {"spawned": 0}},
+  {"type": "test.exit"}
+]

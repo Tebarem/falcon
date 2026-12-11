@@ -1,0 +1,15 @@
+{
+  "format": 1,
+  "name": "Start",
+  "clips": [
+    "Assets/Audio/Clips/confirmation_001.ogg"
+  ],
+  "volume": -6,
+  "volumeRandom": 1,
+  "pitchRandom": 0,
+  "selection": "shuffle",
+  "spatial": false,
+  "bus": "ui",
+  "maxInstances": 1,
+  "cooldown": 200
+}

@@ -1,0 +1,16 @@
+{
+  "format": 1,
+  "name": "Alarm",
+  "clips": [
+    "Assets/Audio/Clips/error_004.ogg"
+  ],
+  "volume": -5,
+  "volumeRandom": 1,
+  "pitchRandom": 0,
+  "selection": "shuffle",
+  "spatial": false,
+  "bus": "ui",
+  "maxInstances": 1,
+  "cooldown": 1000,
+  "pitch": -9
+}

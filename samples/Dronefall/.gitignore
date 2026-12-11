@@ -1,0 +1,8 @@
+# Rebuilt by the engine: the cooked scenes (from Assets/ and each scene's edits and terrain),
+# script builds, thumbnails and cook stamps, and Build Game's output.
+/Cache/
+/Build/
+/Scenes/*.fpak
+/Scenes/*.fvt
+/Scenes/*.terrain/layers/
+/Scenes/arena_height.png

@@ -1,0 +1,104 @@
+{
+  "format": 1,
+  "name": "Sparks",
+  "entities": [
+    {
+      "id": "0",
+      "name": "Sparks",
+      "kind": "empty",
+      "particleEffect": {
+        "maxParticles": 1500,
+        "lifetime": {
+          "mode": "range",
+          "a": 0.25,
+          "b": 0.6
+        },
+        "damping": 2.5,
+        "color": true,
+        "brightness": 7,
+        "gradient": {
+          "mode": "gradient",
+          "gradientA": {
+            "colors": [
+              [
+                0,
+                1,
+                0.85,
+                0.5
+              ],
+              [
+                0.5,
+                1,
+                0.45,
+                0.1
+              ],
+              [
+                1,
+                0.6,
+                0.1,
+                0.02
+              ]
+            ],
+            "alphas": [
+              [
+                0,
+                1
+              ],
+              [
+                0.7,
+                1
+              ],
+              [
+                1,
+                0
+              ]
+            ]
+          }
+        },
+        "size": true,
+        "initialScale": {
+          "mode": "range",
+          "a": 0.1,
+          "b": 0.22
+        },
+        "scale": {
+          "mode": "curve",
+          "curveA": [
+            [
+              0,
+              1
+            ],
+            [
+              1,
+              0.25
+            ]
+          ]
+        },
+        "force": true,
+        "forceDirection": [
+          0,
+          -9.81,
+          0
+        ],
+        "forceScale": 0.7
+      },
+      "particleSphereEmitter": {
+        "loop": true,
+        "burst": 0,
+        "rate": 0,
+        "radius": 0.25,
+        "velocity": {
+          "mode": "range",
+          "a": 3,
+          "b": 10
+        }
+      },
+      "particleSprite": {
+        "material": "Assets/Effects/Glow.fmat",
+        "blend": "additive",
+        "alignment": "velocity",
+        "stretch": 0.05
+      }
+    }
+  ]
+}

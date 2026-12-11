@@ -729,6 +729,16 @@ bool SceneView::handleEvent(const SDL_Event& e, float pixelScaleX, float pixelSc
     } else if (e.type == SDL_EVENT_KEY_DOWN && !e.key.repeat && (mouseInside_ || captured_) && codeKeys_.size() < 64) {
         codeKeys_.push_back(uint32_t(e.key.scancode));
     }
+    // A played game has the keys, and the mouse while it holds it: W, E, R, 1-4 or X are its
+    // moves, not the tools' (each tool change also sent the page its whole state, a rebuild of
+    // every panel: the game's own page stood still for it), and a shot picks nothing.
+    if (bridge_->playing()) {
+        if (e.type == SDL_EVENT_KEY_DOWN || e.type == SDL_EVENT_KEY_UP)
+            return false;
+        if (e.type == SDL_EVENT_MOUSE_BUTTON_DOWN || e.type == SDL_EVENT_MOUSE_BUTTON_UP)
+            if (SDL_Window* w = SDL_GetWindowFromID(e.button.windowID); w && SDL_GetWindowRelativeMouseMode(w))
+                return false;
+    }
     // A modal operation of editor code holds the view: its clicks and keys are its own.
     if (captured_ && !tools_.gameView) {
         if (e.type == SDL_EVENT_MOUSE_MOTION) {
@@ -841,7 +851,7 @@ bool SceneView::handleEvent(const SDL_Event& e, float pixelScaleX, float pixelSc
                 bridge_->selectEntity(entity);
             else {
                 bridge_->selectMode(entity, EditorBridge::SelectMode(clickMode_));
-                bridge_->toolsChanged();
+                bridge_->selectionChanged();
             }
             return true;
         }

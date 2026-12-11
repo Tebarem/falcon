@@ -19,7 +19,7 @@ namespace fx {
 namespace {
 
 // Pool sizes: a scene's Model Renderer draws its most; a prefab's may play several times at once
-// (impacts), and a prefab's mesh be spawned many times.
+// (impacts), and a prefab's mesh be spawned many times (kPrefabMeshSlots, or the prefab's "pool").
 constexpr uint32_t kPrefabCopies = 8, kPrefabMeshSlots = 32, kEditorShapeSlots = 64;
 constexpr uint32_t kMaxPoolSlots = 8192, kMaxSlots = 32768;
 
@@ -73,12 +73,14 @@ std::vector<RuntimeMeshes::Need> RuntimeMeshes::needs(const SceneEdits& edits, c
             std::string error;
             if (!readPrefab(std::string(name.begin(), name.end()), prefab, error))
                 continue;
+            // (a prefab's "pool": how many copies of it a game has alive at once, a horde's say)
+            const uint32_t meshSlots = prefab.pool ? prefab.pool : kPrefabMeshSlots;
             for (const PrefabEntity& p : prefab.entities) {
                 addModels(out, p.vfx, kPrefabCopies);
                 if (p.kind == "mesh") {
-                    addNeed(out, p.mesh, kPrefabMeshSlots);
+                    addNeed(out, p.mesh, meshSlots);
                     if (!p.material.empty())
-                        addNeed(out, displacedMeshName(p.mesh, p.material), kPrefabMeshSlots);
+                        addNeed(out, displacedMeshName(p.mesh, p.material), meshSlots);
                 }
             }
         }
@@ -170,14 +172,16 @@ std::string RuntimeMeshes::missing(const ScenePak& pak, uint32_t meshId) const
     return {};
 }
 
-flecs::entity RuntimeMeshes::spawn(Scene& scene, ScenePak& pak, uint32_t mesh, const float world[3][4], int32_t material, bool hidden)
+flecs::entity RuntimeMeshes::spawn(Scene& scene, ScenePak& pak, uint32_t mesh, const float world[3][4], int32_t material, bool hidden,
+                                   bool traced)
 {
     const uint32_t slot = acquire(mesh);
     if (slot == ~0u)
         return {};
     fpak::InstanceGpu& row = pak.mutableInstances()[slot];
     std::memcpy(row.world, world, sizeof(row.world));
-    row.flags = (row.flags & ~uint32_t(fpak::kInstanceHidden) & 0xffffu) | (hidden ? fpak::kInstanceHidden : 0u) |
+    row.flags = (row.flags & ~uint32_t(fpak::kInstanceHidden | fpak::kInstanceUntraced) & 0xffffu) | (hidden ? fpak::kInstanceHidden : 0u) |
+                (traced ? 0u : uint32_t(fpak::kInstanceUntraced)) |
                 (material >= 0 ? (uint32_t(material) + 1) << fpak::kInstanceMaterialShift : 0u);
     row.tint = 0;
     const flecs::entity e = scene.spawnInstance(slot, row);

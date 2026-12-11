@@ -1,0 +1,9 @@
+{
+  "format": 1,
+  "name": "Brute",
+  "pool": 160,
+  "entities": [
+    {"id": "0", "name": "Brute", "kind": "mesh", "traced": false, "mesh": "brute_hull", "acoustics": {"excluded": true}},
+    {"id": "1", "parent": "0", "name": "Glow", "kind": "mesh", "traced": false, "mesh": "brute_glow", "local": [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0], "acoustics": {"excluded": true}}
+  ]
+}

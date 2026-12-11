@@ -1,0 +1,9 @@
+{
+  "format": 1,
+  "name": "Spitter",
+  "pool": 160,
+  "entities": [
+    {"id": "0", "name": "Spitter", "kind": "mesh", "traced": false, "mesh": "spitter_hull", "acoustics": {"excluded": true}},
+    {"id": "1", "name": "Glow", "kind": "mesh", "traced": false, "mesh": "spitter_glow", "acoustics": {"excluded": true}, "parent": "0", "local": [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0]}
+  ]
+}

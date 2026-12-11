@@ -1,0 +1,56 @@
+// The sample game (samples/Dronefall) opened from what a checkout has of it: the editor cooks its
+// scene and builds its scripts, Play runs it for a moment (its title screen) and Stop ends it.
+[
+ {
+  "type": "test.wait",
+  "frames": 30,
+  "ms": 1500
+ },
+ {
+  "type": "editor.scripts.build"
+ },
+ {
+  "type": "test.wait",
+  "frames": 100000,
+  "build": true
+ },
+ {
+  "type": "test.expect",
+  "fileExists": [
+   "Scenes/Main.fpak",
+   "Scenes/Main.fvt",
+   "Cache/Scripts/bin/Game.dll"
+  ]
+ },
+ {
+  "type": "editor.play"
+ },
+ {
+  "type": "test.wait",
+  "frames": 100000,
+  "build": true
+ },
+ {
+  "type": "test.expect",
+  "playing": true
+ },
+ {
+  "type": "test.wait",
+  "frames": 120,
+  "ms": 2000
+ },
+ {
+  "type": "editor.stop"
+ },
+ {
+  "type": "test.wait",
+  "frames": 10
+ },
+ {
+  "type": "test.expect",
+  "playing": false
+ },
+ {
+  "type": "test.exit"
+ }
+]

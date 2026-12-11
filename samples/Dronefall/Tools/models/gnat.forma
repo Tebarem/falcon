@@ -1,0 +1,12 @@
+# Gnat: the horde's small rammer, about 0.7 m across. Forward is +Y (the engine's -Z once
+# exported). Two parts, one material each: the engine makes one mesh per part.
+_hull = revolve([(0.0, -0.13), (0.17, -0.09), (0.25, 0.0), (0.16, 0.11), (0.0, 0.15)], segs=8)
+_wing = box(0.74, 0.16, 0.035) | bevel(vertical, 0.05)
+_tail = box(0.05, 0.26, 0.16, at=(0, -0.2, 0.06))
+gnat_hull = _hull | add(_wing) | add(_tail)
+  | mat("gnat_metal", color=(0.36, 0.38, 0.46), metallic=0.45, roughness=0.45)
+
+_eye = sphere(0.085, segs=8, at=(0, 0.2, 0.01))
+_pod = cyl(0.045, 0.07, segs=8, at=[(-0.33, 0, -0.02), (0.33, 0, -0.02)])
+gnat_glow = _eye | add(_pod)
+  | mat("gnat_glow", color=(1.0, 0.25, 0.1), emissive=(1.0, 0.22, 0.08), emissive_strength=6.0)

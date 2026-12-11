@@ -1,0 +1,15 @@
+{
+  "format": 1,
+  "name": "Resume",
+  "clips": [
+    "Assets/Audio/Clips/close_001.ogg"
+  ],
+  "volume": -8,
+  "volumeRandom": 1,
+  "pitchRandom": 0,
+  "selection": "shuffle",
+  "spatial": false,
+  "bus": "ui",
+  "maxInstances": 1,
+  "cooldown": 80
+}
