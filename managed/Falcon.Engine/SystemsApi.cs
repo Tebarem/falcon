@@ -156,6 +156,137 @@ public static unsafe class Terrain
 
     private static int LayerNameOf(int layer, byte* buffer, int capacity) =>
         Api.Native->terrainLayerName(Api.Ctx, layer, buffer, capacity);
+
+    /// <summary>(v49) The scenes loaded from now on (<see cref="Scene.Load"/>) stand on an endless
+    /// window over a generated world instead of their own terrain. <paramref name="json"/> as
+    /// terrain.json's "endless" for a world: <c>{"seed": 7, "flatRadius": 110, "scatter": [...],
+    /// "tiles": 32, "at": [x, z]}</c> (flatRadius: a level clearing round the origin; scatter: the
+    /// world's scatter layers instead of its own rocks; tiles: the window's; at: where it starts;
+    /// "layers": the ten paint layers' looks, as terrain.json has them, images from the scene's folder).
+    /// Null or empty: the scenes' own terrain again.</summary>
+    public static bool UseWorld(string? json)
+    {
+        byte[] utf8 = Encoding.UTF8.GetBytes((json ?? "") + "\0");
+        fixed (byte* p = utf8)
+            return Api.Native->terrainUseWorld(Api.Ctx, p) != 0;
+    }
+
+    /// <summary>(v49) The generated world under the scene, if its terrain is one.</summary>
+    public static bool World(out WorldInfo info)
+    {
+        FxWorldInfo w;
+        bool ok = Api.Native->terrainWorld(Api.Ctx, &w) != 0;
+        info = ok ? new WorldInfo(w.seed, w.seaLevel, w.flatRadius, w.flatHeight) : default;
+        return ok;
+    }
+
+    /// <summary>(v49) What the generated world is at (x, z), anywhere (not only where its tiles are
+    /// loaded): the ground's height, its climate and biome. False when the terrain is not one.</summary>
+    public static bool WorldAt(double x, double z, out WorldPoint point)
+    {
+        FxWorldPoint p;
+        bool ok = Api.Native->terrainWorldAt(Api.Ctx, x, z, &p) != 0;
+        point = ok ? new WorldPoint(p.height, p.temperature, p.moisture, p.land, p.mountains, (Biome)p.biome) : default;
+        return ok;
+    }
+
+    /// <summary>(v49) The generated world's map into <paramref name="rgba"/> (width x height x 4
+    /// bytes): centred on (cx, cz), <paramref name="metres"/> a pixel, rows from -z (north) down;
+    /// biomes coloured, the sea by its depth, slopes shaded.</summary>
+    public static bool WorldMap(double cx, double cz, double metres, int width, int height, Span<byte> rgba)
+    {
+        if (width <= 0 || height <= 0 || rgba.Length < width * height * 4)
+            return false;
+        fixed (byte* p = rgba)
+            return Api.Native->terrainWorldMap(Api.Ctx, cx, cz, metres, width, height, p) != 0;
+    }
+
+    /// <summary>Makes a rectangle of a generated world's ground level at <paramref name="height"/>
+    /// (x0..x1, z0..z1 in metres), eased back into the land over <paramref name="margin"/> metres
+    /// round it: now, and in the ground made later as the world streams in (a foundation's floor).
+    /// The engine doesn't save it: a game flattens its own again after loading. False without a
+    /// generated terrain.</summary>
+    public static bool Flatten(float x0, float z0, float x1, float z1, float height, float margin = 2f)
+        => Api.Native->terrainFlatten(Api.Ctx, x0, z0, x1, z1, height, margin) != 0;
+
+    /// <summary>Takes away the flattening with exactly that rectangle; the land there comes back.</summary>
+    public static bool Unflatten(float x0, float z0, float x1, float z1)
+        => Api.Native->terrainUnflatten(Api.Ctx, x0, z0, x1, z1, 0) != 0;
+
+    /// <summary>Takes away every flattening (a new world on the same scene).</summary>
+    public static bool UnflattenAll() => Api.Native->terrainUnflatten(Api.Ctx, 0f, 0f, 0f, 0f, 1) != 0;
+}
+
+/// <summary>A generated world's biomes (<see cref="Terrain.WorldAt"/>).</summary>
+public enum Biome { Ocean, Beach, Meadow, Forest, Desert, Badlands, Tundra, Wetland, Mountains }
+
+/// <summary>What a generated world is at a point: the ground's height, its temperature and moisture
+/// (0..1), how much is land (0 sea .. 1) and how mountainous, and its biome.</summary>
+public readonly record struct WorldPoint(float Height, float Temperature, float Moisture, float Land, float Mountains, Biome Biome);
+
+/// <summary>A generated world: its seed, sea level, and level clearing (radius 0: none) and its height.</summary>
+public readonly record struct WorldInfo(uint Seed, float SeaLevel, float FlatRadius, float FlatHeight);
+
+/// <summary>A terrain scatter instance a ray hit (a tree, a rock): where the ray hit it, which one
+/// it is (what <see cref="Scatter.Remove"/> takes) and where it stands.</summary>
+public readonly record struct ScatterHit(Vector3 Point, Vector3 Normal, float Distance, Vector3 Position, float Scale, int Layer,
+                                         int Asset, int Candidate, int CellX, int CellZ, uint Mesh)
+{
+    /// <summary>Its scatter layer's name ("Trees").</summary>
+    public string LayerName => Scatter.LayerName(Layer);
+}
+
+/// <summary>The terrain's scatter (trees, bushes, rocks placed by rules) while playing: what a ray
+/// hits, and taking instances away (a tree cut down), kept as JSON for a saved game.</summary>
+public static unsafe class Scatter
+{
+    /// <summary>What the ray hits first, when that is a scatter instance with collision (only
+    /// instances near the camera have collision: those within the layer's collision range).</summary>
+    public static bool Raycast(Vector3 origin, Vector3 direction, float maxDistance, out ScatterHit hit)
+    {
+        FxScatterHit h;
+        if (Api.Native->scatterRaycast(Api.Ctx, (float*)&origin, (float*)&direction, maxDistance, &h) == 0)
+        {
+            hit = default;
+            return false;
+        }
+        hit = new ScatterHit(new Vector3(h.pointX, h.pointY, h.pointZ), new Vector3(h.normalX, h.normalY, h.normalZ), h.distance,
+                             new Vector3(h.positionX, h.positionY, h.positionZ), h.scale, (int)h.layer, (int)h.asset, (int)h.candidate,
+                             h.cellX, h.cellZ, h.mesh);
+        return true;
+    }
+
+    /// <summary>Takes an instance away (its cell is made again without it, a frame or two later);
+    /// false when it was already gone.</summary>
+    public static bool Remove(in ScatterHit hit)
+    {
+        FxScatterHit h = default;
+        h.layer = (uint)hit.Layer;
+        h.asset = (uint)hit.Asset;
+        h.candidate = (uint)hit.Candidate;
+        h.cellX = hit.CellX;
+        h.cellZ = hit.CellZ;
+        return Api.Native->scatterRemove(Api.Ctx, &h) != 0;
+    }
+
+    /// <summary>Every instance taken away, as JSON (by layer name): save it with the game, and set
+    /// it when the game is loaded.</summary>
+    public static string Removals
+    {
+        get => NativeText.Read(0, &RemovalsOf);
+        set
+        {
+            byte[] utf8 = NativeText.Z(value ?? "[]");
+            fixed (byte* p = utf8)
+                Api.Native->scatterSetRemovals(Api.Ctx, p);
+        }
+    }
+
+    /// <summary>A scatter layer's name, empty when there is none.</summary>
+    public static string LayerName(int layer) => NativeText.Read(layer, &LayerNameOf);
+
+    private static int RemovalsOf(int unused, byte* buffer, int capacity) => Api.Native->scatterRemovals(Api.Ctx, buffer, capacity);
+    private static int LayerNameOf(int layer, byte* buffer, int capacity) => Api.Native->scatterLayerName(Api.Ctx, layer, buffer, capacity);
 }
 
 public static unsafe partial class Water
@@ -451,6 +582,89 @@ public struct MeshVertex
     }
 
     public MeshVertex(Vector3 position, Vector3 normal) : this(position, normal, Vector2.Zero, Vector4.One) { }
+}
+
+/// <summary>(API v51) Many copies of one of the scene's meshes, drawn with no entities: a set of
+/// transforms given in one call a frame (belt items, foundations, pipes: thousands of copies). They
+/// are the scene's instances like any other: culled, drawn at their clusters' detail for the
+/// distance, in the sun's shadow and (unless <c>traced</c> is false) GI. The copies come from the
+/// slots reserved for the mesh when the scene was loaded: a prefab with it reserves its "pool".
+/// The batch is gone with the scene and at the game's end.</summary>
+public sealed unsafe class MeshBatch : IDisposable
+{
+    private uint _id;
+    private float[] _rows = [];
+    private uint[] _tints = [];
+
+    /// <param name="mesh">The scene's mesh name (a prefab's "mesh").</param>
+    /// <param name="material">An .fmat to draw it with (null: its own).</param>
+    /// <param name="traced">In GI's traced scene (lights what is round it).</param>
+    /// <param name="shadows">Casts shadows.</param>
+    public MeshBatch(string mesh, string? material = null, bool traced = true, bool shadows = true)
+    {
+        Span<byte> name = stackalloc byte[Encoding.UTF8.GetMaxByteCount(mesh.Length) + 1];
+        name[Encoding.UTF8.GetBytes(mesh, name)] = 0;
+        byte[]? mat = material == null ? null : Encoding.UTF8.GetBytes(material + "\0");
+        uint flags = (traced ? 0u : 1u) | (shadows ? 0u : 2u);
+        fixed (byte* n = name)
+        fixed (byte* m = mat)
+            _id = Api.Native->meshBatchCreate(Api.Ctx, n, m, flags);
+    }
+
+    /// <summary>False when the mesh has no slots this session.</summary>
+    public bool IsValid => _id != 0;
+
+    /// <summary>How many copies the last <see cref="Draw"/> showed.</summary>
+    public int Shown { get; private set; }
+
+    /// <summary>Shows a copy at each transform (and hides the rest), from this frame until the next
+    /// call: each frame for things that move, once for things that stay. Copy i keeps its slot while
+    /// it stays copy i (its motion is smooth), so a thing that keeps its index moves smoothly; a
+    /// default (all zero) matrix hides that copy, a gap kept for one that comes back.
+    /// <paramref name="tints"/>: a colour each (or empty).
+    /// Returns how many were shown (no more than the pool has room for).</summary>
+    public int Draw(ReadOnlySpan<Matrix4x4> transforms, ReadOnlySpan<Vector4> tints = default)
+    {
+        if (_id == 0)
+            return 0;
+        int n = transforms.Length;
+        if (_rows.Length < n * 12)
+            Array.Resize(ref _rows, Math.Max(n * 12, _rows.Length * 2));
+        for (int i = 0; i < n; ++i)
+        {
+            ref readonly Matrix4x4 m = ref transforms[i];
+            int o = i * 12;
+            _rows[o] = m.M11; _rows[o + 1] = m.M21; _rows[o + 2] = m.M31; _rows[o + 3] = m.M41;
+            _rows[o + 4] = m.M12; _rows[o + 5] = m.M22; _rows[o + 6] = m.M32; _rows[o + 7] = m.M42;
+            _rows[o + 8] = m.M13; _rows[o + 9] = m.M23; _rows[o + 10] = m.M33; _rows[o + 11] = m.M43;
+        }
+        bool tinted = !tints.IsEmpty;
+        if (tinted)
+        {
+            if (_tints.Length < n)
+                Array.Resize(ref _tints, Math.Max(n, _tints.Length * 2));
+            for (int i = 0; i < n; ++i)
+            {
+                Vector4 c = i < tints.Length ? Vector4.Clamp(tints[i], Vector4.Zero, Vector4.One) * 255f + new Vector4(0.5f) : new Vector4(255f);
+                _tints[i] = (uint)c.X | (uint)c.Y << 8 | (uint)c.Z << 16 | (uint)c.W << 24;
+            }
+        }
+        fixed (float* r = _rows)
+        fixed (uint* t = _tints)
+            Shown = (int)Api.Native->meshBatchDraw(Api.Ctx, _id, r, tinted ? t : null, (uint)n);
+        return Shown;
+    }
+
+    /// <summary>Hides every copy.</summary>
+    public void Clear() => Draw(ReadOnlySpan<Matrix4x4>.Empty);
+
+    public void Dispose()
+    {
+        if (_id != 0)
+            Api.Native->meshBatchDestroy(Api.Ctx, _id);
+        _id = 0;
+        Shown = 0;
+    }
 }
 
 /// <summary>(API v31) A mesh made at runtime: vertices and triangles (3 indices each), drawn where

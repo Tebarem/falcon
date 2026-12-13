@@ -159,6 +159,7 @@ void ProbeGi::resetState()
     entries_.clear();
     resets_.clear();
     pendingRegion_ = boostAll_ = pendingWake_ = warm_ = false;
+    afterLand_.clear();
     revision_ = ~0u;
     regionRevision_ = 0;
     intensity_ = sky_ = -1.0f;
@@ -339,6 +340,16 @@ void ProbeGi::schedule()
     credit_ = std::max(credit_ - float(entries_.size()), 0.0f);
 }
 
+void ProbeGi::noteGpuTime(float ms, uint32_t updates)
+{
+    // (A frame of few updates is mostly the passes' floor: it says little about a probe.)
+    if (updates < 128 || ms <= 0.0f)
+        return;
+    const float per = ms / float(updates);
+    // Up at once when probes got dearer (the frames over the limit end soon), down slowly.
+    msPerProbe_ = msPerProbe_ <= 0.0f || per > msPerProbe_ ? per : msPerProbe_ + (per - msPerProbe_) * 0.1f;
+}
+
 void ProbeGi::warmUp()
 {
     // kWarmRounds rounds over every probe, the first taking each whole (fresh): each round's
@@ -376,6 +387,8 @@ void ProbeGi::update(SDL_GPUCommandBuffer* cmd, const SceneBvh& bvh, const Light
         }
     }
     budget_ = std::clamp(settings.probeRays / kRays, 64u, kMaxEntries);
+    if (settings.gpuBudgetMs > 0.0f && msPerProbe_ > 0.0f)  // (fewer, when probes cost more: GiSettings::gpuBudgetMs)
+        budget_ = std::clamp(uint32_t(settings.gpuBudgetMs / msPerProbe_), 64u, budget_);
     // What this frame's length earns of it (gi_settings.h frameSeconds); never more than a frame's.
     const float share = settings.frameSeconds * 60.0f;
     pace_ = share > 0.999f ? float(budget_) : float(budget_) * std::max(share, 0.0f);  // (a sixtieth: exactly a frame's)
@@ -408,12 +421,38 @@ void ProbeGi::update(SDL_GPUCommandBuffer* cmd, const SceneBvh& bvh, const Light
             for (uint32_t p = 0; p < kAllProbes; ++p)
                 setAge(p, std::min<uint32_t>(age_[p], boostAll_ ? 1u : kWakeAge));
         boostAll_ = false;
+        // A changed region: its probes first, and again once the TLAS with the change lands.
+        for (size_t i = 0; i < afterLand_.size();)
+            if (afterLand_[i].at <= bvh.landed()) {
+                markRegion(afterLand_[i].region, Mark::Change);
+                afterLand_[i] = afterLand_.back();
+                afterLand_.pop_back();
+            } else
+                ++i;
+        auto change = [&](const float region[6]) {
+            markRegion(region, Mark::Change);
+            const uint32_t at = bvh.changesLandAt();
+            if (at <= bvh.landed())
+                return;
+            for (AfterLand& l : afterLand_)
+                if (l.at == at) {
+                    for (int a = 0; a < 3; ++a) {
+                        l.region[a] = std::min(l.region[a], region[a]);
+                        l.region[3 + a] = std::max(l.region[3 + a], region[3 + a]);
+                    }
+                    return;
+                }
+            AfterLand l;
+            std::copy(region, region + 6, l.region);
+            l.at = at;
+            afterLand_.push_back(l);
+        };
         if (settings.regionRevision != regionRevision_) {
-            markRegion(settings.region, Mark::Change);
+            change(settings.region);
             regionRevision_ = settings.regionRevision;
         }
         if (pendingRegion_) {
-            markRegion(region_, Mark::Change);
+            change(region_);
             pendingRegion_ = false;
         }
         if (pendingWake_) {

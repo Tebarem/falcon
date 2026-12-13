@@ -86,6 +86,7 @@ private:
     std::string scenePath_, sceneFolder_;
     uint64_t terrainRevision_ = 0;
     bool fullCoarse_ = true;
+    int64_t seenX_ = 0, seenZ_ = 0;  // the endless window it last followed
 
     // Layers.
     std::string layersJson_;
@@ -106,6 +107,7 @@ private:
     std::vector<uint8_t> atlasStale_;   // per atlas layer: to upload again
     std::vector<uint32_t> pageTable_;   // per tile: atlas layer + 1, 0 (what the GPU has)
     std::vector<uint64_t> tileRevision_;
+    uint64_t freshRevisions_ = 0;  // (revisions of tiles an endless window's slide brought in)
 
     // Shading parameters + page table.
     SDL_GPUBuffer* data_ = nullptr;

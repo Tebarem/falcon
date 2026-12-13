@@ -1,4 +1,7 @@
 #include "script/script_host.h"
+#include "terrain/terrain_scatter.h"
+#include "terrain/world_generator.h"
+#include "render/scatter_renderer.h"
 
 #include "assets/scene_pak.h"
 #include "assets/sound_asset.h"
@@ -189,6 +192,7 @@ void apiEntityDestroy(void* c, uint64_t e)
         if (x.physics)
             x.physics->removeBody(id);
         x.names.erase(id);
+        x.spawnedParts.erase(id);
         ecs_delete(w, id);
     }
 }
@@ -802,6 +806,8 @@ uint64_t apiPrefabSpawn(void* c, const char* path, const float* position, const 
     for (size_t i = 1; i < made.size() && i < names.size(); ++i)
         if (!names[i].empty())
             x.names[made[i]] = std::move(names[i]);
+    if (root && made.size() > 1)
+        x.spawnedParts[root.id()].assign(made.begin() + 1, made.end());
     return root ? root.id() : 0;
 }
 
@@ -1126,6 +1132,151 @@ int32_t apiTerrainLayerName(void* c, int32_t layer, char* buffer, int32_t capaci
     return copyText(size_t(layer) < layers.size() ? layers[size_t(layer)].name : std::string(), buffer, capacity);
 }
 
+int32_t apiScatterRaycast(void* c, const float* from, const float* direction, float maxDistance, FxScatterHit* out)
+{
+    const PhysicsWorld* physics = ctxOf(c).physics;
+    if (!physics || !from || !direction || !out || maxDistance <= 0.0f)
+        return 0;
+    float3 d = {direction[0], direction[1], direction[2]};
+    if (length(d) < 1e-9f)
+        return 0;
+    d = normalize(d) * maxDistance;
+    ContactSide side;
+    float3 point, normal;
+    float fraction = 0.0f;
+    ScatterBody b;
+    if (!physics->castRay({from[0], from[1], from[2]}, d, side, point, normal, fraction) || !physics->scatterBody(side, b))
+        return 0;
+    const float scale = std::sqrt(b.world[0][0] * b.world[0][0] + b.world[1][0] * b.world[1][0] + b.world[2][0] * b.world[2][0]);
+    *out = {{point.x, point.y, point.z}, {normal.x, normal.y, normal.z}, fraction * maxDistance,
+            {b.world[0][3], b.world[1][3], b.world[2][3]}, scale, b.layer, b.asset, b.candidate, b.cellX, b.cellZ, b.mesh};
+    return 1;
+}
+
+int32_t apiScatterRemove(void* c, const FxScatterHit* hit)
+{
+    ScatterRenderer* scatter = ctxOf(c).scatter;
+    if (!scatter || !hit)
+        return 0;
+    const size_t before = scatter->removals().size();
+    scatter->remove({hit->layer, hit->asset, hit->cellX, hit->cellZ, hit->candidate});
+    return scatter->removals().size() > before ? 1 : 0;
+}
+
+int32_t apiScatterRemovals(void* c, char* buffer, int32_t capacity)
+{
+    const ScatterRenderer* scatter = ctxOf(c).scatter;
+    if (!scatter)
+        return copyText("[]", buffer, capacity);
+    JsonWriter w;
+    w.beginArray();
+    for (const ScatterRenderer::Removal& r : scatter->removals())
+        w.beginObject()
+            .value("layer", r.layer)
+            .value("asset", double(r.asset))
+            .value("x", double(r.cellX))
+            .value("z", double(r.cellZ))
+            .value("candidate", double(r.candidate))
+            .endObject();
+    w.endArray();
+    return copyText(w.str(), buffer, capacity);
+}
+
+int32_t apiScatterSetRemovals(void* c, const char* json)
+{
+    ScatterRenderer* scatter = ctxOf(c).scatter;
+    if (!scatter || !json)
+        return 0;
+    std::vector<ScatterRenderer::Removal> list;
+    try {
+        for (const Json& j : Json::parse(json).array)
+            list.push_back({j.getString("layer"), uint32_t(j.getNumber("asset", 0)), int32_t(j.getNumber("x", 0)), int32_t(j.getNumber("z", 0)),
+                            uint32_t(j.getNumber("candidate", 0))});
+    } catch (const std::exception&) {
+        return 0;
+    }
+    scatter->setRemovals(list);
+    return int32_t(list.size());
+}
+
+int32_t apiScatterLayerName(void* c, int32_t layer, char* buffer, int32_t capacity)
+{
+    const Terrain* t = ctxOf(c).terrain;
+    if (!t || layer < 0)
+        return 0;
+    const std::vector<ScatterLayer> layers = parseScatterLayers(t->scatterJson());
+    return copyText(size_t(layer) < layers.size() ? layers[size_t(layer)].name : std::string(), buffer, capacity);
+}
+
+int32_t apiRenderCapture(void* c, const char* path, int32_t width)
+{
+    if (!path || !*path)
+        return 0;
+    ctxOf(c).captureRequest = path;
+    ctxOf(c).captureWidth = uint32_t(std::clamp(width, 0, 8192));
+    return 1;
+}
+
+uint32_t apiRenderStreaming(void* c) { return ctxOf(c).streaming; }
+
+int32_t apiTerrainUseWorld(void* c, const char* json)
+{
+    std::string text = json ? json : "";
+    if (!text.empty()) {
+        const Json j = Json::parse(text);
+        if (!j.isObject())
+            return 0;
+    }
+    ctxOf(c).useWorld = std::move(text);
+    return 1;
+}
+
+const WorldGenerator* generatorOf(void* c)
+{
+    const Terrain* t = ctxOf(c).terrain;
+    return t && t->valid() ? dynamic_cast<const WorldGenerator*>(t->source()) : nullptr;
+}
+
+int32_t apiTerrainWorld(void* c, FxWorldInfo* out)
+{
+    const WorldGenerator* w = generatorOf(c);
+    if (!w || !out)
+        return 0;
+    *out = {w->settings().seed, w->settings().seaLevel, w->settings().flatRadius, w->flatHeight()};
+    return 1;
+}
+
+int32_t apiTerrainWorldAt(void* c, double x, double z, FxWorldPoint* out)
+{
+    const WorldGenerator* w = generatorOf(c);
+    if (!w || !out)
+        return 0;
+    const WorldPoint p = w->at(x, z);
+    *out = {p.height, p.temperature, p.moisture, p.land, p.mountains, int32_t(p.biome)};
+    return 1;
+}
+
+int32_t apiTerrainWorldMap(void* c, double cx, double cz, double metres, int32_t w, int32_t h, uint8_t* rgba)
+{
+    const WorldGenerator* world = generatorOf(c);
+    if (!world || !rgba || w <= 0 || h <= 0 || w > 4096 || h > 4096 || !(metres > 0.0))
+        return 0;
+    world->map(cx, cz, metres, uint32_t(w), uint32_t(h), rgba);
+    return 1;
+}
+
+int32_t apiTerrainFlatten(void* c, float x0, float z0, float x1, float z1, float height, float margin)
+{
+    Terrain* t = ctxOf(c).terrain;
+    return t && t->valid() && t->stamp({x0, z0, x1, z1, height, margin}) ? 1 : 0;
+}
+
+int32_t apiTerrainUnflatten(void* c, float x0, float z0, float x1, float z1, int32_t all)
+{
+    Terrain* t = ctxOf(c).terrain;
+    return t && t->valid() && t->unstamp(x0, z0, x1, z1, all != 0) ? 1 : 0;
+}
+
 int32_t apiWaterBody(void* c, uint64_t entity)
 {
     const WaterSystem* water = ctxOf(c).water;
@@ -1346,6 +1497,8 @@ float apiRenderSetting(void* c, const char* key, float value, int32_t set)
         return pick(p.aoRadius, std::max(value, 0.01f));
     if (k == "aoPower")
         return pick(p.aoPower, std::max(value, 0.0f));
+    if (k == "sharpness")
+        return pick(p.sharpness, std::clamp(value, 0.0f, 1.0f));
     if (k == "lookPower")
         return pick(p.lookPower, std::max(value, 0.05f));
     if (k == "lookSaturation")
@@ -1408,6 +1561,23 @@ uint64_t apiEntityFindUnder(void* c, uint64_t root, const char* name)
     Context& x = ctxOf(c);
     if (!name || !root)
         return 0;
+    // (first the parts its spawn made, if it was spawned: one still under it, named so)
+    if (const auto spawned = x.spawnedParts.find(root); spawned != x.spawnedParts.end() && x.scene) {
+        const flecs::world& world = x.scene->world();
+        for (const uint64_t e : spawned->second) {
+            const auto it = x.names.find(e);
+            if (it == x.names.end() || it->second != name || !world.is_alive(e))
+                continue;
+            int depth = 0;
+            flecs::entity_t up = e;
+            while (up && up != root && depth++ < 64) {
+                const Parent* p = flecs::entity(world, up).try_get<Parent>();
+                up = p && world.is_alive(p->entity) ? p->entity : 0;
+            }
+            if (up == root)
+                return e;
+        }
+    }
     if (!x.names.empty())
         for (const flecs::entity_t e : subtreeOf(x, root))
             if (e != root)
@@ -2093,6 +2263,41 @@ uint64_t apiMeshSpawn(void* c, const char* mesh, const float* rows, const char* 
     return e.id();
 }
 
+// (v51) A batch of a scene mesh's slots, drawn without entities (vfx/runtime_meshes.h).
+uint32_t apiMeshBatchCreate(void* c, const char* mesh, const char* material, uint32_t flags)
+{
+    Context& x = ctxOf(c);
+    if (!mesh || !x.runtimeMeshes || !x.pak)
+        return 0;
+    const int32_t index = x.pak->findMesh(mesh);
+    if (index < 0 || !x.runtimeMeshes->has(uint32_t(index))) {
+        if (x.meshWarnings++ < 8)
+            FX_WARN("script: MeshBatch(%s): %s", mesh,
+                    index < 0 ? "no such mesh in the scene" : "no slots for it this session (a prefab using it reserves them)");
+        return 0;
+    }
+    const int32_t m = material && *material ? x.runtimeMeshes->materialOf(material) : -1;
+    const uint32_t id = x.runtimeMeshes->batchCreate(uint32_t(index), m, flags);
+    if (id)
+        x.batches.push_back(id);
+    return id;
+}
+
+uint32_t apiMeshBatchDraw(void* c, uint32_t batch, const float* rows, const uint32_t* tints, uint32_t count)
+{
+    Context& x = ctxOf(c);
+    return x.runtimeMeshes && x.pak ? x.runtimeMeshes->batchDraw(*x.pak, batch, rows, tints, count) : 0;
+}
+
+void apiMeshBatchDestroy(void* c, uint32_t batch)
+{
+    Context& x = ctxOf(c);
+    if (!x.runtimeMeshes || !x.pak)
+        return;
+    x.runtimeMeshes->batchDestroy(*x.pak, batch);
+    std::erase(x.batches, batch);
+}
+
 static_assert(sizeof(ecs_ref_t) <= sizeof(FxRef), "FxRef holds a flecs ref");
 
 void apiRefInit(void* c, FxRef* ref, uint64_t entity, uint64_t component)
@@ -2297,6 +2502,22 @@ bool ScriptHost::beginLoad(const char* gamePath, bool hotReload)
     native_.terrainSample = apiTerrainSample;
     native_.terrainRaycast = apiTerrainRaycast;
     native_.terrainLayerName = apiTerrainLayerName;
+    native_.scatterRaycast = apiScatterRaycast;
+    native_.scatterRemove = apiScatterRemove;
+    native_.scatterRemovals = apiScatterRemovals;
+    native_.scatterSetRemovals = apiScatterSetRemovals;
+    native_.scatterLayerName = apiScatterLayerName;
+    native_.renderCapture = apiRenderCapture;
+    native_.renderStreaming = apiRenderStreaming;
+    native_.terrainUseWorld = apiTerrainUseWorld;
+    native_.terrainWorld = apiTerrainWorld;
+    native_.terrainWorldAt = apiTerrainWorldAt;
+    native_.terrainFlatten = apiTerrainFlatten;
+    native_.terrainUnflatten = apiTerrainUnflatten;
+    native_.meshBatchCreate = apiMeshBatchCreate;
+    native_.meshBatchDraw = apiMeshBatchDraw;
+    native_.meshBatchDestroy = apiMeshBatchDestroy;
+    native_.terrainWorldMap = apiTerrainWorldMap;
     native_.waterBody = apiWaterBody;
     native_.waterNearestSurface = apiWaterNearestSurface;
     native_.vfxComponent = apiVfxComponent;
@@ -2737,6 +2958,9 @@ void ScriptHost::stopGame()
             context_.meshes->destroy(m);
     context_.gameMeshes.clear();
     levelGameEnded(context_);  // (nor its live meshes)
+    if (context_.runtimeMeshes && context_.pak)  // (nor its mesh batches)
+        context_.runtimeMeshes->dropBatches(*context_.pak);
+    context_.batches.clear();
     if (!context_.tracking)
         return;
     context_.tracking = false;
@@ -2764,6 +2988,7 @@ void ScriptHost::stopGame()
     }
     context_.rows.clear();
     context_.names.clear();
+    context_.spawnedParts.clear();
     context_.pendingScripts.clear();
     if (context_.gravitySet && context_.physics)  // (the world's gravity as it was)
         context_.physics->setGravity({context_.gravity[0], context_.gravity[1], context_.gravity[2]});
@@ -2847,10 +3072,12 @@ void ScriptHost::detachScene()
     x.skinning = nullptr;
     x.water = nullptr;
     x.terrain = nullptr;
+    x.scatter = nullptr;
     x.materials = nullptr;
     x.particles = nullptr;
     x.prefabs = nullptr;
     x.runtimeMeshes = nullptr;
+    x.batches.clear();  // (the scene's slots: gone with it)
     x.placeDecal = {};
     x.clearDecals = {};
     x.tracking = false;
@@ -2866,6 +3093,7 @@ void ScriptHost::detachScene()
     x.uiInbox.clear();
     x.pendingScripts.clear();
     x.names.clear();
+    x.spawnedParts.clear();
     x.scriptDisabled.clear();
     x.rows.clear();
     x.touched.clear();

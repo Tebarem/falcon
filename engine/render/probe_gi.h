@@ -79,6 +79,9 @@ public:
     SDL_GPUSampler* point() const { return point_; }
     const ProbeVolumeGpu& volume() const { return volume_; }
     uint32_t lastUpdates() const { return lastUpdates_; }  // probes updated last frame
+    // The GPU time a frame's probe updates took ("probe GI"), read back later, and how many probes
+    // that frame updated: what a probe costs, for GiSettings::gpuBudgetMs.
+    void noteGpuTime(float ms, uint32_t updates);
     uint32_t localLights() const { return localLights_.lights(); }  // point and spot lights the rays see
     // Every probe asleep (or no probe GI): the probes' light no longer changes.
     bool settled() const { return !ready_ || (awake_ == 0 && changedQueue_.empty() && freshQueue_.empty() && !pendingRegion_); }
@@ -123,6 +126,13 @@ private:
     std::vector<uint32_t> entries_, resets_;
     bool pendingRegion_ = false, boostAll_ = false, pendingWake_ = false, warm_ = false;
     float region_[6] = {}, wake_[6] = {};
+    // Changed regions lit through a TLAS that did not have the change yet (built on a job thread:
+    // SceneBvh::changesLandAt), marked again once the one that has it lands.
+    struct AfterLand {
+        float region[6];
+        uint32_t at;
+    };
+    std::vector<AfterLand> afterLand_;
     float3 sun_ = {}, sunColor_ = {};
     uint32_t awake_ = 0;
     uint32_t revision_ = ~0u, regionRevision_ = 0;
@@ -131,6 +141,7 @@ private:
     // Updates a frame of this length earns (GiSettings::frameSeconds), and those earned so far and
     // not taken.
     float pace_ = 0.0f, credit_ = 0.0f;
+    float msPerProbe_ = 0.0f;  // GPU time a probe update took lately (0: not measured yet)
     bool ready_ = false;
 };
 

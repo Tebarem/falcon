@@ -21,6 +21,7 @@
 #include <SDL3/SDL.h>
 
 #include <algorithm>
+#include <cstring>
 #include <cmath>
 
 namespace fx {
@@ -503,6 +504,11 @@ void PostProcess::renderPost(SDL_GPUCommandBuffer* cmd, SDL_GPUTexture* hdr, SDL
     tu.screen[0] = width_;
     tu.screen[1] = height_;
     tu.screen[2] = settings.passthrough ? 1u : 0u;
+    {
+        // (TAA's own: an external upscaler sharpens its frame itself)
+        const float sharpen = color != hdr && !upscaled ? std::clamp(settings.sharpness, 0.0f, 1.0f) : 0.0f;
+        std::memcpy(&tu.screen[3], &sharpen, sizeof(sharpen));
+    }
     SDL_PushGPUComputeUniformData(cmd, 0, &tu, sizeof(tu));
     SDL_GPUComputePass* pass = computePass("tonemap (AgX)", tonemapPass_, output_);
     const SDL_GPUTextureSamplerBinding in[2] = {{color, point_}, {bloomUp_[0], linear_}};

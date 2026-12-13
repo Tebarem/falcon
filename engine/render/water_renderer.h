@@ -138,7 +138,7 @@ private:
     uint32_t uploadBytes_ = 0;
     std::vector<PatchGpu> patchList_;
     std::vector<float> bodyData_;
-    uint32_t patchCount_ = 0, bodyCount_ = 0, loggedPatches_ = ~0u;
+    uint32_t patchCount_ = 0, bodyCount_ = 0, loggedBodies_ = ~0u;
     int32_t rect_[4] = {};  // screen pixels the water may cover: x0, y0, x1, y1
     bool active_ = false;
     float time_ = 0.0f;

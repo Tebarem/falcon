@@ -14,6 +14,13 @@
 // height bounds and its error: the largest height difference between its surface and full detail.
 // Levels below kCoarseLevel need their tile resident; coarser levels read the coarse map (every
 // 8th sample of the grid, always resident) and their nodes are always known.
+//
+// Endless terrains (openEndless, or "endless" in terrain.json): the grid is a window of
+// `tiles` x `tiles` over unbounded tile coordinates, its tiles made by a TerrainSource (or read
+// back from the edits written when an edited tile left the window). When the focus nears an
+// edge the window slides by whole tiles (slide): the origin moves, tiles still inside keep their
+// data, the coarse map's new part comes from the source, and the change log restarts (every
+// consumer redoes everything, as after a load). Positions stay world metres.
 
 #include "core/math.h"
 
@@ -21,6 +28,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -58,6 +66,24 @@ inline uint32_t materialWeightB(uint32_t m) { return (m >> 16) & 0xff; }
 // What a change touched (TerrainChange::kinds).
 inline constexpr uint32_t kChangeHeights = 1, kChangeMaterials = 2, kChangeHoles = 4;
 }  // namespace terrain
+
+// Where an endless terrain's ground comes from: heights (world metres) and materials for samples
+// (x0 + i * step, z0 + j * step), i < w, j < h, in world sample coordinates (sample (0, 0) at
+// world (0, 0), `spacing` apart). Called from several loader threads and the main thread at once:
+// a pure function of the sample's position, the same every call.
+class TerrainSource {
+public:
+    virtual ~TerrainSource() = default;
+    virtual void fill(int64_t x0, int64_t z0, uint32_t step, uint32_t w, uint32_t h, float spacing, float* heights,
+                      uint32_t* materials) const = 0;
+    // How far the full-detail surface may stray from the surface through every 8th sample
+    // (metres): the far patches' error and height bounds before their tile is made.
+    virtual float detail() const { return 2.0f; }
+    // The material layers its paint refers to (a terrain.json "layers" array; "": none of its own).
+    virtual std::string layersJson() const { return {}; }
+    // Its scatter layers (a terrain.json "scatter" array; "": none of its own).
+    virtual std::string scatterJson() const { return {}; }
+};
 
 struct TerrainSettings {
     float originX = 0.0f, originZ = 0.0f;  // world position of sample (0, 0), the terrain's min corner
@@ -98,6 +124,27 @@ public:
     // A new terrain at `height` (world), with rolling hills `hills` metres high when > 0. Every
     // tile is resident and unsaved.
     bool create(const TerrainSettings& settings, float height, float hills, uint32_t seed);
+    // An endless terrain: a window of `settings.tiles` per side round (centerX, centerZ), its tiles
+    // made by `source` as stream() wants them. Edited tiles leaving the window, and save(), write
+    // their data to `editsDir` (none: they stay resident), from which they are read back first.
+    // `endlessJson`: what terrain.json keeps under "endless" (written back by save()).
+    bool openEndless(const TerrainSettings& settings, std::shared_ptr<const TerrainSource> source, float centerX, float centerZ,
+                     std::string editsDir, std::string endlessJson = "{}");
+    bool endless() const { return source_ != nullptr; }
+    const TerrainSource* source() const { return source_.get(); }
+    // The world tile of the window's tile (0, 0) (0, 0 for a terrain of files).
+    int64_t windowTileX() const { return windowX_; }
+    int64_t windowTileZ() const { return windowZ_; }
+    // Bumped when the window slides (and at a load): every sample, tile and node may have moved.
+    uint64_t layoutRevision() const { return layoutRevision_; }
+    // Slides an endless window so `focus` is well inside it (stream() does it). True when it slid.
+    bool slide(float3 focus);
+    // An endless window's check (tests): the resident tiles and the coarse map against what the
+    // source makes where they now are (edited tiles left out). Returns the samples that differ.
+    uint64_t checkEndless(uint64_t* checked = nullptr) const;
+    const std::string& editsDir() const { return editsDir_; }
+    void setEditsDir(std::string dir) { editsDir_ = std::move(dir); }
+    const std::string& endlessJson() const { return endlessJson_; }
     // <scene>.terrain/: settings and the coarse map now, tiles streamed by stream().
     bool load(const std::string& dir);
     // Writes the unsaved tiles (their region files), the coarse map and the settings.
@@ -153,7 +200,9 @@ public:
     TerrainRect worldRect(float x0, float z0, float x1, float z1) const;
     bool rectResident(TerrainRect r) const;
     void read(TerrainRect r, std::vector<float>& heights) const;
-    void write(TerrainRect r, const std::vector<float>& heights);
+    // `edit` false: the change is the terrain's own (made again the same whenever the tile is), so
+    // the tile is not marked as differing from its file or source.
+    void write(TerrainRect r, const std::vector<float>& heights, bool edit = true);
     void readMaterials(TerrainRect r, std::vector<uint32_t>& materials) const;
     void writeMaterials(TerrainRect r, const std::vector<uint32_t>& materials, uint32_t kinds = terrain::kChangeMaterials);
     // The material at a sample: full detail where resident, the coarse map's nearest otherwise.
@@ -182,7 +231,34 @@ public:
     // Consumers keep the revision they last saw; false means the log no longer reaches back that
     // far (redo everything).
     uint64_t revision() const { return revision_; }
-    bool changesSince(uint64_t revision, std::vector<TerrainChange>& out) const;
+    // A slide of an endless window is a change of everything (false) unless `acrossSlides`: then
+    // the rectangles logged before it come moved into the window as it is now, for a consumer
+    // that has followed the slide itself (windowMoved).
+    bool changesSince(uint64_t revision, std::vector<TerrainChange>& out, bool acrossSlides = false) const;
+    // The window's move in tiles since `seenX, seenZ` (a consumer's last), which become the
+    // window's now. False when it is where it was.
+    bool windowMoved(int64_t& seenX, int64_t& seenZ, int64_t& dx, int64_t& dz) const
+    {
+        dx = windowX_ - seenX;
+        dz = windowZ_ - seenZ;
+        seenX = windowX_;
+        seenZ = windowZ_;
+        return dx || dz;
+    }
+
+    // Level ground pressed into an endless terrain (a game's foundations): heights inside the
+    // rectangle (world metres) become `height`, eased back into the land over `margin` metres
+    // round it. The ground is made again from the source under it with every stamp over it, so
+    // taking one away gives the land back; tiles made later are pressed as they come in. Stamps
+    // live with the window and are not saved (a game keeps its own). Main thread; false without
+    // a source.
+    struct Stamp {
+        float x0, z0, x1, z1, height, margin;
+    };
+    bool stamp(const Stamp& s);
+    // Takes away the stamps with that rectangle (all: `all`).
+    bool unstamp(float x0, float z0, float x1, float z1, bool all = false);
+    size_t stamps() const { return stamps_.size(); }
 
 private:
     struct Tile {
@@ -194,8 +270,11 @@ private:
         bool loading = false;  // queued on the loader thread
         uint64_t used = 0;     // last stream() that wanted it
     };
+    struct Request {
+        int64_t wx, wz;  // world tile
+    };
     struct Loaded {
-        uint32_t tile;
+        int64_t wx, wz;
         std::vector<uint16_t> heights;
         std::vector<uint32_t> materials;
     };
@@ -207,7 +286,8 @@ private:
     // Nodes of levels 0..3 of a resident tile, and its coarse-map samples, from its heights.
     void buildTileNodes(uint32_t tx, uint32_t tz);
     // Levels 4.. over a rectangle of level-3 nodes (inclusive), from the coarse map.
-    void buildCoarseNodes(uint32_t x0, uint32_t z0, uint32_t x1, uint32_t z1);
+    // (Levels from `wholeFrom` on: every node, not only those over the rectangle.)
+    void buildCoarseNodes(uint32_t x0, uint32_t z0, uint32_t x1, uint32_t z1, uint32_t wholeFrom = ~0u);
     TerrainNode& globalNode(uint32_t level, uint32_t x, uint32_t z)
     {
         return levelNodes_[level][z * nodesPerSide(level) + x];
@@ -216,7 +296,38 @@ private:
     // Every tile holding a sample of r (edge samples live in two or four tiles).
     void tilesOf(TerrainRect r, uint32_t& tx0, uint32_t& tz0, uint32_t& tx1, uint32_t& tz1) const;
     void loaderMain();
+    void startLoaders(uint32_t count);
     std::string regionPath(uint32_t rx, uint32_t rz) const;
+    // Endless: the coarse map's samples of a rectangle of coarse coordinates (inclusive) from the
+    // source, and the level-3 nodes of tiles not made yet estimated from them.
+    void fillCoarse(uint32_t cx0, uint32_t cz0, uint32_t cx1, uint32_t cz1);
+    // Coarse samples of a rectangle of world samples (every kCoarseStep-th from gx0, gz0) made by
+    // the source: what a slide's new strips need, made ahead of it on another thread (prefetch).
+    struct CoarseBlock {
+        int64_t gx0 = 0, gz0 = 0;
+        uint32_t w = 0, h = 0;
+        std::vector<uint16_t> heights;
+        std::vector<uint32_t> materials;
+    };
+    CoarseBlock coarseBlock(int64_t gx0, int64_t gz0, uint32_t w, uint32_t h) const;
+    // The slide (tiles) a focus tile coordinate calls for on one axis (0: none).
+    int64_t slideMove(int64_t f) const;
+    // The tile rectangles (inclusive) a slide by dx, dz brings in, in the new window.
+    template <class F>
+    void slideStrips(int64_t dx, int64_t dz, F&& fn) const;
+    // Starts making the strips of the slide the focus is about to need.
+    void prefetch(float3 focus);
+    void dropPrefetch();
+    void estimateNodes(uint32_t tx0, uint32_t tz0, uint32_t tx1, uint32_t tz1);
+    // Endless: an edited tile's file in editsDir_, written and read.
+    std::string editPath(int64_t wx, int64_t wz) const;
+    bool writeEdit(int64_t wx, int64_t wz, const Tile& t) const;
+    bool readEdit(int64_t wx, int64_t wz, std::vector<uint16_t>& heights, std::vector<uint32_t>& materials) const;
+    bool makeTile(int64_t wx, int64_t wz, Loaded& out) const;  // (an endless terrain's, on a loader thread)
+    // The stamps over a block of global samples (w x h from gx0, gz0), pressed into its heights.
+    bool pressStamps(int64_t gx0, int64_t gz0, uint32_t w, uint32_t h, float* heights) const;
+    // The ground of a world rectangle made again from the source, stamped, and written.
+    void restamp(float x0, float z0, float x1, float z1);
 
     TerrainSettings settings_;
     float heightScale_ = 1.0f;
@@ -230,18 +341,30 @@ private:
     uint32_t dirtyTiles_ = 0, residentCount_ = 0;
     TerrainRect pinned_ = {0, 0, -1, -1};
     bool settingsDirty_ = false;
-    uint64_t revision_ = 0, residencyRevision_ = 0, streamFrame_ = 0;
+    uint64_t revision_ = 0, residencyRevision_ = 0, streamFrame_ = 0, layoutRevision_ = 0, slideRevision_ = 0;
+    // Endless.
+    std::shared_ptr<const TerrainSource> source_;
+    int64_t windowX_ = 0, windowZ_ = 0;
+    std::string editsDir_, endlessJson_ = "{}";
+    std::future<std::vector<CoarseBlock>> prefetch_;
+    int64_t prefetchX_ = 0, prefetchZ_ = 0;  // the window it is for
+    std::vector<CoarseBlock> ready_;          // during a slide: the prefetched strips
     std::deque<std::pair<uint64_t, TerrainChange>> log_;
+    std::vector<Stamp> stamps_;
 
     // Background tile loads from the region files.
     std::string dir_;
-    std::thread loader_;
+    std::vector<std::thread> loaders_;
     std::mutex mutex_;
     std::condition_variable wake_;
-    std::deque<uint32_t> requests_;
+    std::deque<Request> requests_;
     std::vector<Loaded> loaded_;
     bool quit_ = false;
 };
+
+// An endless terrain's source from its terrain.json description ("endless": {"source": "hills",
+// ...}); nullptr for one not known. `generatorJson`: the terrain's generator stack.
+std::shared_ptr<const TerrainSource> makeTerrainSource(const std::string& endlessJson, const std::string& generatorJson);
 
 // Seeded 2D gradient noise in [-1, 1] and its fractal sum (fBm). Deterministic across platforms.
 float terrainNoise(float x, float z, uint32_t seed);

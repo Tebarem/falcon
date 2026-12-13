@@ -129,8 +129,7 @@ void writeWaterBodyJson(JsonWriter& w, const char* key, const WaterBodyDesc& d)
 
 float2 waterBodyToWorld(const WaterSystem::Body& b, float2 local)
 {
-    const float c = dmath::cos(b.yaw), s = dmath::sin(b.yaw);
-    return {b.position.x + local.x * c + local.y * s, b.position.z - local.x * s + local.y * c};
+    return waterBodyToWorld(b, dmath::cos(b.yaw), dmath::sin(b.yaw), local);
 }
 
 float2 waterWorldToBody(const WaterSystem::Body& b, float x, float z)

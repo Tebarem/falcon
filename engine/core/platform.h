@@ -31,6 +31,10 @@ std::string libraryFileName(std::string_view stem);
 // Names the calling thread for debuggers and profilers.
 void setThreadName(std::string_view name);
 
+// The calling thread yields to the others when the cores are busy: background work (an endless
+// terrain's tile loaders) that would otherwise take the main thread's core for milliseconds.
+void lowerThreadPriority();
+
 uint32_t processId();
 
 struct ProcessMemory {

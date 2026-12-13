@@ -11,6 +11,10 @@
 // first while slots last; slots of gone particles are hidden and given back. Spawned meshes keep
 // theirs while their entity lives: hidden while it or an entity above it is disabled, given back
 // when it goes, and destroyed with an entity above it.
+//
+// Batches (a script's MeshBatch): runs of one pool's slots with no entities, all written by one
+// call a frame (belt items: thousands of copies moved each frame). They are the scene's instances
+// like any other: culled, drawn by their clusters' detail, in shadows and (unless untraced) GI.
 
 #include "assets/fpak_format.h"
 #include "scene/scene.h"
@@ -69,6 +73,17 @@ public:
         return firstSlot_ != ~0u && slot >= firstSlot_ && slot - firstSlot_ < slotMesh_.size() && slotMesh_[slot - firstSlot_] != ~0u;
     }
 
+    // A batch of `mesh`'s slots (0: no pool for it), with a material index (-1: its own).
+    enum BatchFlags : uint32_t { kBatchUntraced = 1, kBatchNoShadow = 2 };
+    uint32_t batchCreate(uint32_t mesh, int32_t material, uint32_t flags);
+    // Shows the first `count` world transforms (3x4 rows each) with their tints (RGBA8, 0 or a null
+    // array: none) and hides the batch's other slots; returns how many it shows (as many as its pool
+    // has free slots for). One copy keeps its slot from frame to frame (its motion vectors); a zero
+    // matrix hides that copy (a gap kept for a copy that comes back).
+    uint32_t batchDraw(ScenePak& pak, uint32_t batch, const float* rows12, const uint32_t* tints, uint32_t count);
+    void batchDestroy(ScenePak& pak, uint32_t batch);
+    void dropBatches(ScenePak& pak);  // (a game's end)
+
     // Each frame, before the rows are streamed: the particles' models and the spawned meshes' slots.
     void update(Scene& scene, ScenePak& pak, const ParticleSystem& particles, std::vector<InstanceUpdate>& rows);
 
@@ -76,6 +91,7 @@ public:
         uint32_t pools = 0, slots = 0;
         uint32_t models = 0, spawned = 0;  // drawn this frame: particles' models, spawned meshes
         uint32_t starved = 0;              // particles without a slot this frame (a pool full)
+        uint32_t batched = 0;              // batches' copies shown
     };
     const Stats& stats() const { return stats_; }
     // A Model Renderer's mesh (by its vfxAssetId) that can't be drawn this session, or "" (the editor's warning).
@@ -110,6 +126,13 @@ private:
     };
     std::vector<Spawned> spawned_;
     std::vector<InstanceUpdate> pending_;  // spawned since the last update()
+    struct Batch {
+        uint32_t mesh = 0, flags = 0;
+        int32_t material = -1;
+        std::vector<uint32_t> slots;
+        uint32_t shown = 0;
+    };
+    std::unordered_map<uint32_t, Batch> batches_;
     uint64_t frame_ = 0;
     Stats stats_;
 };

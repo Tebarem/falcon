@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <string>
 
+// Crash reports too (Windows): crash-<date>-<time>.txt and .dmp, the thread that crashed.
 // Freeze reports: a watchdog thread that notices the main thread stopping (no heartbeat() for
 // `seconds`) and writes what it was doing next to the executable, in FreezeReports/ (or under
 // %LOCALAPPDATA%\Falcon Engine\FreezeReports when that folder can't be written):

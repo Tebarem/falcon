@@ -1,0 +1,157 @@
+// Editor test (Script Test project): the Vehicle helper and splines (managed only: Vehicle.cs, Spline.cs).
+// A floor and a box car; the test game checks a spline's length, an arc, the nearest point, a box bent and
+// repeated along the arc, a square swept along it into a live mesh, frames for copies; then the car
+// settling on its four sprung wheels, driving straight and upright, turning right and braking, on the
+// HUD. Stop puts the car back.
+[
+ {
+  "type": "test.wait",
+  "frames": 20,
+  "ms": 800
+ },
+ {
+  "type": "test.wait",
+  "frames": 100000,
+  "build": true
+ },
+ {
+  "type": "test.writeFile",
+  "path": "Scripts/Game.cs",
+  "text": "using System;\nusing System.Collections.Generic;\nusing System.Numerics;\nusing System.Runtime.CompilerServices;\nusing Falcon;\nusing Falcon.Level;\n\nnamespace ScriptTest;\n\n// editor_script_vehicle: splines (lengths, an arc, the nearest point, meshes bent, repeated and swept\n// into a live mesh, frames) and a Vehicle on a box body (it settles on its springs, drives straight,\n// stays upright, turns right and brakes), each check \"ok\" or \"BAD\" on the HUD once it is known.\npublic sealed class VehicleGame : Game\n{\n    [ModuleInitializer]\n    internal static void Register() => Register<VehicleGame>();\n\n    private Entity _car;\n    private Vehicle? _vehicle;\n    private double _started = -1;\n    private string _splines = \"\", _settled = \"\", _drove = \"\", _turned = \"\", _braked = \"\";\n    private LiveMesh? _live;\n\n    private static string Ok(bool ok) => ok ? \"ok\" : \"BAD\";\n\n    private static bool Near(Vector3 a, Vector3 b, float within) => Vector3.Distance(a, b) <= within;\n\n    public override void OnStart()\n    {\n        // Splines.\n        Spline straight = Spline.Through([new Vector3(0, 0, 0), new Vector3(10, 0, 0)]);\n        bool length = MathF.Abs(straight.Length - 10f) < 0.01f;\n        Spline arc = Spline.Arc(Vector3.Zero, -Vector3.UnitZ, new Vector3(10, 0, -10));\n        SplineFrame mid = arc.At(arc.Length * 0.5f), end = arc.At(arc.Length);\n        float r = 10f, h = MathF.Sqrt(0.5f);\n        bool round = MathF.Abs(arc.Length - MathF.PI * 5f) < 0.05f && Near(mid.Position, new Vector3(r - r * h, 0, -r * h), 0.05f) &&\n                     Near(end.Tangent, Vector3.UnitX, 0.01f) && Near(mid.Up, Vector3.UnitY, 0.001f);\n        float along = straight.Closest(new Vector3(4, 0, 3), out float away);\n        bool closest = MathF.Abs(along - 4f) < 0.01f && MathF.Abs(away - 3f) < 0.01f;\n\n        // A 1 m box (along -Z) repeated along the arc: 16 copies.\n        Vector3[] box = [new(-0.5f, 0, 0), new(0.5f, 0, 0), new(0.5f, 0.2f, 0), new(-0.5f, 0.2f, 0),\n                         new(-0.5f, 0, -1), new(0.5f, 0, -1), new(0.5f, 0.2f, -1), new(-0.5f, 0.2f, -1)];\n        Vector3[] up = new Vector3[8];\n        Array.Fill(up, Vector3.UnitY);\n        uint[] tris = [0, 1, 2, 0, 2, 3, 4, 6, 5, 4, 7, 6];\n        var pos = new List<Vector3>();\n        var nrm = new List<Vector3>();\n        var uv = new List<Vector2>();\n        var idx = new List<uint>();\n        int copies = SplineMesh.Repeat(arc, box, up, ReadOnlySpan<Vector2>.Empty, tris, 1f, pos, nrm, uv, idx);\n        bool bent = copies == 16 && pos.Count == 128 && idx.Count == 16 * 12 && Near(pos[0], new Vector3(-0.5f, 0, 0), 0.001f) &&\n                    Near(pos[^4], new Vector3(10, 0, -10.5f), 0.01f);\n\n        // A square swept along it, a ring each 0.5 m, flat-shaded, into a live mesh.\n        pos.Clear(); nrm.Clear(); uv.Clear(); idx.Clear();\n        Vector2[] square = [new(-0.2f, 0), new(0.2f, 0), new(0.2f, 0.4f), new(-0.2f, 0.4f)];\n        SplineMesh.Extrude(arc, square, 0.5f, true, false, pos, nrm, uv, idx, new Vector2(0, 0));\n        bool swept = pos.Count == 33 * 8 && idx.Count == 32 * 4 * 6 && Near(nrm[4], Vector3.UnitY, 0.001f);\n        _live = LiveMesh.Create(new Vector3(-20, 0, 0));\n        bool live = _live != null && _live.Set(pos.ToArray(), nrm.ToArray(), uv.ToArray(), idx.ToArray(), ReadOnlySpan<uint>.Empty);\n        var frames = new List<SplineFrame>();\n        bool placed = arc.Frames(2f, frames) == 9 && Near(frames[^1].Position, new Vector3(10, 0, -10), 0.01f) &&\n                      Near(Vector3.Transform(Vector3.Zero, frames[0].Matrix()), Vector3.Zero, 1e-4f) &&\n                      Near(Vector3.TransformNormal(-Vector3.UnitZ, frames[0].Matrix()), -Vector3.UnitZ, 1e-3f);\n        _splines = $\"spline {Ok(length)} arc {Ok(round)} closest {Ok(closest)} bend {Ok(bent)} extrude {Ok(swept)} live {Ok(live)} frames {Ok(placed)}\";\n\n        // The car.\n        _car = Entity.Find(\"Car\");\n        _vehicle = _car.AddComponent<Vehicle>();\n        _vehicle.Mass = 1200f;\n        _vehicle.AddFourWheels(0.9f, 2.8f, -0.1f, 0.4f);\n    }\n\n    public override void OnUpdate(float dt)\n    {\n        if (_vehicle == null)\n            return;\n        if (_started < 0)\n            _started = Time.Total;\n        double t = Time.Total - _started;\n        Vehicle v = _vehicle;\n        Vector3 at = _car.Position, ahead = Vector3.Transform(-Vector3.UnitZ, _car.Rotation);\n        bool upright = Vector3.Transform(Vector3.UnitY, _car.Rotation).Y > 0.95f;\n        if (t >= 1.0 && _settled.Length == 0)\n        {\n            bool all = true;\n            foreach (VehicleWheel w in v.Wheels)\n                all &= w.Grounded && w.Compression > 0.1f && w.Compression < 0.9f;\n            Vector3 pose = v.WheelPose(0).Translation;\n            bool posed = Near(pose, v.Wheels[0].Mount - Vector3.UnitY * v.Wheels[0].Drop, 1e-4f);\n            _settled = $\"settled {Ok(all && v.Grounded && upright)} posed {Ok(posed)}\";\n            v.Throttle = 1f;\n        }\n        if (t >= 4.0 && _drove.Length == 0)\n        {\n            _drove = $\"drove {Ok(at.Z < -8f && v.ForwardSpeed > 5f)} straight {Ok(MathF.Abs(at.X) < 1f)} upright {Ok(upright)}\";\n            v.Steer = 1f;\n        }\n        if (t >= 6.0 && _turned.Length == 0)\n        {\n            _turned = $\"turned {Ok(ahead.X > 0.3f && upright)}\";\n            v.Throttle = 0f;\n            v.Steer = 0f;\n            v.Brake = 1f;\n        }\n        if (t >= 9.0 && _braked.Length == 0)\n            _braked = $\"braked {Ok(v.Speed < 0.5f && upright)}\";\n        Hud.Show($\"{_splines} {_settled} {_drove} {_turned} {_braked}\".Trim());\n    }\n}\n"
+ },
+ {
+  "type": "test.wait",
+  "frames": 30,
+  "ms": 800
+ },
+ {
+  "type": "editor.entity.create",
+  "kind": "primitive",
+  "name": "Floor",
+  "primitive": "cube"
+ },
+ {
+  "type": "test.wait",
+  "frames": 2
+ },
+ {
+  "type": "editor.transform.set",
+  "id": "Floor",
+  "position": [
+   0,
+   -0.5,
+   0
+  ],
+  "rotation": [
+   0,
+   0,
+   0
+  ],
+  "scale": [
+   400,
+   1,
+   400
+  ]
+ },
+ {
+  "type": "editor.component.add",
+  "id": "Floor",
+  "component": "BoxCollider"
+ },
+ {
+  "type": "editor.entity.create",
+  "kind": "primitive",
+  "name": "Car",
+  "primitive": "cube"
+ },
+ {
+  "type": "test.wait",
+  "frames": 2
+ },
+ {
+  "type": "editor.transform.set",
+  "id": "Car",
+  "position": [
+   0,
+   1.2,
+   0
+  ],
+  "rotation": [
+   0,
+   0,
+   0
+  ],
+  "scale": [
+   2,
+   0.8,
+   4.4
+  ]
+ },
+ {
+  "type": "editor.component.add",
+  "id": "Car",
+  "component": "PhysicsBody"
+ },
+ {
+  "type": "editor.component.add",
+  "id": "Car",
+  "component": "BoxCollider"
+ },
+ {
+  "type": "test.wait",
+  "frames": 100000,
+  "build": true
+ },
+ {
+  "type": "test.expect",
+  "scripts": "ready",
+  "playing": false
+ },
+ {
+  "type": "editor.play"
+ },
+ {
+  "type": "test.wait",
+  "frames": 100000,
+  "build": true
+ },
+ {
+  "type": "test.wait",
+  "frames": 400,
+  "ms": 11000
+ },
+ {
+  "type": "test.expect",
+  "playing": true,
+  "hud": "spline ok arc ok closest ok bend ok extrude ok live ok frames ok settled ok posed ok drove ok straight ok upright ok turned ok braked ok"
+ },
+ {
+  "type": "editor.stop"
+ },
+ {
+  "type": "test.wait",
+  "frames": 5,
+  "ms": 200
+ },
+ {
+  "type": "test.expect",
+  "playing": false,
+  "game": {
+   "running": false
+  }
+ },
+ {
+  "type": "test.expect",
+  "entity": {
+   "name": "Car",
+   "position": [
+    0,
+    1.2,
+    0
+   ]
+  }
+ },
+ {
+  "type": "test.exit"
+ }
+]

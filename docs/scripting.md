@@ -120,6 +120,21 @@ produces each game twice from the same source:
     (`vfx/runtime_meshes.h`): those of the project's prefabs and Model Renderers, and the built-in
     shapes in the editor. Otherwise it returns default and warns. The meshes are the game's entities:
     destroyed with them, hidden while disabled, deleted at Stop.
+  - **`MeshBatch` (API v51):** many copies of one of the scene's meshes with no entities: thousands
+    of things that move each frame (a factory's belt items) or stand in rows.
+    - `new MeshBatch(mesh, material, traced, shadows)` takes the mesh's reserved slots, as
+      `Scene.SpawnMesh` does (a prefab with it reserves its `"pool"`). `IsValid` is false when it
+      has none.
+    - `Draw(transforms, tints)` shows a copy at each `Matrix4x4` and hides the rest, from this frame
+      until the next call: one native call for the lot. It returns how many it could show (no more
+      than the pool has free). Copy i keeps its slot while it stays copy i, so a thing that keeps its
+      index moves smoothly (its motion vectors); a default (all zero) matrix hides that copy, a gap
+      kept for one that comes back. `Clear()` hides them all, `Dispose()` gives the slots back.
+    - The copies are the scene's instances like any other (`RuntimeMeshes::batchDraw` writes their
+      rows): culled, drawn at their clusters' detail for the distance, in the sun's shadow and,
+      unless `traced` is false, in GI. Rows that didn't change aren't streamed again.
+    - A batch is gone at the game's end and with its scene. A runtime pool holds up to 65,536
+      copies and all of them together 262,144 (64 bytes each on the GPU and the CPU).
   - **`Ref<T>`:** a cached component reference (flecs' `ecs_ref_t`). `Get()` looks the component up
     again only when the entity's table changed, so it costs about 7 ns where `Ecs.Get` costs about 20.
     It is read only: writes go through `Ecs.Set` or a query, which mark the change for the renderer.
@@ -149,6 +164,21 @@ produces each game twice from the same source:
   - **Terrain:** `Terrain.Sample(p, out sample)` gives the height, normal and material (two layers by
     index, the blend, `Dominant`) at a point's x, z. `Terrain.HeightAt`, `Terrain.Raycast` (the terrain
     alone) and `Terrain.LayerName(i)` cover the rest.
+  - **Generated worlds (API v49):** `Terrain.UseWorld(json)` makes the next scene a game loads
+    (`Scene.Load`, the current one again or another) stand on an endless generated world: the
+    generator's settings ([Terrain](terrain.md#generated-worlds)) plus `tiles` (the window's width in
+    tiles, default 32) and `at` (`[x, z]`, where the window starts). `Terrain.World(out info)` gives
+    the scene's world (`Seed`, `SeaLevel`, `FlatRadius`, `FlatHeight`; false when the ground isn't a
+    generated one). `Terrain.WorldAt(x, z, out point)` asks the generator what is at a point, loaded
+    or not (`Height`, `Temperature`, `Moisture`, `Land`, `Mountains`, `Biome`): what a game places in
+    the world it places from this, so it is the same whatever is loaded. `Terrain.WorldMap(x, z,
+    metres, w, h, rgba)` draws the generator's map round a point.
+  - **Level ground (API v50):** `Terrain.Flatten(x0, z0, x1, z1, height, margin)` presses a rectangle
+    of a generated world's ground level at `height`, eased back into the land over `margin` metres
+    round it (a foundation's floor). It holds as the world streams: tiles made later are pressed as
+    they come in. `Terrain.Unflatten` with the same rectangle gives the land back, and
+    `Terrain.UnflattenAll` takes all of them away. The engine doesn't save them: a game flattens its
+    own again when it loads.
   - **Water:** `Water.BodyOf(entity)` and `Water.NearestSurface(body, p)` give the point of a body's still
     surface nearest a point (`Water.Sample` already gives the waves').
   - **Particles and decals as data:** `Particles.HasComponent` / `AddComponent` / `RemoveComponent` take a
@@ -165,12 +195,16 @@ produces each game twice from the same source:
     field, reads it back and removes it.
 - **Render settings and debug drawing (API v24):** `managed/Falcon.Engine/RenderApi.cs`.
   - `Render.Set(name, value)` / `Render.Get(name)` use the Lighting panel's names: `exposure`,
-    `manualExposure`, `bloom`, `ao`, `aoRadius`, `aoPower`, `lookPower`, `lookSaturation`, `gi`,
+    `manualExposure`, `bloom`, `ao`, `aoRadius`, `aoPower`, `sharpness` (after TAA, 0-1), `lookPower`, `lookSaturation`, `gi`,
     `giIntensity`, `skyIntensity`, `reflections`, `reflectIntensity`, `fxaa`, `taa`, `renderScale`.
     Values are clamped to each setting's range, and an unknown name gives NaN.
   - The frame's settings are kept as they were when the game first changes one, and the editor's
     Stop puts them back. There are shortcuts for `Render.Bloom`, `Exposure`, `Gi`, `SkyIntensity` and
     `Reflections`.
+  - `Render.Capture(path, width)` (API v48) writes the view as this frame is drawn, the scene without the
+    game's page, to a PNG, scaled down to `width` (0: as drawn). A save slot's picture is one.
+  - `Render.Streaming` (API v48) says what is still loading: `Terrain` tiles, `Textures`, `Shadows` and
+    `Gi`, as flags. A loading screen waits until the ones it cares about are clear.
   - `Debug.Line`, `Ray`, `Arrow`, `Box`, `Sphere` and `Point` draw world-space lines over the editor's
     views (the Scene tab and now the Game tab), on top, for a while (seconds; 0: this frame). They
     are projected by the scene view's overlay. A game shows none, since debug drawing is for
@@ -948,6 +982,50 @@ The roadmap's X1–X4 let C# take part in the engine's systems, not just call th
     `test.expect {audio: {peakAbove}}`) and is silent once disposed (K held). A convex hull (a box of half
     size 0.2 as 8 points) and a compound of two spheres (radius 0.4) rest on a floor at those
     heights.
+
+## Vehicles and splines
+
+Two helpers written in C# on the API above (no native change: `managed/Falcon.Engine/Vehicle.cs`,
+`Spline.cs`).
+
+- **Vehicle** (a component on an entity with a dynamic PhysicsBody and a collider): raycast wheels.
+  - **Wheels:** `AddWheel(mount, radius, steers, driven, handBrake)` or `AddFourWheels(halfTrack, wheelBase, height,
+    radius, drive)`. The mount is where the wheel's middle is with its spring pressed all the way in, in
+    the vehicle's space (forward -Z, right +X).
+  - **Each fixed step:** each wheel is a ray down (ignoring the vehicle) of its travel plus radius. Its spring
+    (`Spring` hertz under the vehicle's weight, `Damping` ratio, `Travel` metres) pushes at the contact.
+    Its tyre takes away sideways sliding and drives, brakes and rolls along the ground, all within
+    `Grip` times its load (a friction circle). Tyre forces act `AntiRoll` of the way up to the centre
+    of mass, so it leans without rolling over.
+  - **Inputs:** `Throttle` (-1..1, against the way it rolls it brakes first), `Steer` (-1..1, narrowing with
+    speed by `SteerAtSpeed`), `Brake` (0..1), `HandBrake`.
+  - **Settings:** `Mass` (set on the body at the start), `CenterOfMass`, `MotorForce`, `TopSpeed`,
+    `ReverseSpeed`, `BrakeForce`, `HandBrakeForce`, `MaxSteer`, `Rolling`.
+  - **Its state:** `Wheels` (grounded, compression, drop, steer angle, spin, contact, normal, ground, load,
+    slip) and `WheelPose(i)`, a wheel mesh's local transform (dropped, steered, rolled). Also
+    `ForwardSpeed`, `Speed` and `Grounded`.
+  - It runs before the physics step from the step's input alone, so a run with the same input goes
+    the same way.
+- **Spline:** a curve of cubic Hermite pieces through knots (a position and a tangent each, so pieces that
+  share an end and tangent join smoothly), open or `Closed`.
+  - **Made by:** `Spline.Through(points)` (Catmull-Rom tangents), `Spline.Bezier(p0, p1, p2, p3)` and
+    `Spline.Arc(from, direction, to)`. The arc leaves along a direction and is as round as the two
+    points allow: a circular arc when they are level, the way tracks and roads are drawn on from the
+    last one's end.
+  - **Measured by length:** `Length`, `At(distance)` (a `SplineFrame`: position, tangent, up kept as near
+    the world's as the curve allows, side, distance; `Matrix()` places a copy with its -Z along the
+    curve), `Closest(point, out away)` and `Frames(step, list)` (copies every few metres for a
+    `MeshBatch`). After changing `Knots`, call `Rebuild`.
+- **SplineMesh:** a source mesh runs along its -Z from 0 to -length.
+  - `Bend` lays its vertices along a spline from a distance, stretched to a length (normals turned with it).
+  - `Repeat` copies it end to end along the whole curve, each stretched alike so whole copies fit.
+  - `Extrude` sweeps a 2D profile (smooth or flat-shaded, open or closed, UVs across and along in metres).
+  - The results go to a `LiveMesh` (drawn with shadows, GI and a collider) or a `Mesh`.
+- **Test:** `editor_script_vehicle`.
+  - Splines: a straight one's length; a quarter-circle arc's length, middle and end tangent; the nearest point;
+    a 1 m box repeated 16 times along the arc; a square swept along it into a live mesh; frames every 2 m.
+  - A box car on four wheels settles on its springs, drives 3 s straight and upright, turns right and
+    brakes to a stop.
 
 ## Libraries
 

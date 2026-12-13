@@ -111,12 +111,35 @@ window.addEventListener('resize', reportLayout);
 
 // While a menu or dialog is open, the page takes all pointer input (a click outside closes it
 // instead of reaching the scene); while a text field has focus, the keyboard is the page's.
-let pointerCaptured = false;
-function capturePointer(on) {
-  if (on !== pointerCaptured) {
-    pointerCaptured = on;
+// The played game's page (framed over the view) asks for the pointer the same way, with its own
+// ui.input (a menu or panel with buttons open): the engine is told the page wants it while either does.
+let pointerCaptured = false, gamePointer = false, pointerSent = false;
+function sendPointer() {
+  const on = pointerCaptured || gamePointer;
+  if (on !== pointerSent) {
+    pointerSent = on;
     send('ui.input', { pointer: on });
   }
+}
+function capturePointer(on) {
+  pointerCaptured = on;
+  sendPointer();
+}
+function gameUiInput(m) {
+  if (typeof m.pointer === 'boolean') {
+    gamePointer = m.pointer;
+    sendPointer();
+    // Its menu closed after a click in it (its Play button, say): the game has the view again.
+    // The frame gives up the keyboard focus the click gave it (or keys stay in the frame and the
+    // editor's own, Ctrl+P stopping the game, never come here), and the engine gives the game
+    // the keys, as after a click in its view (Space is a jump, not the editor's Shift+Space).
+    const a = document.activeElement;
+    if (!m.pointer && a && a.id === 'game-ui') {
+      a.blur();
+      send('ui.input', { gameFocus: true });
+    }
+  }
+  if (typeof m.keyboard === 'boolean') send('ui.input', { keyboard: m.keyboard });
 }
 document.addEventListener('focusin', e => { if (isTextField(e.target)) send('ui.input', { keyboard: true }); });
 document.addEventListener('focusout', e => { if (isTextField(e.target)) send('ui.input', { keyboard: false }); });
@@ -507,7 +530,16 @@ function closeEditorWindow(menu) {
 addEventListener('message', e => {
   const gameUi = document.getElementById('game-ui');
   if (e.data && e.data.falcon === 'ui' && gameUi && e.source === gameUi.contentWindow) {  // (the game's page: Ui.TryReceive)
-    send('editor.gameui.message', { data: String(e.data.data) });
+    const data = String(e.data.data);
+    // Its ui.* messages are the engine's, as they are when the game runs on its own (whether it
+    // wants the pointer and the keyboard): not its scripts'.
+    if (data.startsWith('{"type":"ui.')) {
+      let m = null;
+      try { m = JSON.parse(data); } catch { }
+      if (m && m.type === 'ui.input') gameUiInput(m);
+      return;
+    }
+    send('editor.gameui.message', { data });
     return;
   }
   if (!e.data || e.data.falcon !== 'panel') return;
@@ -2901,13 +2933,14 @@ function renderLighting() {
     ]).node,
     component('Post-processing', 'post', [
       toggleProp('Temporal AA', 'taa'),
+      ...(state.settings.taa || state.settings.upscaler ? [tip(sliderProp('Sharpness', 'sharpness', 0, 1, 0.01),
+        'Sharpening after the temporal pass (TAA, TAAU or FSR), which softens fine detail')] : []),
       tip(toggleProp('FXAA', 'fxaa'), 'Fast approximate AA on the final image'),
       tip(selectProp('MSAA', 'msaa', [[1, 'Off'], [2, '2x'], [4, '4x'], [8, '8x']]), 'Multisampled edges; shading stays one sample per pixel'),
       tip(selectProp('Upscaler', 'upscaler', [[0, 'Off'], [1, 'TAAU'], [2, 'AMD FSR'], [3, 'NVIDIA DLSS']]),
         'Render below the display resolution and upscale. FSR: FSR 4 on supported AMD GPUs, else FSR 3.1. DLSS: NVIDIA RTX GPUs, DLAA at Native AA. Both Direct3D 12; TAAU where they cannot run'),
       ...(state.settings.upscaler ? [
         selectProp('Quality', 'upscaleQuality', [[0, 'Native AA'], [1, 'Quality'], [2, 'Balanced'], [3, 'Performance'], [4, 'Ultra Performance']]),
-        ...(state.settings.upscaler === 2 ? [sliderProp('Sharpness', 'sharpness', 0, 1, 0.01)] : []),
         ...(state.settings.upscalerName ? [el('div', { class: 'prop hint' }, el('label', {}, ''), el('span', {}, state.settings.upscalerName))] : []),
       ] : []),
       selectProp('Ambient occlusion', 'ao', [[0, 'GTAO'], [1, 'SSAO'], [2, 'Off']]),
@@ -3841,7 +3874,11 @@ function handleEngineMessage(p) {
     case 'editor.gameui': {  // the project's game UI (UI/Game/index.html) over the game's view while playing
       const host = document.getElementById('game-hud').parentElement;  // (the scene and game view, where the HUD is)
       let frame = document.getElementById('game-ui');
-      if (!p.url) { if (frame) frame.remove(); break; }
+      if (!p.url) {
+        if (frame) frame.remove();
+        gameUiInput({ pointer: false });  // (Stop: the view is the editor's again)
+        break;
+      }
       if (!frame) {
         frame = el('iframe', { id: 'game-ui', class: 'game-ui', title: 'Game UI' });
         host.append(frame);
@@ -3905,6 +3942,7 @@ function handleEngineMessage(p) {
           ? [...openMenuState.node.querySelectorAll('.menu-item[data-component]')].filter(n => !n.hidden && !/^(Script|Data):/.test(n.dataset.component))
             .map(n => n.dataset.component).join(',') : '',
         hierarchyScroll: tree.scrollTop,
+        pagePointer: pointerSent,  // the engine told the page has the pointer (a menu's, the played game's page's)
         panelLeft: sizes.left,  // the left dock's width (its splitter dragged)
         dockMaximized: document.body.classList.contains('dock-maximized'),  // a panel fills the window (Shift+Space, its button)
         mouseMoves,

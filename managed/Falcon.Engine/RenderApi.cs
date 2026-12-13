@@ -10,6 +10,21 @@ namespace Falcon;
 /// LookSaturation, Gi, GiIntensity, SkyIntensity, Reflections, ReflectIntensity, Fxaa, Taa,
 /// RenderScale. The editor's Stop puts them all back.
 /// </summary>
+/// <summary>What the renderer is still settling (<see cref="Render.Streaming"/>).</summary>
+[Flags]
+public enum Streaming : uint
+{
+    None = 0,
+    /// <summary>Terrain tiles being read or made, or their patches built.</summary>
+    Terrain = 1,
+    /// <summary>Texture pages being streamed in.</summary>
+    Textures = 2,
+    /// <summary>Shadow maps being rendered.</summary>
+    Shadows = 4,
+    /// <summary>Global illumination still converging.</summary>
+    Gi = 8,
+}
+
 public static unsafe class Render
 {
     /// <summary>A setting by name (NaN: no such setting).</summary>
@@ -26,6 +41,20 @@ public static unsafe class Render
         fixed (byte* p = utf8)
             return Native.Api.Native->renderSetting(Native.Api.Ctx, p, value, set ? 1 : 0);
     }
+
+    /// <summary>Writes the game's view (the scene, without the UI) to a PNG once this frame is drawn,
+    /// <paramref name="width"/> pixels across (0: as drawn): a save's thumbnail, say. The frame it is
+    /// taken on stalls for the download.</summary>
+    public static bool Capture(string path, int width = 0)
+    {
+        byte[] utf8 = Encoding.UTF8.GetBytes(path + "\0");
+        fixed (byte* p = utf8)
+            return Native.Api.Native->renderCapture(Native.Api.Ctx, p, width) != 0;
+    }
+
+    /// <summary>What is still settling, as of the last frame drawn: a loading screen waits for
+    /// <see cref="Streaming.None"/> (or for what it cares about).</summary>
+    public static Streaming Streaming => (Streaming)Native.Api.Native->renderStreaming(Native.Api.Ctx);
 
     public static float Exposure { get => Get("exposure"); set => Set("exposure", value); }
     public static float Bloom { get => Get("bloom"); set => Set("bloom", value); }

@@ -50,6 +50,7 @@ bool PreviewSession::load(const char* path)
                 job.material = j.getString("material");
                 job.prefab = j.getString("prefab");
                 job.out = j.getString("out");
+                job.background = j.getString("background");
                 job.size = uint32_t(std::clamp(j.getNumber("size", 256), 16.0, double(kRenderSize)));
                 if (const Json* p = j.get("pose"); p && p->isObject()) {
                     const Json* pos = p->get("position");
@@ -250,7 +251,7 @@ bool PreviewSession::place(const ScenePak& pak, FlyCamera& camera, std::vector<I
     const float3 half = {std::max((hi[0] - lo[0]) * 0.5f, 1e-3f), std::max((hi[1] - lo[1]) * 0.5f, 1e-3f),
                          std::max((hi[2] - lo[2]) * 0.5f, 1e-3f)};
     const float radius = length(half);
-    if (groundSlot_ != ~0u) {  // the built-in plane is 10 x 10: wide enough to reach the horizon
+    if (groundSlot_ != ~0u && job.background.empty()) {  // the built-in plane is 10 x 10: wide enough to reach the horizon
         fpak::InstanceGpu ground = pak.instances()[groundSlot_];
         const float s = radius * 4.0f;
         std::memset(ground.world, 0, sizeof(ground.world));
@@ -286,10 +287,17 @@ void PreviewSession::update(const ScenePak& pak, FlyCamera& camera, std::vector<
         current_ = int(next_++);
         framesPlaced_ = 0;
         capture_ = false;
+        behind_ = hideNext_ = false;
         if (!place(pak, camera, rows)) {  // (its mesh is not in the scene: logged at reserve())
             ++failures_;
             current_ = -1;
         }
+        return;
+    }
+    if (hideNext_) {  // (an icon's background: the same view without it)
+        hide(pak, rows);
+        hideNext_ = false;
+        framesPlaced_ = 0;
         return;
     }
     ++framesPlaced_;
@@ -298,7 +306,10 @@ void PreviewSession::update(const ScenePak& pak, FlyCamera& camera, std::vector<
 
 std::string PreviewSession::captureTarget() const
 {
-    return capture_ && current_ >= 0 ? jobs_[size_t(current_)].out + ".tmp" : std::string();
+    if (!capture_ || current_ < 0)
+        return {};
+    const PreviewJob& job = jobs_[size_t(current_)];
+    return (behind_ ? job.background : job.out) + ".tmp";
 }
 
 uint32_t PreviewSession::captureSize() const { return current_ >= 0 ? jobs_[size_t(current_)].size : 0; }
@@ -308,10 +319,16 @@ void PreviewSession::captured(bool ok)
     if (current_ < 0)
         return;
     const PreviewJob& job = jobs_[size_t(current_)];
+    const std::string& out = behind_ ? job.background : job.out;
     std::error_code ec;
     if (ok) {
-        std::filesystem::rename(job.out + ".tmp", job.out, ec);
+        std::filesystem::rename(out + ".tmp", out, ec);
         ok = !ec;
+    }
+    if (ok && !behind_ && !job.background.empty()) {  // then its background
+        behind_ = hideNext_ = true;
+        capture_ = false;
+        return;
     }
     if (!ok) {
         ++failures_;

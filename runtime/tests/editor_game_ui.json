@@ -1,7 +1,9 @@
 // Editor test (Script Test project): the game's HTML UI in the editor (E3). The project's UI/Game/index.html
 // (with falcon-ui.js) is framed over the game's view while playing: it tells the game it is ready
 // (Ui.TryReceive), the game answers (Ui.Send), and the page tells the game what it got. Live
-// reload: game.js edited while playing, the frame loads the page again (its new script).
+// reload: game.js edited while playing, the frame loads the page again (its new script). A page
+// that asks for the pointer (ui.input, which goes to the engine, not the game) gets a click on the
+// game's view, as it does in a game run on its own (the pointer moved onto it first, as a hand does).
 [
  {
   "type": "test.wait",
@@ -21,12 +23,12 @@
  {
   "type": "test.writeFile",
   "path": "UI/Game/index.html",
-  "text": "<!doctype html>\n<html>\n<head><meta charset=\"utf-8\"></head>\n<body>\n  <p id=\"said\">\u2026</p>\n  <script src=\"falcon-ui.js\"></script>\n  <script src=\"game.js\"></script>\n</body>\n</html>\n"
+  "text": "<!doctype html>\n<html>\n<head><meta charset=\"utf-8\"><style>html, body { height: 100%; margin: 0; }</style></head>\n<body>\n  <p id=\"said\">\u2026</p>\n  <script src=\"falcon-ui.js\"></script>\n  <script src=\"game.js\"></script>\n</body>\n</html>\n"
  },
  {
   "type": "test.writeFile",
   "path": "UI/Game/game.js",
-  "text": "// editor_game_ui: tells the game it is ready, and what the game answered.\nFalconUi.onMessage = json => {\n  const m = JSON.parse(json);\n  document.getElementById('said').textContent = m.type;\n  FalconUi.send(JSON.stringify({ type: 'got', what: m.type }));\n};\nFalconUi.send(JSON.stringify({ type: 'ready' }));\n"
+  "text": "// editor_game_ui: tells the game it is ready, and what the game answered.\nFalconUi.onMessage = json => {\n  const m = JSON.parse(json);\n  if (m.type === 'hi') FalconUi.send(JSON.stringify({ type: 'ui.input', pointer: true }));\n  document.getElementById('said').textContent = m.type;\n  FalconUi.send(JSON.stringify({ type: 'got', what: m.type }));\n};\nFalconUi.send(JSON.stringify({ type: 'ready' }));\ndocument.addEventListener('click', () => FalconUi.send(JSON.stringify({ type: 'clicked' })));\n"
  },
  {
   "type": "test.writeFile",
@@ -81,6 +83,42 @@
   "playing": true,
   "pageChanges": 1,
   "hud": "ui said {\"type\":\"again\",\"what\":\"hi\"}"
+ },
+ {
+  "type": "test.probe",
+  "rects": ["#game-ui"]
+ },
+ {
+  "type": "test.expect",
+  "probe": {"pagePointer": true}
+ },
+ {
+  "type": "test.mouse",
+  "at": "#game-ui",
+  "fx": 0.5,
+  "fy": 0.5,
+  "action": "move"
+ },
+ {
+  "type": "test.wait",
+  "frames": 10,
+  "ms": 300
+ },
+ {
+  "type": "test.mouse",
+  "at": "#game-ui",
+  "fx": 0.5,
+  "fy": 0.5
+ },
+ {
+  "type": "test.wait",
+  "frames": 20,
+  "ms": 600
+ },
+ {
+  "type": "test.expect",
+  "playing": true,
+  "hud": "ui said {\"type\":\"clicked\"}"
  },
  {
   "type": "editor.stop"

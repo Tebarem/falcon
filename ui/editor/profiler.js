@@ -221,6 +221,7 @@ const Profiler = (() => {
 
     R.modules = el('div', { class: 'pmodules' });
     R.charts = el('div', { class: 'pcharts' });
+    on(R.charts, 'scroll', () => queueDraw());  // (a chart scrolled into view is drawn then)
     const top = el('div', { class: 'ptop' }, R.modules, R.charts);
 
     R.tabs = el('div', { class: 'ptabs' });
@@ -390,8 +391,13 @@ const Profiler = (() => {
     const x0 = MAX_FRAMES - n;
     const sel = S.frames.findIndex(f => f.i === S.selected);
     const selFrame = S.frames[sel];
+    // Only the charts in view: the column scrolls, and in a docked panel most of them are out of
+    // it (drawing all nine cost the editor's page tens of milliseconds ten times a second).
+    const view = R.charts.getBoundingClientRect();
     for (const box of R.charts.children) {
       const module = box.dataset.module;
+      const r = box.getBoundingClientRect();
+      if (r.bottom <= view.top || r.top >= view.bottom) continue;
       const c = setupCanvas(box.querySelector('canvas'));
       if (!c) continue;
       const { g, w, h } = c;
@@ -409,27 +415,39 @@ const Profiler = (() => {
         for (const f of S.frames) max = Math.max(max, cpu ? f.cpu : f.gpu);
         const top = niceMax(max * 1.05 || 1);
         const Y = v => h - v / top * plotH;
-        // Stacked bars, one per frame.
+        // Stacked bars, one per frame: each colour's pieces gathered into one path and filled
+        // once (a fill style set and a fill per bar piece made the charts the editor page's
+        // slowest work: about 60 ms each time they were drawn, ten times a second).
+        const paths = new Map();  // colour -> its pieces, as [x, y, w, h] runs
+        const piece = (color, k, from, v) => {
+          let list = paths.get(color);
+          if (!list) paths.set(color, list = []);
+          list.push(X(k), Y(from + v), Math.max(bw, 1), Y(from) - Y(from + v));
+        };
         S.frames.forEach((f, k) => {
           let acc = 0;
           if (cpu) {
             for (const cat of CAT_STACK) {
               const v = f.cat[cat] || 0;
               if (v <= 0) continue;
-              g.fillStyle = CAT_COLORS[cat];
-              g.fillRect(X(k), Y(acc + v), Math.max(bw, 1), Y(acc) - Y(acc + v));
+              piece(CAT_COLORS[cat], k, acc, v);
               acc += v;
             }
           } else {
             for (let q = 0; q < f.sec.length; q += 2) {
               const v = f.sec[q + 1];
               if (v <= 0) continue;
-              g.fillStyle = colorFor('gpu:' + f.sec[q]);
-              g.fillRect(X(k), Y(acc + v), Math.max(bw, 1), Y(acc) - Y(acc + v));
+              piece(colorFor('gpu:' + f.sec[q]), k, acc, v);
               acc += v;
             }
           }
         });
+        for (const [color, list] of paths) {
+          g.fillStyle = color;
+          g.beginPath();
+          for (let i = 0; i < list.length; i += 4) g.rect(list[i], list[i + 1], list[i + 2], list[i + 3]);
+          g.fill();
+        }
         guides(g, w, h, top, Y, 'ms');
       } else {
         // Counter module: one line per counter, each scaled to its own range.

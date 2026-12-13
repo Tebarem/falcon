@@ -33,7 +33,10 @@ Box3D (pinned alpha), driven by the job system (enkiTS; Box3D's task callbacks).
     child's `LocalTransform`), so its children and its rows follow as any moved entity's do.
     A kinematic one follows its entity instead (scripts, animation), pushing others.
   - A collider without a Rigidbody is static. A cooked instance with either gives up its
-    cooked static collider meanwhile.
+    cooked static collider meanwhile. Each step asks moving bodies' entities whether they are
+    alive and enabled, but only 1,024 static ones in turn (a factory's thousands of belts): an
+    entity's removal reaches physics through its components anyway, and a static collider whose
+    entity is disabled stops within a few steps in a scene with more than 1,024 of them.
   - A Mesh Collider is the mesh's cooked collider when static. On a Rigidbody it is the mesh's
     bounds as a box: Box3D moves no triangle meshes, and its hull builder asserts on some
     meshes (see Known limits).

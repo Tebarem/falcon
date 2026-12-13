@@ -32,6 +32,7 @@ class SkinningSystem;
 class UiLayer;
 class WaterSystem;
 class Terrain;
+class ScatterRenderer;
 struct ShaderFile;
 class MaterialLibrary;
 class MeshRenderer;
@@ -90,7 +91,19 @@ public:
     bool active() const { return managed_.update != nullptr; }
     // The water the scripts can ask about (Water.Sample).
     void setWater(const WaterSystem* water) { context_.water = water; }
-    void setTerrain(const Terrain* terrain) { context_.terrain = terrain; }
+    void setTerrain(Terrain* terrain) { context_.terrain = terrain; }
+    void setScatter(ScatterRenderer* scatter) { context_.scatter = scatter; }
+    // (v48) What is settling (renderStreaming's bits), set each frame; a capture the game asked for
+    // (its path, empty: none, and width), taken once.
+    void setStreaming(uint32_t bits) { context_.streaming = bits; }
+    // (v49) The generated world a game asked the next scenes to stand on (empty: their own terrain).
+    const std::string& useWorld() const { return context_.useWorld; }
+    void clearUseWorld() { context_.useWorld.clear(); }
+    std::string takeCaptureRequest(uint32_t& width)
+    {
+        width = context_.captureWidth;
+        return std::exchange(context_.captureRequest, {});
+    }
     void setMaterials(MaterialLibrary* materials) { context_.materials = materials; }
     void setMeshes(MeshRenderer* meshes) { context_.meshes = meshes; }
     void setLive(LiveGeometry* live) { context_.live = live; }
@@ -304,7 +317,12 @@ public:
         const SkinningSystem* skinning = nullptr;
         UiLayer* ui = nullptr;     // in-game UI; may become active after start
         const WaterSystem* water = nullptr;
-        const Terrain* terrain = nullptr;
+        Terrain* terrain = nullptr;
+        ScatterRenderer* scatter = nullptr;  // the renderer's terrain scatter (null without one)
+        uint32_t streaming = 0;              // (v48) renderStreaming
+        std::string captureRequest;          // (v48) renderCapture: a PNG's path
+        std::string useWorld;                // (v49) terrainUseWorld: the next scenes' world (JSON)
+        uint32_t captureWidth = 0;
         MaterialLibrary* materials = nullptr;
         MeshRenderer* meshes = nullptr;     // (R5: the process's)
         LiveGeometry* live = nullptr;       // the renderer's live meshes (level API)
@@ -328,6 +346,7 @@ public:
         ParticleSystem* particles = nullptr;
         PrefabSpawner* prefabs = nullptr;
         RuntimeMeshes* runtimeMeshes = nullptr;
+        std::vector<uint32_t> batches;  // (v51) the game's mesh batches
         PlaceDecal placeDecal;
         std::function<void()> clearDecals;
         std::string uiMessage;     // polled, not yet taken (larger than the script's buffer)
@@ -352,6 +371,9 @@ public:
         std::vector<std::string> uiInbox;               // its page's messages, oldest first
         std::vector<std::pair<uint64_t, ScriptEntry>> pendingScripts;  // script components to make (scriptPoll)
         std::unordered_map<uint64_t, std::string> names;  // names the game gave (over nameOf, findName)
+        // A spawned prefab's root -> the parts its spawn made: Find under a root looks there first
+        // (walking the scene's children for each lookup made a factory's thousands slow to load).
+        std::unordered_map<uint64_t, std::vector<uint64_t>> spawnedParts;
         // Entities the game disabled (Enabled = false), each with the subtree it took with it:
         // enabling it again enables what it disabled, and nothing that was disabled before.
         std::unordered_set<uint64_t> scriptDisabled;

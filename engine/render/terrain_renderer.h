@@ -15,6 +15,7 @@
 
 #include "assets/scene_pak.h"
 #include "core/math.h"
+#include "render/ray_tracing/scene_bvh.h"
 #include "scene/fly_camera.h"
 
 #include <SDL3/SDL_gpu.h>
@@ -50,6 +51,8 @@ public:
     void setSurface(const TerrainSurface* surface) { surface_ = surface; }
     // Each patch's triangles also go to the ray tracing BVH (nullptr: not).
     void setBvh(SceneBvh* bvh) { bvh_ = bvh; }
+    // Patches still to be written (new ones beyond a frame's budget): a capture waits for them.
+    bool patchesPending() const { return patchesLater_; }
 
     // Before culling: picks patch levels and uploads what changed into the scene buffer and
     // `prevInstances` (motion vectors). `pixels`: largest projected error; nearer than
@@ -100,7 +103,21 @@ private:
     void collectLeaves(Selection& s) const;
     uint8_t stitchOf(uint64_t k, const Selection& s) const;
     // One patch's mesh, cluster and vertices, appended to the upload.
-    float4 writePatch(uint64_t k, uint8_t stitch, uint32_t slot);
+    // A patch's rows, made from the terrain (thread-safe: patches build on the job threads), then
+    // put in the upload (and its triangles in the BVH) on the main thread.
+    struct PatchBuild {
+        uint32_t slot = 0;
+        fpak::InstanceGpu row;
+        fpak::MeshGpu mesh;
+        fpak::ClusterGpu cluster;
+        fpak::VertexGpu verts[ScenePak::kPatchVertices];
+        uint32_t tris[ScenePak::kPatchTriangles];
+        SceneBvh::BuiltMesh traced;
+        float4 sphere;
+    };
+    void buildPatch(uint64_t k, uint8_t stitch, uint32_t slot, PatchBuild& out) const;
+    float4 emitPatch(PatchBuild& b);
+    std::vector<PatchBuild> builds_;
     void hideAll();
 
     SDL_GPUDevice* device_ = nullptr;
@@ -123,6 +140,8 @@ private:
     float lastPixels_ = 0.0f;  // the threshold the slots allowed last time (a starting guess)
     uint32_t selectedHeight_ = 0;
     uint64_t terrainRevision_ = 0, residencyRevision_ = 0;
+    int64_t seenX_ = 0, seenZ_ = 0;  // the endless window the patches' keys are in
+    bool patchesLater_ = false;      // patches wanted but left for the next frames (a budget a frame)
     bool rewriteAll_ = true;
     bool giAll_ = false, giRegion_ = false;
     float giBox_[6] = {};
@@ -140,3 +159,4 @@ private:
 };
 
 }  // namespace fx
+

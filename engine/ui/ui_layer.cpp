@@ -122,6 +122,10 @@ void UiLayer::handleControl(std::string_view message)
         wantsPointer_ = m.getBool("pointer", wantsPointer_);
         wantsKeyboard_ = m.getBool("keyboard", wantsKeyboard_);
         setTextInput(wantsKeyboard_);
+        // The editor, when a played game's page closes the menu it was clicked in (its Play
+        // button, say): the game has the keys again, as after a click in its view.
+        if (m.getBool("gameFocus", false))
+            gameFocus_ = true;
     }
 }
 
@@ -140,6 +144,11 @@ UiStats UiLayer::stats() const
     s.frames = frames_.load(std::memory_order_acquire);
     s.renderMs = renderMs_.load(std::memory_order_relaxed);
     s.renderMaxMs = renderMaxMs_.load(std::memory_order_relaxed);
+    s.updates = updates_.load(std::memory_order_relaxed);
+    s.updatesMs = updatesMs_.load(std::memory_order_relaxed);
+    s.paintMs = paintMs_.load(std::memory_order_relaxed);
+    s.recordMs = recordMs_.load(std::memory_order_relaxed);
+    s.fullRedraws = fullRedraws_.load(std::memory_order_relaxed);
     s.messagesIn = messagesIn_.load(std::memory_order_relaxed);
     s.messagesOut = messagesOut_.load(std::memory_order_relaxed);
     return s;
@@ -1230,6 +1239,8 @@ void UiLayer::renderPage()
     const bool changed = emb_view_render(page_, cmd);
     const double ms = double(SDL_GetTicksNS() - t0) * 1e-6;
     renderMs_.store(ms, std::memory_order_relaxed);
+    updatesMs_.store(updatesMs_.load(std::memory_order_relaxed) + ms, std::memory_order_relaxed);  // (this thread alone writes)
+    updates_.fetch_add(1, std::memory_order_relaxed);
     if (ms > renderMaxMs_.load(std::memory_order_relaxed))
         renderMaxMs_.store(ms, std::memory_order_relaxed);
     if (!SDL_SubmitGPUCommandBuffer(cmd)) {
@@ -1238,6 +1249,15 @@ void UiLayer::renderPage()
     }
     if (!changed)
         return;
+    {
+        emb_view_stats vs = {};
+        vs.size = sizeof(vs);
+        emb_view_stats_get(page_, &vs);
+        const auto add = [](std::atomic<double>& a, double v) { a.store(a.load(std::memory_order_relaxed) + v, std::memory_order_relaxed); };
+        add(paintMs_, vs.paint_ms);
+        add(recordMs_, vs.record_ms);
+        add(fullRedraws_, vs.full_redraw ? 1.0 : 0.0);
+    }
     // Published after the submit: a main-thread command buffer that binds it is submitted after
     // it (the lock orders the two), so it samples this picture, complete.
     SDL_GPUTexture* held = nullptr;

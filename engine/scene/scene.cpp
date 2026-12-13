@@ -63,7 +63,7 @@ void Scene::init()
                    .build();
     // Disabled children too: they move with their parent while deleted, so undo brings them
     // back in place.
-    children_ = world_.query_builder<const Parent>().query_flags(EcsQueryMatchDisabled).cached().build();
+    children_ = world_.query_builder<const Parent>().query_flags(EcsQueryMatchDisabled).cached().detect_changes().build();
 }
 
 void Scene::extractChanged(const ScenePak& pak, std::vector<InstanceUpdate>& rows)
@@ -301,47 +301,105 @@ void Scene::propagate()
     const size_t before = found_.size();
     size_t n = 0;
     bool same = true;
-    children_.each([&](flecs::entity e, const Parent& p) {
-        const std::pair<flecs::entity_t, flecs::entity_t> pair = {e.id(), p.entity};
-        if (n < before && same && found_[n] == pair) {
-            ++n;
-            return;
+    children_.run([&](flecs::iter& it) {
+        while (it.next()) {
+            const size_t count = it.count();
+            // (a table unchanged since it was last looked at holds the same children as then, in
+            // the same place while nothing before it changed: a factory's thousands, skipped)
+            if (same && n + count <= before && !it.changed()) {
+                n += count;
+                it.skip();
+                continue;
+            }
+            const auto parents = it.field<const Parent>(0);
+            for (const auto i : it) {
+                const std::pair<flecs::entity_t, flecs::entity_t> pair = {it.entity(i).id(), parents[i].entity};
+                if (n < before && same && found_[n] == pair) {
+                    ++n;
+                    continue;
+                }
+                if (same) {
+                    same = false;
+                    found_.resize(n);
+                }
+                found_.push_back(pair);
+                ++n;
+            }
         }
-        if (same) {
-            same = false;
-            found_.resize(n);
-        }
-        found_.push_back(pair);
-        ++n;
     });
     if (!same || n != before) {
         found_.resize(n);
+        // When children were only added (every pair ordered before is still found: a prefab was
+        // spawned), the new ones go after the rest, parent-first among themselves, and the rest
+        // keep their places and links. Sorting every child again for each spawn made loading a
+        // factory of thousands of buildings take seconds.
+        std::vector<size_t> fresh;  // (indices in found_ not ordered before)
+        size_t kept = 0;
+        if (!order_.empty() && ordered_.size() == order_.size()) {
+            for (size_t i = 0; i < n; ++i) {
+                if (ordered_.count(found_[i]))
+                    ++kept;
+                else
+                    fresh.push_back(i);
+            }
+        }
+        const bool onlyAdded = !order_.empty() && kept == order_.size();
+        if (!onlyAdded) {
+            fresh.resize(n);
+            for (size_t i = 0; i < n; ++i)
+                fresh[i] = i;
+            order_.clear();
+            ordered_.clear();
+        }
+        const size_t from = order_.size();
         std::vector<std::pair<uint32_t, size_t>> depths;  // (depth, index in found_)
-        depths.reserve(n);
-        for (size_t i = 0; i < n; ++i) {
+        depths.reserve(fresh.size());
+        for (const size_t i : fresh) {
             uint32_t depth = 0;
             for (flecs::entity p = parentOf(flecs::entity(world_, found_[i].first)); p && depth < 256; p = parentOf(p))
                 ++depth;
             depths.push_back({depth, i});
         }
         std::stable_sort(depths.begin(), depths.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
-        order_.clear();
-        for (const auto& [depth, i] : depths)
+        for (const auto& [depth, i] : depths) {
             order_.push_back(found_[i]);
+            ordered_.insert(found_[i]);
+        }
+        links_.resize(order_.size());
+        const ecs_id_t idLocal = world_.id<LocalTransform>(), idWorld = world_.id<WorldTransform>();
+        for (size_t i = from; i < order_.size(); ++i) {
+            const auto& [child, parentId] = order_[i];
+            Link& l = links_[i];
+            l = Link{};
+            std::memset(l.in, 0xff, sizeof(l.in));  // (never matches: made the first time)
+            if (world_.is_alive(child)) {
+                l.local = ecs_ref_init_id(world_, child, idLocal);
+                l.world = ecs_ref_init_id(world_, child, idWorld);
+            }
+            if (parentId && world_.is_alive(parentId))
+                l.parentWorld = ecs_ref_init_id(world_, parentId, idWorld);
+        }
     }
-    for (const auto& [child, parentId] : order_) {
-        if (!world_.is_alive(child) || !parentId || !world_.is_alive(parentId))
+    const ecs_id_t idLocal = world_.id<LocalTransform>(), idWorld = world_.id<WorldTransform>();
+    for (size_t i = 0; i < order_.size(); ++i) {
+        Link& l = links_[i];
+        if (!l.local.entity || !l.parentWorld.entity)
             continue;
-        const flecs::entity e(world_, child);
-        const LocalTransform* local = e.try_get<LocalTransform>();
-        const WorldTransform* pw = flecs::entity(world_, parentId).try_get<WorldTransform>();
+        const auto* local = static_cast<const LocalTransform*>(ecs_ref_get_id(world_, &l.local, idLocal));
+        const auto* pw = static_cast<const WorldTransform*>(ecs_ref_get_id(world_, &l.parentWorld, idWorld));
         if (!local || !pw)
             continue;
+        const auto* now = static_cast<const WorldTransform*>(ecs_ref_get_id(world_, &l.world, idWorld));
+        if (now && std::memcmp(l.in, pw->rows, sizeof(pw->rows)) == 0 && std::memcmp(l.in + 12, local->rows, sizeof(local->rows)) == 0 &&
+            std::memcmp(l.out, now->rows, sizeof(now->rows)) == 0)
+            continue;  // (nothing it is made from changed, and it is as it was made)
+        std::memcpy(l.in, pw->rows, sizeof(pw->rows));
+        std::memcpy(l.in + 12, local->rows, sizeof(local->rows));
         WorldTransform t;
         affineMultiply(rows3x4(pw->rows), rows3x4(local->rows), rows3x4(t.rows));
-        const WorldTransform* now = e.try_get<WorldTransform>();
+        std::memcpy(l.out, t.rows, sizeof(t.rows));
         if (!now || std::memcmp(now->rows, t.rows, sizeof(t.rows)) != 0)
-            e.set<WorldTransform>(t);
+            flecs::entity(world_, order_[i].first).set<WorldTransform>(t);
     }
 }
 

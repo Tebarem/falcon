@@ -97,8 +97,12 @@ public:
 
     // The material pages the transparent instances in view need (mip from their size on screen),
     // asked of the virtual textures; once a frame before the frame's VT update.
+    // It reads only the rows that draw with a blend material (blendSlots_), found again when the
+    // renderer changes a row's mesh or material (rowChanged): a game's pools can hold half a
+    // million rows, and reading them all took 4-15 ms a frame.
     void requestPages(const ScenePak& pak, const std::vector<fpak::InstanceGpu>& instances, VirtualTextureSystem& vt,
                       const CameraState& camera, uint32_t height, uint64_t frame);
+    void rowChanged(uint32_t slot) { recheck_.push_back(slot); }
 
 private:
     SDL_GPUDevice* device_ = nullptr;
@@ -111,6 +115,8 @@ private:
     bool active_ = false;
     uint64_t signature_ = ~0ull;                    // the blend materials meshBlend_ was found for
     std::vector<std::vector<uint32_t>> meshBlend_;  // per mesh: the blend materials of its clusters
+    std::vector<uint32_t> blendSlots_, blendAt_;    // rows drawn with one; per slot: index + 1 (0: not)
+    std::vector<uint32_t> recheck_;                 // rows whose mesh or material changed
     std::vector<float> need_;                       // per material: most pixels across this frame
     std::vector<uint32_t> pageEntries_;
 };

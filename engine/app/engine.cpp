@@ -249,6 +249,10 @@ bool parseEngineArgs(int argc, char** argv, EngineConfig& c)
             c.occlusion = false;
         } else if (!std::strcmp(a, "--no-shadow-cache")) {
             c.shadowCache = false;
+        } else if (!std::strcmp(a, "--gi-budget")) {
+            const char* v = take();
+            if (!v) return false;
+            c.giBudgetMs = std::max(float(std::atof(v)), 0.0f);
         } else if (!std::strcmp(a, "--shadow-budget")) {
             const char* v = take();
             if (!v) return false;
@@ -292,6 +296,19 @@ bool parseEngineArgs(int argc, char** argv, EngineConfig& c)
             else c.terrainRadius = std::max(f, 64.0f);
         } else if (!std::strcmp(a, "--no-alpha-mask")) {
             c.alphaMask = false;
+        } else if (!std::strcmp(a, "--terrain-endless")) {
+            c.terrainEndless = true;
+        } else if (!std::strcmp(a, "--terrain-check")) {
+            c.terrainCheck = true;
+        } else if (!std::strcmp(a, "--scatter-check")) {
+            c.scatterCheck = true;
+        } else if (!std::strcmp(a, "--stamp-check")) {
+            c.stampCheck = true;
+        } else if (!std::strcmp(a, "--terrain-world")) {
+            const char* v = take();
+            if (!v) return false;
+            c.terrainWorld = uint32_t(std::max(std::atoi(v), 1));
+            c.terrainEndless = true;
         } else if (!std::strcmp(a, "--force-retest")) {
             c.forceRetest = true;
         } else if (!std::strcmp(a, "--no-cone")) {
@@ -933,6 +950,7 @@ struct Process {
     uint32_t editorFrames = 0;
     bool uiShown = false;
     uint64_t profileLogged = ~0ull;  // --profile: last frame logged
+    UiStats uiLogged;  // the page's counts at the last stats line
     UiRect viewport = {};
     // The scene to run next (empty: the process ends), and how many times --reload-scene-at has.
     std::string nextScene;
@@ -1126,6 +1144,7 @@ int runScene(Process& p, const EngineConfig& config, ScenePak& pak, const bool h
     uint32_t& editorFrames = p.editorFrames;
     bool& uiShown = p.uiShown;
     uint64_t& profileLogged = p.profileLogged;
+    UiStats& uiLogged = p.uiLogged;
     UiRect& viewport = p.viewport;
 
 
@@ -1215,14 +1234,41 @@ int runScene(Process& p, const EngineConfig& config, ScenePak& pak, const bool h
         }
         // Terrain: a new one (--terrain N) or the scene's saved one, and its patch slots (always
         // in the editor, which can create one).
+        // (v49) A game's generated world (terrainUseWorld) in place of the scene's terrain: in a
+        // game, and in the editor for a scene the game loaded while playing.
+        const std::string gameWorld = useScripts && (!config.editor || p.playOnLoad) ? scripts.useWorld() : std::string();
         if (!config.naiveRenderer) {
-            if (config.terrainTiles) {
+            if (!gameWorld.empty()) {
+                const Json j = Json::parse(gameWorld);
+                TerrainSettings ts;
+                ts.tiles = uint32_t(std::clamp(j.getNumber("tiles", 32.0), 4.0, 64.0));
+                ts.spacing = 0.5f;
+                float at[2] = {0.0f, 0.0f};
+                if (const Json* a = j.get("at"); a && a->type == Json::Type::Array && a->array.size() >= 2)
+                    at[0] = float(a->array[0].number), at[1] = float(a->array[1].number);
+                Json source = j;
+                source.set("source", Json::makeString("world"));
+                const std::string text = source.dump(0);
+                if (std::shared_ptr<const TerrainSource> world = makeTerrainSource(text, "{}"))
+                    terrain.openEndless(ts, std::move(world), at[0], at[1], "", text);
+                else
+                    FX_ERROR("scripts: the world asked for is not known: %s", gameWorld.c_str());
+                addScatterLooks(terrain);
+            } else if (config.terrainTiles) {
                 TerrainSettings ts;
                 ts.tiles = config.terrainTiles;
                 ts.spacing = config.terrainSpacing;
                 const float size = float(ts.tiles * terrain::kTileQuads) * ts.spacing;
                 ts.originX = ts.originZ = -0.5f * size;
-                terrain.create(ts, 0.0f, config.terrainHills, config.terrainSeed);
+                if (config.terrainEndless) {
+                    const std::string source =
+                        config.terrainWorld ? "{\"source\":\"world\",\"seed\":" + std::to_string(config.terrainWorld) + "}"
+                                            : "{\"source\":\"hills\",\"height\":0,\"hills\":" + std::to_string(config.terrainHills) +
+                                                  ",\"seed\":" + std::to_string(config.terrainSeed) + "}";
+                    terrain.openEndless(ts, makeTerrainSource(source, "{}"), config.cameraPose[0], config.cameraPose[2], "", source);
+                } else {
+                    terrain.create(ts, 0.0f, config.terrainHills, config.terrainSeed);
+                }
                 if (config.terrainLayers) {  // generated looks, in order (layer 0 everywhere)
                     std::vector<TerrainLayer> layers;
                     for (const char* p = config.terrainLayers; *p;) {
@@ -1633,6 +1679,7 @@ int runScene(Process& p, const EngineConfig& config, ScenePak& pak, const bool h
                 scripts.setScene(config.projectPath,
                                  std::filesystem::path(config.scenePath).lexically_relative(config.projectPath).generic_string());
             scripts.setTerrain(&terrain);
+            scripts.setScatter(server || naive ? nullptr : &renderer.scatter());
             // Particles and prefabs for the game; collision prefabs made for it (Stop deletes them).
             prefabSpawner.setProject(config.projectPath ? config.projectPath : "");
             runtimeMeshes.setMaterials([&materials](const std::string& source) { return materials.indexOf(source); });
@@ -1824,7 +1871,7 @@ int runScene(Process& p, const EngineConfig& config, ScenePak& pak, const bool h
     }
     else
         scripts.setNames([&](std::string_view name) -> uint64_t {
-            for (const auto* list : {&edits.instances, &edits.created})
+            for (const auto* list : {&edits.instances, &edits.lights, &edits.created})
                 for (const EntityEdit& e : *list)
                     if (e.entity && !e.deleted && e.name == name)
                         return e.entity;
@@ -1832,6 +1879,21 @@ int runScene(Process& p, const EngineConfig& config, ScenePak& pak, const bool h
                 if (const char* n = pak.instanceName(slot); n && name == n)
                     if (const flecs::entity e = scene.entity(slot); e && e.enabled())
                         return e.id();
+            // Cooked lights (and the default sun), as the editor names them: "Directional Light",
+            // "Point Light 1", "Spot Light 1", numbered per type in the pak's order.
+            uint32_t number[3] = {0, 0, 0};
+            for (uint32_t i = 0; i < scene.cookedLightCount(); ++i) {
+                Light cooked;
+                float world[3][4];
+                if (!scene.cookedLight(i, cooked, world))
+                    continue;
+                const uint32_t type = std::min(cooked.type, 2u), n = ++number[type];
+                const std::string light = type == 2 ? (n <= 1 ? std::string("Directional Light") : "Directional Light " + std::to_string(n))
+                                                    : (type == 1 ? "Spot Light " : "Point Light ") + std::to_string(n);
+                if (light == name)
+                    if (const flecs::entity e = scene.lightEntity(i); e && e.is_alive() && e.enabled())
+                        return e.id();
+            }
             return bones.named(scene.world(), name);
         });
     if (!config.editor)
@@ -2075,6 +2137,10 @@ int runScene(Process& p, const EngineConfig& config, ScenePak& pak, const bool h
         // (A test script's frames and a thumbnail's light the same whatever their length: their
         // waits count frames.)
         settings.gi.frameSeconds = config.fixedTimestep || config.editorScript || usePreview ? 1.0f / 60.0f : dt;
+        // (Nor what a probe costs on this GPU, unless asked for: --gi-budget.)
+        settings.gi.gpuBudgetMs = config.giBudgetMs >= 0.0f ? config.giBudgetMs
+                                  : config.fixedTimestep || config.editorScript || usePreview ? 0.0f : 2.0f;
+        settings.gi.asyncTopLevel = settings.gi.gpuBudgetMs > 0.0f;  // (paced GI: frames that need not repeat)
         if (!config.fixedTimestep) {
             if ((ui.gameKeyboard() || useEditor) && !mainCameraView)  // the editor camera only flies while right-dragging
                 camera.update(dt);
@@ -2614,6 +2680,11 @@ int runScene(Process& p, const EngineConfig& config, ScenePak& pak, const bool h
         const uint32_t idleNeeded = taaActive ? std::max(64u, 4 * renderer.jitterPhaseCount()) : 8;
         const bool settled = streamingIdleFrames >= idleNeeded &&
                              (!taaActive || renderer.jitterPhase() == config.capturePhase % renderer.jitterPhaseCount());
+        if (useScripts)  // (a game's loading screen waits on these)
+            scripts.setStreaming((terrainIdle ? 0u : 1u) | (vt.idle() ? 0u : 2u) |
+                                 (naive || !hasScene || renderer.shadowsSettled() ? 0u : 4u) | (naive || !hasScene || renderer.giSettled() ? 0u : 8u));
+        uint32_t gameCaptureWidth = 0;  // (a game's Render.Capture: the scene, no UI)
+        const std::string gameCapture = useScripts && hasScene && !naive && sceneColor ? scripts.takeCaptureRequest(gameCaptureWidth) : std::string();
         const bool capture = config.capturePath && frame >= config.captureFrame &&
                              (config.captureSequence || naive || !hasScene || settled || frame >= config.captureFrame + 600);
         gpuprof::endFrame(cmd);
@@ -2631,6 +2702,12 @@ int runScene(Process& p, const EngineConfig& config, ScenePak& pak, const bool h
                 if (preview.failures())
                     exitCode = 1;
             }
+        } else if (!capture && uiCapture.empty() && !gameCapture.empty()) {
+            const uint32_t w = gameCaptureWidth ? std::min(gameCaptureWidth, viewport.w) : 0u;
+            if (!captureTextureToPng(gpu.get(), cmd, sceneColor, viewport.w, viewport.h, gameCapture.c_str(), false, w,
+                                     w ? std::max(1u, w * viewport.h / std::max(viewport.w, 1u)) : 0u))
+                FX_WARN("scripts: could not capture the view to %s", gameCapture.c_str());
+            renderer.frameSubmitted(nullptr);  // submitted by the capture, without a fence
         } else if (!capture && !uiCapture.empty()) {
             const SDL_GPUTextureFormat f = gpu.swapchainFormat();
             const bool bgra = f == SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM || f == SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM_SRGB;
@@ -2752,6 +2829,19 @@ int runScene(Process& p, const EngineConfig& config, ScenePak& pak, const bool h
             worstFrameNs = 0;
             if (hasScene && !naive && !server)
                 logStats(window, renderer, vsm, vt, settings, ms);
+            if (const UiStats us = ui.stats(); us.updates > uiLogged.updates) {
+                // The page's own pace (its thread): pictures that changed a second, and what an update cost.
+                const double secs = double(now - statsTicks) * 1e-9;
+                const double pictures = double(us.frames - uiLogged.frames);
+                FX_INFO("ui: %.0f page frames/s, %.0f updates/s at %.2f ms (slowest so far %.1f ms); a new picture: paint %.2f ms, "
+                        "recording %.2f ms, %.0f%% whole",
+                        pictures / secs, double(us.updates - uiLogged.updates) / secs,
+                        (us.updatesMs - uiLogged.updatesMs) / double(us.updates - uiLogged.updates), us.renderMaxMs,
+                        pictures > 0 ? (us.paintMs - uiLogged.paintMs) / pictures : 0.0,
+                        pictures > 0 ? (us.recordMs - uiLogged.recordMs) / pictures : 0.0,
+                        pictures > 0 ? 100.0 * (us.fullRedraws - uiLogged.fullRedraws) / pictures : 0.0);
+                uiLogged = us;
+            }
             if (terrain.valid())
                 FX_INFO("terrain: %u of %u tiles loaded", terrain.residentTiles(), terrain.tilesPerSide() * terrain.tilesPerSide());
             if (config.profile)
@@ -2833,9 +2923,102 @@ int runScene(Process& p, const EngineConfig& config, ScenePak& pak, const bool h
             ++p.reloads;
             running = false;
         }
+        // --scatter-check: rays down a grid around the camera until one hits a scatter instance;
+        // it is removed, and the same ray must not hit it once its cell is made again.
+        if (config.scatterCheck && usePhysics && !server && !naive && config.exitAfterFrames) {
+            static ScatterBody found;
+            static float3 rayFrom;
+            static int stage = 0;  // 0 looking, 1 removed, 2 done
+            static uint64_t removedAt = 0;
+            const float3 eye = camera.pose().position;
+            if (stage == 0 && frame >= config.exitAfterFrames / 2) {
+                for (int i = 0; i < 4096 && stage == 0; ++i) {
+                    const float3 from = {eye.x + float(i % 64 - 32) * 1.5f, eye.y + 50.0f, eye.z + float(i / 64 - 32) * 1.5f};
+                    ContactSide side;
+                    float3 point, normal;
+                    float fraction;
+                    if (physics.castRay(from, {0.0f, -500.0f, 0.0f}, side, point, normal, fraction) && physics.scatterBody(side, found)) {
+                        rayFrom = from;
+                        renderer.scatter().remove({found.layer, found.asset, found.cellX, found.cellZ, found.candidate});
+                        FX_INFO("scatter: check removed layer %u asset %u cell %d,%d candidate %u", found.layer, found.asset, found.cellX,
+                                found.cellZ, found.candidate);
+                        stage = 1, removedAt = frame;
+                    }
+                }
+            } else if (stage == 1 && frame >= removedAt + 30) {
+                ContactSide side;
+                float3 point, normal;
+                float fraction;
+                ScatterBody b;
+                const bool still = physics.castRay(rayFrom, {0.0f, -500.0f, 0.0f}, side, point, normal, fraction) && physics.scatterBody(side, b) &&
+                                   b.layer == found.layer && b.asset == found.asset && b.cellX == found.cellX && b.cellZ == found.cellZ &&
+                                   b.candidate == found.candidate;
+                // The list as a save keeps it: set back, it is still one.
+                const auto list = renderer.scatter().removals();
+                renderer.scatter().setRemovals(list);
+                const size_t kept = renderer.scatter().removals().size();
+                FX_INFO("scatter: check %s (%zu removal%s kept)", still ? "FAILED, the instance is still there" : "passed, the instance is gone",
+                        kept, kept == 1 ? "" : "s");
+                if (still || kept != 1)
+                    exitCode = 1;
+                stage = 2;
+            }
+            if (frame + 1 >= config.exitAfterFrames && stage != 2) {
+                FX_INFO("scatter: check FAILED, %s", stage == 0 ? "no scatter instance under the camera" : "no time to look again");
+                exitCode = 1;
+            }
+        }
+        // --stamp-check: a level square pressed into the ground under the camera (a game's
+        // foundation), read back level and felt by a ray, then taken away (--terrain-check at the
+        // end: the ground matches its source again).
+        if (config.stampCheck && usePhysics && config.exitAfterFrames && terrain.valid() && terrain.endless()) {
+            static int stage = 0;
+            static uint64_t stampedAt = 0;
+            static float level = 0.0f, cx = 0.0f, cz = 0.0f;
+            if (stage == 0 && frame >= config.exitAfterFrames / 3) {
+                const float3 eye = camera.pose().position;
+                cx = std::floor(eye.x), cz = std::floor(eye.z);
+                std::vector<float> h;
+                terrain.read(terrain.worldRect(cx, cz, cx, cz), h);
+                level = (h.empty() ? 0.0f : h[0]) + 3.0f;
+                const bool made = terrain.stamp({cx - 6.0f, cz - 6.0f, cx + 6.0f, cz + 6.0f, level, 4.0f});
+                FX_INFO("terrain: stamp check pressed %s at %.2f m", made ? "a square" : "nothing", level);
+                stage = made ? 1 : 3, stampedAt = frame;
+            } else if (stage == 1 && frame >= stampedAt + 30) {
+                std::vector<float> h;
+                terrain.read(terrain.worldRect(cx - 6.0f, cz - 6.0f, cx + 6.0f, cz + 6.0f), h);
+                float off = 0.0f;
+                for (float v : h)
+                    off = std::max(off, std::fabs(v - level));
+                ContactSide side;
+                float3 point, normal;
+                float fraction;
+                const bool hit = physics.castRay({cx + 2.5f, level + 50.0f, cz + 2.5f}, {0.0f, -100.0f, 0.0f}, side, point, normal, fraction);
+                const float felt = hit ? std::fabs(point.y - level) : 1e9f;
+                const bool gone = terrain.unstamp(cx - 6.0f, cz - 6.0f, cx + 6.0f, cz + 6.0f) && terrain.stamps() == 0;
+                const bool ok = off < 0.05f && felt < 0.1f && gone;
+                FX_INFO("terrain: stamp check %s (level within %.3f m, a ray finds it within %.3f m, %s)", ok ? "passed" : "FAILED", off,
+                        felt, gone ? "taken away" : "still there");
+                if (!ok)
+                    exitCode = 1;
+                stage = 2;
+            }
+            if (frame + 1 >= config.exitAfterFrames && stage != 2) {
+                FX_INFO("terrain: stamp check FAILED, %s", stage == 3 ? "the stamp was refused" : "no time to look");
+                exitCode = 1;
+            }
+        }
         if (config.exitAfterFrames && frame >= config.exitAfterFrames) {
             p.nextScene.clear();
             running = false;
+            if (config.terrainCheck && terrain.valid() && terrain.endless()) {
+                uint64_t checked = 0;
+                const uint64_t bad = terrain.checkEndless(&checked);
+                FX_INFO("terrain: endless check, %llu of %llu samples differ from the source", (unsigned long long)bad,
+                        (unsigned long long)checked);
+                if (bad)
+                    exitCode = 1;
+            }
             if (config.editorScript || config.launcherScript)
                 exitCode = 1;  // the script never finished (no UI, or it did not connect)
         }
@@ -3523,3 +3706,4 @@ int runEngine(const EngineConfig& config)
 }
 
 }  // namespace fx
+

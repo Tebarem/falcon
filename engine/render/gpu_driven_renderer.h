@@ -120,7 +120,9 @@ public:
     // The terrain to draw (nullptr: none), through the scene's reserved terrain slots, and its
     // scene (material layer images and their cache). Shadows and GI grow to cover it.
     void setTerrain(const Terrain* terrain, const std::string& scenePath);
-    bool terrainBuilding() { return terrainSurface_.building(); }  // layer textures still being made
+    // The shadows' scene bounds: the scene's and the terrain's (again when an endless window slides).
+    void updateShadowBounds(const Terrain* terrain);
+    bool terrainBuilding() { return terrainSurface_.building() || terrain_.patchesPending(); }  // layer textures or patches still being made
     // The water bodies to draw (nullptr: none).
     void setWater(const WaterSystem* water) { water_.setSystem(water); }
     const WaterRenderer& water() const { return water_; }
@@ -305,6 +307,7 @@ private:
     SceneBvh bvh_;
     ProbeGi probes_;
     TerrainRenderer terrain_;
+    uint64_t terrainLayout_ = 0;  // the terrain's layout the shadow bounds were made for
     LiveGeometry live_;
     SurfaceLayers layers_;
     std::unordered_map<uint32_t, uint32_t> layeredOf_;  // instance slot -> surface layer
@@ -355,6 +358,7 @@ private:
     uint64_t pickRequest_ = 0, pickDispatched_ = 0, pickAnswered_ = 0;
     uint32_t pickSlot_ = ~0u, pickCluster_ = ~0u, pickTriangle_ = ~0u;
     uint64_t readbackFrame_[kReadbackSlots] = {};
+    uint32_t readbackProbes_[kReadbackSlots] = {};  // probes the slot's frame updated (their GPU time: ProbeGi::noteGpuTime)
     uint64_t readbackTicket_[kReadbackSlots] = {};  // GPU profiler frames done when the slot's fence is
     int32_t pendingSlot_ = -1;  // slot written by the frame being recorded
     uint64_t frame_ = 0;

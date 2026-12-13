@@ -250,6 +250,30 @@ erosion.
       frame.
     - **Lighter layers** (330k slots, ~24k drawn): 3.1 ms per frame, against 2.5 ms for the
       terrain alone.
+- **Generated worlds** (`terrain/world_generator.h`): an endless world made where it is asked
+  for, a pure function of position (any part, at any time, the same). Large fields vary slowly
+  over it: a continent field (land, sea, coasts), temperature and moisture (which pick the biome:
+  meadow, forest, desert, badlands, tundra, wetland, with soft edges) and a mountain field (where
+  ranges rise). Each biome has its own shape of ground and paint; mesas' and dunes' shapes show only
+  where their biome mostly holds, so a faint share of one leaves no lines in the land round it.
+  - **Settings** (JSON): `seed`; `seaLevel`; `startRadius` (metres round the origin kept a gentle
+    meadow, 900); `scale` (how wide the large features are: 1 as made, about 0.35 for a world
+    crossed on foot); `flatRadius` (a level clearing round the origin, for a game's start, easing
+    out over as many metres again); `layers` (the paint layers' looks, in the generator's order:
+    grass, dry grass, forest floor, dirt, rock, red rock, sand, snow, mud, seabed) and `scatter`
+    (the scatter layers), each replacing the generator's own when given.
+  - A game asks for one with `Terrain.UseWorld` ([Scripting](scripting.md)); `--terrain-world <seed>`
+    stands any scene on one.
+  - **Stamps** (`Terrain::stamp`, `unstamp`): level rectangles pressed into an endless terrain's
+    ground, each eased into the land round it over its margin (a game's foundations, through
+    `Terrain.Flatten`). The ground under a stamp is made again from the source with every stamp over
+    it, margins first and each stamp's own rectangle last, so one stamp's margin never moves the floor
+    of the one beside it, and taking a stamp away gives the land back exactly. Tiles that stream in
+    later are pressed as they arrive. Stamped tiles don't count as edited (nothing goes to the edits
+    folder) and stamps aren't saved. `--stamp-check` (test `terrain_world_stamp`) presses one under
+    the camera, reads it back level, finds it with a physics ray and takes it away.
+  - `falcon world-map <seed> <out.png> [--size px] [--metres m-per-px] [--at x,z] [--scale k]
+    [--start m]` draws a world's map and counts its biomes; `--probe x,z` prints what is at a point.
 - **Known limits:**
   - Picking levels runs on the main thread each time the camera moves 0.5 m.
   - Changing the layer list is not undoable.

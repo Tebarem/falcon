@@ -119,6 +119,15 @@ void setThreadName(std::string_view name)
 #endif
 }
 
+void lowerThreadPriority()
+{
+#if defined(__APPLE__)
+    pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
+#else
+    setpriority(PRIO_PROCESS, 0, 5);  // (Linux: the calling thread's nice value)
+#endif
+}
+
 uint32_t processId() { return uint32_t(getpid()); }
 
 ProcessMemory processMemory()

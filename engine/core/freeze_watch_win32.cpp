@@ -151,13 +151,8 @@ struct Stack {
 // The suspended thread's return addresses, from the images' unwind data. Nothing here may
 // allocate or lock (the thread may hold the heap's lock): it stops at code outside the loaded
 // images (C#'s JIT code: its unwind data lives in the runtime).
-int unwindSuspended(HANDLE thread, DWORD64* pcs, int max, const Module* modules, size_t moduleCount)
+int unwindContext(CONTEXT context, DWORD64* pcs, int max, const Module* modules, size_t moduleCount)
 {
-    alignas(16) CONTEXT context;
-    std::memset(&context, 0, sizeof(context));
-    context.ContextFlags = CONTEXT_FULL;
-    if (!GetThreadContext(thread, &context))
-        return 0;
     int n = 0;
     __try {
         while (n < max && context.Rip) {
@@ -178,6 +173,16 @@ int unwindSuspended(HANDLE thread, DWORD64* pcs, int max, const Module* modules,
     } __except (EXCEPTION_EXECUTE_HANDLER) {
     }
     return n;
+}
+
+int unwindSuspended(HANDLE thread, DWORD64* pcs, int max, const Module* modules, size_t moduleCount)
+{
+    alignas(16) CONTEXT context;
+    std::memset(&context, 0, sizeof(context));
+    context.ContextFlags = CONTEXT_FULL;
+    if (!GetThreadContext(thread, &context))
+        return 0;
+    return unwindContext(context, pcs, max, modules, moduleCount);
 }
 
 // Every thread's stack (the main thread first), or only the main thread's.
@@ -398,6 +403,65 @@ void report(double stopped)
     g_reported.store(true);
 }
 
+// A crash (an exception nothing handled): crash-<date>.txt with the faulting thread's stack, the
+// others' and the last log lines, and a minidump with the exception; then the process ends as it
+// would have.
+LPTOP_LEVEL_EXCEPTION_FILTER g_previousFilter = nullptr;
+std::atomic<bool> g_crashed = false;
+
+LONG WINAPI crashFilter(EXCEPTION_POINTERS* info)
+{
+    if (g_crashed.exchange(true) || IsDebuggerPresent())
+        return g_previousFilter ? g_previousFilter(info) : EXCEPTION_CONTINUE_SEARCH;
+    const std::vector<Module> modules = loadedModules();
+    Stack faulting;
+    faulting.thread = GetCurrentThreadId();
+    faulting.count = unwindContext(*info->ContextRecord, faulting.pc, kFrames, modules.data(), modules.size());
+    SYSTEMTIME now = {};
+    GetLocalTime(&now);
+    wchar_t stem[64];
+    swprintf_s(stem, L"crash-%04u%02u%02u-%02u%02u%02u", now.wYear, now.wMonth, now.wDay, now.wHour, now.wMinute, now.wSecond);
+    std::wstring path;
+    const std::wstring dir = reportFolder(stem, path);
+    if (!dir.empty()) {
+        Symbols symbols;
+        const EXCEPTION_RECORD& e = *info->ExceptionRecord;
+        char header[1024];
+        std::snprintf(header, sizeof(header),
+                      "Falcon Engine crash report\n"
+                      "When: %04u-%02u-%02u %02u:%02u:%02u\n"
+                      "Exception 0x%08lx at 0x%016llx%s (frame %llu)\n"
+                      "Build: %s %s%s\n",
+                      now.wYear, now.wMonth, now.wDay, now.wHour, now.wMinute, now.wSecond, e.ExceptionCode,
+                      static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(e.ExceptionAddress)),
+                      e.ExceptionCode == EXCEPTION_ACCESS_VIOLATION && e.NumberParameters >= 2
+                          ? (e.ExceptionInformation[0] ? " writing memory" : " reading memory")
+                          : "",
+                      static_cast<unsigned long long>(g_frame.load()), __DATE__, __TIME__,
+                      symbols.ok ? "" : " (no symbols: function names need falcon.pdb beside falcon.exe)");
+        std::string text = header;
+        text += "Command line: " + narrow(GetCommandLineW()) + "\n\n";
+        const std::string name = threadName(faulting.thread);
+        text += "== The thread that crashed " + std::to_string(faulting.thread) + (name.empty() ? "" : " (" + name + ")") + " ==\n";
+        writeStack(text, faulting, symbols, modules);
+        text += "\n== The last log lines ==\n" + recentLog();
+        writeFile(path, text, false);
+        const std::wstring dumpPath = dir + stem + L".dmp";
+        HANDLE dump = CreateFileW(dumpPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (dump != INVALID_HANDLE_VALUE) {
+            MINIDUMP_EXCEPTION_INFORMATION exception = {GetCurrentThreadId(), info, FALSE};
+            MiniDumpWriteDump(GetCurrentProcess(), GetCurrentProcessId(), dump,
+                              MINIDUMP_TYPE(MiniDumpWithThreadInfo | MiniDumpWithUnloadedModules | MiniDumpWithIndirectlyReferencedMemory),
+                              &exception, nullptr, nullptr);
+            CloseHandle(dump);
+        }
+        const std::string note = "crash report: " + narrow(path.c_str()) + "\r\n";
+        DWORD written = 0;
+        WriteFile(GetStdHandle(STD_ERROR_HANDLE), note.data(), DWORD(note.size()), &written, nullptr);
+    }
+    return g_previousFilter ? g_previousFilter(info) : EXCEPTION_CONTINUE_SEARCH;
+}
+
 // Still stuck later: where the main thread is now (the same place: a deadlock or a long wait;
 // elsewhere: a loop).
 void reportAgain(double stopped)
@@ -467,6 +531,7 @@ void start(float seconds, const std::string& reportDir)
         g_reportDir.pop_back();
     g_stop = false;
     g_watcher = std::thread(watch);
+    g_previousFilter = SetUnhandledExceptionFilter(crashFilter);
 }
 
 void stop()

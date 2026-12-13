@@ -11,7 +11,7 @@
 
 extern "C" {
 
-inline constexpr uint32_t kFxScriptApiVersion = 46;
+inline constexpr uint32_t kFxScriptApiVersion = 51;
 
 // (v17) A character handle (animCharacter): every animation call that takes a character's entity
 // takes one instead, and skips finding the character (its skinned record) from the entity. The
@@ -75,6 +75,32 @@ struct FxSurfaceHit {
     float distance;
     uint32_t surface;  // a surface preset's 1-based index (0: its own)
     uint64_t entity;   // 0: the scene's geometry or the ground
+};
+
+// (v49) What a generated world is at a point (terrain/world_generator.h WorldPoint): the ground's
+// height, the climate (0..1 each), how much is land (0 sea .. 1) and mountains, and the biome
+// (Ocean, Beach, Meadow, Forest, Desert, Badlands, Tundra, Wetland, Mountains: 0..8).
+struct FxWorldPoint {
+    float height, temperature, moisture, land, mountains;
+    int32_t biome;
+};
+// (v49) The generated world being played on: its seed, sea level, level clearing (radius 0: none)
+// and the clearing's height.
+struct FxWorldInfo {
+    uint32_t seed;
+    float seaLevel, flatRadius, flatHeight;
+};
+
+// (v47) A terrain scatter instance a ray hit (a tree, a rock): where, which (its layer, asset, cell
+// and candidate: what scatterRemove takes), and its own place and size.
+struct FxScatterHit {
+    float point[3], normal[3];
+    float distance;
+    float position[3];  // the instance's origin
+    float scale;
+    uint32_t layer, asset, candidate;
+    int32_t cellX, cellZ;
+    uint32_t mesh;
 };
 
 // (v9) The mouse this frame: its motion and wheel since the last frame, where it is (pixels, the
@@ -656,6 +682,49 @@ struct FxNativeApi {
     void (*simMaxTicks)(void* ctx, uint32_t ticks);
     // (v46) The level tools (level_api.h: live meshes), with their own version.
     const FxLevelApi* level;
+    // (v47) Terrain scatter while playing: what a ray hits first, when that is a scatter instance
+    // with collision (1; 0: something else or nothing); taking one away (its cell is made again
+    // without it; 0: no such layer); every instance taken away as JSON [{layer: name, asset, x, z,
+    // candidate}] (as animStateName), and setting them (a saved game's; returns how many).
+    int32_t (*scatterRaycast)(void* ctx, const float* from3, const float* direction3, float maxDistance, FxScatterHit* out);
+    int32_t (*scatterRemove)(void* ctx, const FxScatterHit* hit);
+    int32_t (*scatterRemovals)(void* ctx, char* buffer, int32_t capacity);
+    int32_t (*scatterSetRemovals)(void* ctx, const char* utf8Json);
+    // A scatter layer's name (as animStateName).
+    int32_t (*scatterLayerName)(void* ctx, int32_t layer, char* buffer, int32_t capacity);
+    // (v48) The game's view (the scene, no UI) written to a PNG once this frame is drawn, `width`
+    // pixels across (0: as drawn); returns 1 when it is queued. What is still settling, last frame:
+    // bits 1 terrain (tiles read or made, patches built), 2 textures streaming, 4 shadows, 8 GI.
+    int32_t (*renderCapture)(void* ctx, const char* utf8Path, int32_t width);
+    uint32_t (*renderStreaming)(void* ctx);
+    // (v49) Generated worlds. terrainUseWorld: the scenes loaded from now on (Scene.Load) stand on
+    // an endless window over a generated world instead of their own terrain: JSON as terrain.json's
+    // "endless" ({"seed": N, "flatRadius": m, "scatter": [...]}, "source" "world"), plus "tiles"
+    // (the window's, default 32) and "at" ([x, z]: where the window starts), and "layers" (the ten paint
+// layers' looks, terrain.json's, image paths from the scene's folder); empty: their own
+    // again. terrainWorld: the world under the scene now (0: none, its terrain is not generated);
+    // terrainWorldAt: what it is at a point; terrainWorldMap: its map, w x h RGBA pixels centred on
+    // (cx, cz), `metres` a pixel, rows from -z down (as falcon world-map).
+    int32_t (*terrainUseWorld)(void* ctx, const char* utf8Json);
+    int32_t (*terrainWorld)(void* ctx, FxWorldInfo* out);
+    int32_t (*terrainWorldAt)(void* ctx, double x, double z, FxWorldPoint* out);
+    int32_t (*terrainWorldMap)(void* ctx, double cx, double cz, double metres, int32_t w, int32_t h, uint8_t* rgba);
+    // (v50) Level ground in a generated world (a game's foundations): terrainFlatten makes the
+    // rectangle x0..x1, z0..z1 (metres) level at `height`, eased back into the land over `margin`
+    // metres round it, now and in every tile made after; terrainUnflatten takes away the ones with
+    // exactly that rectangle (all of them: `all` 1) and the land there comes back. 0 without a
+    // generated terrain. Not saved: a game presses its own again after loading.
+    int32_t (*terrainFlatten)(void* ctx, float x0, float z0, float x1, float z1, float height, float margin);
+    int32_t (*terrainUnflatten)(void* ctx, float x0, float z0, float x1, float z1, int32_t all);
+    // (v51) Mesh batches: many copies of a scene mesh drawn from the slots reserved for it (a
+    // prefab's pool), with no entities. meshBatchCreate: 0 when the mesh has no slots; flags 1 left
+    // out of GI's traced scene, 2 no shadow. meshBatchDraw: `count` world transforms (3 x 4 rows
+    // each; all zero: that copy hidden) and RGBA8 tints (null: none) shown this frame and from then
+    // on, the batch's other copies hidden; returns how many were shown (as many as the pool has
+    // slots for).
+    uint32_t (*meshBatchCreate)(void* ctx, const char* utf8Mesh, const char* utf8Material, uint32_t flags);
+    uint32_t (*meshBatchDraw)(void* ctx, uint32_t batch, const float* rows12, const uint32_t* tints, uint32_t count);
+    void (*meshBatchDestroy)(void* ctx, uint32_t batch);
 };
 
 struct FxManagedApi {

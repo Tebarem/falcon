@@ -218,6 +218,7 @@ add_library(falcon_engine STATIC
   render/water_ocean.cpp
   render/water_renderer.cpp
   terrain/terrain.cpp
+  terrain/world_generator.cpp
   terrain/terrain_layers.cpp
   terrain/terrain_scatter.cpp
   terrain/terrain_generate.cpp

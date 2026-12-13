@@ -277,6 +277,7 @@ void TransparentRenderer::requestPages(const ScenePak& pak, const std::vector<fp
     for (uint32_t m = 0; m < materials.size(); ++m)
         if (materials[m].flags & fpak::kMaterialAlphaBlend)
             signature = signature * 1099511628211ull + m + 1;
+    const bool rescan = signature != signature_ || meshBlend_.size() != meshes.size() || blendAt_.size() != instances.size();
     if (signature != signature_ || meshBlend_.size() != meshes.size()) {
         signature_ = signature;
         meshBlend_.assign(meshes.size(), {});
@@ -292,16 +293,48 @@ void TransparentRenderer::requestPages(const ScenePak& pak, const std::vector<fp
             }
         }
     }
+    // The rows drawn with a blend material (its own, or its mesh's).
+    auto blend = [&](const fpak::InstanceGpu& inst) {
+        if (inst.mesh >= meshes.size())
+            return false;
+        const uint32_t own = inst.flags >> 16;
+        return own != 0 && own - 1 < materials.size() ? (materials[own - 1].flags & fpak::kMaterialAlphaBlend) != 0
+                                                       : !meshBlend_[inst.mesh].empty();
+    };
+    if (rescan) {
+        blendSlots_.clear();
+        blendAt_.assign(instances.size(), 0);
+        for (uint32_t s = 0; s < instances.size(); ++s)
+            if (blend(instances[s])) {
+                blendSlots_.push_back(s);
+                blendAt_[s] = uint32_t(blendSlots_.size());
+            }
+    } else
+        for (const uint32_t s : recheck_) {
+            if (s >= instances.size())
+                continue;
+            const bool want = blend(instances[s]);
+            if (want && !blendAt_[s]) {
+                blendSlots_.push_back(s);
+                blendAt_[s] = uint32_t(blendSlots_.size());
+            } else if (!want && blendAt_[s]) {
+                const uint32_t at = blendAt_[s] - 1, last = blendSlots_.back();
+                blendSlots_[at] = last;
+                blendAt_[last] = at + 1;
+                blendSlots_.pop_back();
+                blendAt_[s] = 0;
+            }
+        }
+    recheck_.clear();
     // Per blend material: the most pixels across of any instance in view drawn with it.
     need_.assign(materials.size(), 0.0f);
     bool any = false;
-    for (const fpak::InstanceGpu& inst : instances) {
-        if ((inst.flags & fpak::kInstanceHidden) || inst.mesh >= meshes.size())
+    for (const uint32_t slot : blendSlots_) {
+        const fpak::InstanceGpu& inst = instances[slot];
+        if (inst.flags & fpak::kInstanceHidden)
             continue;
         const uint32_t own = inst.flags >> 16;
         const bool overridden = own != 0 && own - 1 < materials.size();
-        if (overridden ? !(materials[own - 1].flags & fpak::kMaterialAlphaBlend) : meshBlend_[inst.mesh].empty())
-            continue;
         const fpak::MeshGpu& mesh = meshes[inst.mesh];
         float scale = 0.0f;
         for (int c = 0; c < 3; ++c)

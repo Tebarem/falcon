@@ -60,6 +60,17 @@ public:
         uint32_t candidate;
     };
     bool find(uint32_t slot, Hit& hit) const;
+    // Instances taken away while playing (a tree cut down), by their layer's name: the cell they
+    // are in is generated again without them. Kept until the terrain or the list changes.
+    struct Removal {
+        std::string layer;
+        uint32_t asset;
+        int32_t cellX, cellZ;
+        uint32_t candidate;
+    };
+    void remove(const Hit& hit);
+    std::vector<Removal> removals() const;
+    void setRemovals(const std::vector<Removal>& removals);
     bool ownsSlot(uint32_t slot) const;
 
     // Collision: cells of layers with collision within `radius` of `focus` are read back.
@@ -138,6 +149,16 @@ private:
     std::vector<Sub> subs_;
     std::unordered_map<uint64_t, Cell> cells_;
     uint64_t terrainRevision_ = 0;
+    // remove(): layer, asset and cell -> the candidates taken away.
+    static uint64_t removalKey(uint32_t layer, uint32_t asset, int32_t x, int32_t z)
+    {
+        return uint64_t(layer & 0xff) << 56 | uint64_t(asset & 0xff) << 48 | uint64_t(uint32_t(z) & 0xffffff) << 24 | (uint32_t(x) & 0xffffff);
+    }
+    std::unordered_map<uint64_t, std::vector<uint32_t>> removed_;
+    std::vector<Removal> named_;  // the same by layer name (what is kept; removed_ is made from it)
+    void markStale(uint32_t layer, uint32_t asset, int32_t x, int32_t z);
+    void resolveRemovals();
+    int64_t seenX_ = 0, seenZ_ = 0;  // the endless window tilePaint_ is for
     uint32_t generations_ = 0;
     bool paramsDirty_ = true, reset_ = true;
     std::vector<uint8_t> paramsCpu_;

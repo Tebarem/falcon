@@ -2,6 +2,7 @@
 
 #include "assets/scene_pak.h"
 #include "audio/steam_audio.h"
+#include "core/jobs.h"
 #include "core/log.h"
 #include "core/profile.h"
 #include "editor/material_library.h"
@@ -11,6 +12,7 @@
 #include "terrain/terrain_scatter.h"
 
 #include <SDL3/SDL_timer.h>
+#include <TaskScheduler.h>
 
 #include <algorithm>
 #include <atomic>
@@ -221,8 +223,44 @@ struct AudioScene::Impl {
         IPLStaticMesh mesh = nullptr;
         uint32_t triangles = 0;
         bool stale = false;
+        uint32_t epoch = 0;  // bumped when it goes stale or is dropped: a build begun before is stale
     };
     std::vector<Tile> tiles;
+    // A terrain tile's mesh made on a job thread (iplStaticMeshCreate: ~5 ms for its 8192 triangles,
+    // one tile a frame while they stream in), added on a later frame (fixed-time runs: the same one).
+    struct TileBuild {
+        uint32_t index = 0, epoch = 0;
+        IPLScene scene = nullptr;  // retained while it is made
+        std::vector<IPLVector3> vertices;
+        std::vector<IPLTriangle> tris;
+        std::vector<IPLint32> materialIndex;
+        std::vector<IPLMaterial> materials;
+        IPLStaticMesh mesh = nullptr;
+        std::unique_ptr<enki::TaskSet> task;
+    };
+    std::unique_ptr<TileBuild> tileBuild;
+    // The tile build done (or not wanted any more): its mesh into the scene if its tile still wants it.
+    void landTile(bool keep)
+    {
+        if (!tileBuild)
+            return;
+        TileBuild& tb = *tileBuild;
+        jobs::scheduler().WaitforTask(tb.task.get());
+        const bool wanted = keep && tb.mesh && tb.scene == scene && tb.index < tiles.size() && tiles[tb.index].epoch == tb.epoch;
+        if (wanted) {
+            Tile& t = tiles[tb.index];
+            dropTile(t);
+            t.mesh = tb.mesh;
+            iplStaticMeshAdd(t.mesh, scene);
+            t.triangles = uint32_t(tb.tris.size());
+            sceneDirty = true;
+        } else if (tb.mesh)
+            iplStaticMeshRelease(&tb.mesh);
+        if (!wanted && tb.index < tiles.size())
+            tiles[tb.index].stale = true;  // (changed meanwhile, or a fresh scene: made again)
+        iplSceneRelease(&tb.scene);
+        tileBuild.reset();
+    }
     uint64_t terrainRevision = 0;
     std::string layersJson;
     std::vector<AcousticParams> layerAcoustics;
@@ -669,6 +707,7 @@ struct AudioScene::Impl {
 
     void dropTile(Tile& t)
     {
+        ++t.epoch;
         if (!t.mesh)
             return;
         iplStaticMeshRemove(t.mesh, scene);
@@ -682,6 +721,7 @@ struct AudioScene::Impl {
     void syncTerrain(float3 focus)
     {
         if (!terrain || !terrain->valid()) {
+            landTile(false);
             for (Tile& t : tiles)
                 dropTile(t);
             tiles.clear();
@@ -695,6 +735,7 @@ struct AudioScene::Impl {
         hadTerrain = true;
         const uint32_t T = terrain->tilesPerSide();
         if (tiles.size() != size_t(T) * T) {
+            landTile(false);
             for (Tile& t : tiles)
                 dropTile(t);
             tiles.assign(size_t(T) * T, Tile{});
@@ -702,8 +743,10 @@ struct AudioScene::Impl {
         // Layers' acoustics, and edits since: tiles built again (one a frame).
         if (terrain->layersJson() != layersJson) {
             refreshLayers();
-            for (Tile& t : tiles)
+            for (Tile& t : tiles) {
                 t.stale = true;
+                ++t.epoch;
+            }
             ++geometryRevision;
         }
         if (terrain->revision() != terrainRevision) {
@@ -716,16 +759,23 @@ struct AudioScene::Impl {
                 const uint32_t tx0 = r.x0 > 0 ? uint32_t(r.x0 - 1) / terrain::kTileQuads : 0;
                 const uint32_t tz0 = r.z0 > 0 ? uint32_t(r.z0 - 1) / terrain::kTileQuads : 0;
                 for (uint32_t tz = tz0; tz <= std::min(uint32_t(r.z1) / terrain::kTileQuads, T - 1); ++tz)
-                    for (uint32_t tx = tx0; tx <= std::min(uint32_t(r.x1) / terrain::kTileQuads, T - 1); ++tx)
+                    for (uint32_t tx = tx0; tx <= std::min(uint32_t(r.x1) / terrain::kTileQuads, T - 1); ++tx) {
                         tiles[tz * T + tx].stale = true;
+                        ++tiles[tz * T + tx].epoch;
+                    }
             }
             if (all)
-                for (Tile& t : tiles)
+                for (Tile& t : tiles) {
                     t.stale = true;
+                    ++t.epoch;
+                }
         }
+        // The tile under way: in once made (fixed-time runs: below, on the frame it began).
+        if (tileBuild && tileBuild->task->GetIsComplete())
+            landTile(true);
         const TerrainSettings& s = terrain->settings();
         const float tileSize = float(terrain::kTileQuads) * s.spacing;
-        bool built = false;
+        bool built = tileBuild != nullptr;  // (one at a time)
         std::vector<float> heights;
         std::vector<uint32_t> mats;
         for (uint32_t tz = 0; tz < T; ++tz)
@@ -741,22 +791,21 @@ struct AudioScene::Impl {
                 if ((t.mesh && !t.stale) || built)
                     continue;
                 built = true;  // (one a frame: a tile is ~8000 triangles)
-                dropTile(t);
                 t.stale = false;
                 const TerrainRect rect = {int32_t(tx * terrain::kTileQuads), int32_t(tz * terrain::kTileQuads),
                                           int32_t((tx + 1) * terrain::kTileQuads), int32_t((tz + 1) * terrain::kTileQuads)};
                 terrain->read(rect, heights);
                 terrain->readMaterials(rect, mats);
+                auto tb = std::make_unique<TileBuild>();
+                tb->index = tz * T + tx;
+                tb->epoch = t.epoch;
                 const uint32_t n = terrain::kTileQuads / kTerrainStep + 1;
-                std::vector<IPLVector3> vertices;
-                vertices.reserve(size_t(n) * n);
+                tb->vertices.reserve(size_t(n) * n);
                 for (uint32_t z = 0; z < n; ++z)
                     for (uint32_t x = 0; x < n; ++x) {
                         const uint32_t sx = x * kTerrainStep, sz = z * kTerrainStep;
-                        vertices.push_back({x0 + float(sx) * s.spacing, heights[size_t(sz) * terrain::kTileSamples + sx], z0 + float(sz) * s.spacing});
+                        tb->vertices.push_back({x0 + float(sx) * s.spacing, heights[size_t(sz) * terrain::kTileSamples + sx], z0 + float(sz) * s.spacing});
                     }
-                std::vector<IPLTriangle> tris;
-                std::vector<IPLint32> materialIndex;
                 for (uint32_t z = 0; z + 1 < n; ++z)
                     for (uint32_t x = 0; x + 1 < n; ++x) {
                         const uint32_t m = mats[size_t(z * kTerrainStep) * terrain::kTileSamples + x * kTerrainStep];
@@ -764,36 +813,41 @@ struct AudioScene::Impl {
                             continue;
                         const IPLint32 mi = IPLint32(layerOf(m, layerAcoustics.size()));
                         const IPLint32 a = IPLint32(z * n + x), b = a + 1, c = a + IPLint32(n), d = c + 1;
-                        tris.push_back({{a, c, b}});
-                        tris.push_back({{b, c, d}});
-                        materialIndex.push_back(mi);
-                        materialIndex.push_back(mi);
+                        tb->tris.push_back({{a, c, b}});
+                        tb->tris.push_back({{b, c, d}});
+                        tb->materialIndex.push_back(mi);
+                        tb->materialIndex.push_back(mi);
                     }
-                if (tris.empty())
+                if (tb->tris.empty()) {
+                    dropTile(t);
                     continue;
-                std::vector<IPLMaterial> materialsOut;
+                }
                 for (const AcousticParams& p : layerAcoustics)
-                    materialsOut.push_back(iplMaterial(p));
-                if (materialsOut.empty()) {
+                    tb->materials.push_back(iplMaterial(p));
+                if (tb->materials.empty()) {
                     AcousticParams p;
                     acousticPreset("generic", p);
-                    materialsOut.push_back(iplMaterial(p));
+                    tb->materials.push_back(iplMaterial(p));
                 }
-                IPLStaticMeshSettings ms{};
-                ms.numVertices = IPLint32(vertices.size());
-                ms.numTriangles = IPLint32(tris.size());
-                ms.numMaterials = IPLint32(materialsOut.size());
-                ms.vertices = vertices.data();
-                ms.triangles = tris.data();
-                ms.materialIndices = materialIndex.data();
-                ms.materials = materialsOut.data();
-                if (iplStaticMeshCreate(scene, &ms, &t.mesh) != IPL_STATUS_SUCCESS) {
-                    t.mesh = nullptr;
-                    continue;
-                }
-                iplStaticMeshAdd(t.mesh, scene);
-                t.triangles = uint32_t(tris.size());
-                sceneDirty = true;
+                tb->scene = iplSceneRetain(scene);
+                TileBuild* job = tb.get();
+                tb->task = std::make_unique<enki::TaskSet>(1, [job](enki::TaskSetPartition, uint32_t) {
+                    FX_ZONE_CAT("Audio terrain tile", Other);
+                    IPLStaticMeshSettings ms{};
+                    ms.numVertices = IPLint32(job->vertices.size());
+                    ms.numTriangles = IPLint32(job->tris.size());
+                    ms.numMaterials = IPLint32(job->materials.size());
+                    ms.vertices = job->vertices.data();
+                    ms.triangles = job->tris.data();
+                    ms.materialIndices = job->materialIndex.data();
+                    ms.materials = job->materials.data();
+                    if (iplStaticMeshCreate(job->scene, &ms, &job->mesh) != IPL_STATUS_SUCCESS)
+                        job->mesh = nullptr;
+                });
+                tileBuild = std::move(tb);
+                jobs::scheduler().AddTaskSetToPipe(tileBuild->task.get());
+                if (synchronous)
+                    landTile(true);
             }
     }
 
@@ -997,6 +1051,7 @@ struct AudioScene::Impl {
             for (Placed& p : list)
                 unplace(p);
         scatter.clear();
+        landTile(false);
         for (Tile& t : tiles)
             dropTile(t);
         tiles.clear();

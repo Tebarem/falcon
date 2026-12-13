@@ -131,7 +131,9 @@ flecs::entity PrefabSpawner::spawn(Scene& scene, const std::string& path, const 
         std::memcpy(m.offset, identity, sizeof(identity));
         made[p.id] = m;
     }
-    scene.propagate();
+    // (no propagate: every entity was made at its world pose, and setParent keeps it; the frame's
+    // propagate links the new children. Walking the scene's children for each spawn made loading
+    // thousands of buildings take seconds.)
     if (physics_ && !bodies.empty())
         physics_->addEntityBodies(bodies);
     return root;

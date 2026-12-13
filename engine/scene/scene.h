@@ -6,6 +6,8 @@
 #include <flecs.h>
 
 #include <cstdint>
+#include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace fx {
@@ -106,6 +108,24 @@ private:
     // propagate's children (child, parent) as found, and in parent-first order (made again only
     // when what is found changes).
     std::vector<std::pair<flecs::entity_t, flecs::entity_t>> found_, order_;
+    // order_'s pairs, to tell a change that only added children (a prefab spawned) from one that
+    // moved or took some away.
+    struct PairHash {
+        size_t operator()(const std::pair<flecs::entity_t, flecs::entity_t>& p) const noexcept
+        {
+            return std::hash<uint64_t>{}(p.first * 0x9E3779B97F4A7C15ull ^ p.second);
+        }
+    };
+    std::unordered_set<std::pair<flecs::entity_t, flecs::entity_t>, PairHash> ordered_;
+    // Each of order_'s links: refs to its transforms, and what it was made from and came to last
+    // time (a child whose parent and local transform haven't changed, and whose own was left as
+    // made, is skipped: a big factory's thousands of still parts).
+    struct Link {
+        ecs_ref_t local{}, parentWorld{}, world{};
+        float in[24];  // the parent's world rows, then the local rows
+        float out[12];
+    };
+    std::vector<Link> links_;
     uint32_t instanceCount_ = 0;
     std::vector<flecs::entity_t> slots_;
     std::vector<flecs::entity_t> lights_;  // cooked light index -> entity

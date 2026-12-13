@@ -97,6 +97,9 @@ float scatterCellSize(const ScatterLayer& layer);
 struct ScatterBody {
     uint32_t mesh;
     float world[3][4];
+    // Which instance it is (ScatterRenderer::Hit): its layer, asset, cell and candidate.
+    uint32_t layer = 0, asset = 0, candidate = 0;
+    int32_t cellX = 0, cellZ = 0;
 };
 struct ScatterCellBodies {
     uint64_t cell;

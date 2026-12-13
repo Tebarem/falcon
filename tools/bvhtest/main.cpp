@@ -4,6 +4,8 @@
 //   falcon_bvh_test stacked   thousands of triangles in one place: the tree stays shallow enough
 //                             for the GPU's stack, and still finds every hit
 //   falcon_bvh_test refit     triangles moved, the tree refit: the same hits as brute force
+//   falcon_bvh_test partial   a few boxes moved, only their paths refit: the same tree as a
+//                             whole refit, and the same cost
 //   falcon_bvh_test edges     rays down shared edges of a grid always hit (no cracks)
 //   falcon_bvh_test small     no triangles, one triangle
 
@@ -13,6 +15,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <random>
 #include <string>
 #include <vector>
@@ -182,6 +185,53 @@ void refitTest()
     check(after > before, "refit: scattered triangles cost more than the tree built for them");
 }
 
+void partialTest()
+{
+    std::mt19937 rng(5);
+    std::uniform_real_distribution<float> at(-50.0f, 50.0f), size(0.1f, 2.0f), shift(-4.0f, 4.0f);
+    std::vector<Aabb> boxes(5000);
+    for (Aabb& b : boxes) {
+        const float c[3] = {at(rng), at(rng), at(rng)}, s = size(rng);
+        const float lo[3] = {c[0] - s, c[1] - s, c[2] - s}, hi[3] = {c[0] + s, c[1] + s, c[2] + s};
+        b.grow(lo);
+        b.grow(hi);
+    }
+    Bvh partial;
+    build(boxes.data(), uint32_t(boxes.size()), 1, partial);
+    BvhLinks l;
+    links(partial, uint32_t(boxes.size()), l);
+    Bvh whole = partial;
+    double raw = sahRaw(partial);
+    std::vector<uint8_t> mark(partial.nodes.size());
+    int differ = 0;
+    for (int round = 0; round < 20; ++round) {
+        // A few primitives moved (by their order: the tree's own numbering of them).
+        std::vector<uint32_t> nodes;
+        for (int k = 0; k < 8; ++k) {
+            const uint32_t p = uint32_t(rng() % boxes.size());
+            const float s[3] = {shift(rng), shift(rng), shift(rng)};
+            for (int a = 0; a < 3; ++a) {
+                boxes[p].lo[a] += s[a];
+                boxes[p].hi[a] += s[a];
+            }
+            for (uint32_t n = l.leafOf[p]; n != ~0u && !mark[n]; n = l.parent[n]) {
+                mark[n] = 1;
+                nodes.push_back(n);
+            }
+        }
+        std::sort(nodes.begin(), nodes.end(), std::greater<uint32_t>());
+        refitNodes(boxes.data(), partial, nodes.data(), nodes.size(), raw);
+        for (const uint32_t n : nodes)
+            mark[n] = 0;
+        refit(boxes.data(), whole);
+        differ += std::memcmp(partial.nodes.data(), whole.nodes.data(), whole.nodes.size() * sizeof(BvhNodeGpu)) != 0;
+    }
+    const float a = sahCostOf(partial, raw), b = sahCost(whole);
+    std::printf("partial: %d rounds differ, cost %.3f kept, %.3f whole\n", differ, double(a), double(b));
+    check(differ == 0, "partial: the same nodes as a whole refit");
+    check(std::fabs(a - b) <= 1e-3f * b, "partial: the same cost as a whole refit");
+}
+
 void edgesTest()
 {
     // A 64 x 64 grid of quads (two triangles each) on z = 0: rays straight down through every
@@ -241,6 +291,7 @@ int main(int argc, char** argv)
     run("soup", soupTest);
     run("stacked", stackedTest);
     run("refit", refitTest);
+    run("partial", partialTest);
     run("edges", edgesTest);
     run("small", smallTest);
     if (!ran) {

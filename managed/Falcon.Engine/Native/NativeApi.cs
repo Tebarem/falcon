@@ -11,7 +11,7 @@ namespace Falcon.Native;
 [StructLayout(LayoutKind.Sequential)]
 public unsafe struct FxNativeApi
 {
-    public const uint Version = 46;
+    public const uint Version = 51;
 
     public uint version;
     public uint size;
@@ -223,6 +223,56 @@ public unsafe struct FxNativeApi
     public delegate* unmanaged<nint, uint, void> simMaxTicks;
     // (v46) The level tools (LevelApi.cs), with their own version.
     public FxLevelApi* level;
+    // (v47) Terrain scatter while playing.
+    public delegate* unmanaged<nint, float*, float*, float, FxScatterHit*, int> scatterRaycast;
+    public delegate* unmanaged<nint, FxScatterHit*, int> scatterRemove;
+    public delegate* unmanaged<nint, byte*, int, int> scatterRemovals;
+    public delegate* unmanaged<nint, byte*, int> scatterSetRemovals;
+    public delegate* unmanaged<nint, int, byte*, int, int> scatterLayerName;
+    // (v48) Capturing the view; what is still settling.
+    public delegate* unmanaged<nint, byte*, int, int> renderCapture;
+    public delegate* unmanaged[SuppressGCTransition]<nint, uint> renderStreaming;
+    // (v49) Generated worlds.
+    public delegate* unmanaged<nint, byte*, int> terrainUseWorld;
+    public delegate* unmanaged<nint, FxWorldInfo*, int> terrainWorld;
+    public delegate* unmanaged<nint, double, double, FxWorldPoint*, int> terrainWorldAt;
+    public delegate* unmanaged<nint, double, double, double, int, int, byte*, int> terrainWorldMap;
+    // (v50) Level ground pressed into a generated world.
+    public delegate* unmanaged<nint, float, float, float, float, float, float, int> terrainFlatten;
+    public delegate* unmanaged<nint, float, float, float, float, int, int> terrainUnflatten;
+    // (v51) Mesh batches: copies of a scene mesh from its pool's slots, without entities.
+    public delegate* unmanaged<nint, byte*, byte*, uint, uint> meshBatchCreate;
+    public delegate* unmanaged<nint, uint, float*, uint*, uint, uint> meshBatchDraw;
+    public delegate* unmanaged<nint, uint, void> meshBatchDestroy;
+}
+
+/// <summary>(v49) What a generated world is at a point (script_api.h FxWorldPoint).</summary>
+[StructLayout(LayoutKind.Sequential)]
+public struct FxWorldPoint
+{
+    public float height, temperature, moisture, land, mountains;
+    public int biome;
+}
+
+/// <summary>(v49) The generated world being played on (script_api.h FxWorldInfo).</summary>
+[StructLayout(LayoutKind.Sequential)]
+public struct FxWorldInfo
+{
+    public uint seed;
+    public float seaLevel, flatRadius, flatHeight;
+}
+
+/// <summary>(v47) A terrain scatter instance a ray hit (script_api.h FxScatterHit).</summary>
+[StructLayout(LayoutKind.Sequential)]
+public struct FxScatterHit
+{
+    public float pointX, pointY, pointZ, normalX, normalY, normalZ;
+    public float distance;
+    public float positionX, positionY, positionZ;
+    public float scale;
+    public uint layer, asset, candidate;
+    public int cellX, cellZ;
+    public uint mesh;
 }
 
 /// <summary>(v38) A network event (script_api.h FxNetEvent).</summary>

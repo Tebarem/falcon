@@ -265,8 +265,13 @@ void PhysicsWorld::syncScatter(const std::vector<ScatterCellBodies>& added, cons
         if (it == scatterCells_.end())
             return;
         for (b3BodyId b : it->second)
-            if (b3Body_IsValid(b))
+            if (b3Body_IsValid(b)) {
+                b3ShapeId shape;
+                if (b3Body_GetShapes(b, &shape, 1) == 1)
+                    if (const uint64_t id = uint64_t(reinterpret_cast<uintptr_t>(b3Shape_GetUserData(shape))) & ((uint64_t(1) << 62) - 1))
+                        scatterFree_.push_back(uint32_t(id - 1));
                 b3DestroyBody(b);
+            }
         scatterCells_.erase(it);
     };
     ++staticRevision_;
@@ -276,10 +281,30 @@ void PhysicsWorld::syncScatter(const std::vector<ScatterCellBodies>& added, cons
     for (const ScatterCellBodies& c : added) {
         drop(c.cell);
         std::vector<b3BodyId>& bodies = scatterCells_[c.cell];
-        for (const ScatterBody& b : c.bodies)
-            if (const b3BodyId id = createStaticBody(b.mesh, b.world); b3Body_IsValid(id))
+        for (const ScatterBody& b : c.bodies) {
+            uint32_t index;
+            if (!scatterFree_.empty()) {
+                index = scatterFree_.back();
+                scatterFree_.pop_back();
+                scatterBodies_[index] = b;
+            } else {
+                index = uint32_t(scatterBodies_.size());
+                scatterBodies_.push_back(b);
+            }
+            if (const b3BodyId id = createStaticBody(b.mesh, b.world, ownerData(ContactOwner::Ground, 1 + uint64_t(index))); b3Body_IsValid(id))
                 bodies.push_back(id);
+            else
+                scatterFree_.push_back(index);
+        }
     }
+}
+
+bool PhysicsWorld::scatterBody(const ContactSide& side, ScatterBody& out) const
+{
+    if (side.kind != ContactOwner::Ground || side.id == 0 || side.id > scatterBodies_.size())
+        return false;
+    out = scatterBodies_[size_t(side.id - 1)];
+    return true;
 }
 
 void PhysicsWorld::dropTerrainTile(TerrainTile& t)
@@ -315,14 +340,31 @@ void PhysicsWorld::syncTerrain(const Terrain* terrain, std::span<const float3> f
             return;
         terrainTiles_.resize(size_t(terrain_->tilesPerSide()) * terrain_->tilesPerSide());
         terrainRevision_ = terrain_->revision();
+        terrainSeenX_ = terrain_->windowTileX();
+        terrainSeenZ_ = terrain_->windowTileZ();
         killY_ = std::min(killY_, terrain_->settings().heightMin - 20.0f);
     }
     // Tiles whose shape changed (heights or holes; paint doesn't matter) go stale. An edit on a
     // shared edge touches both tiles.
-    std::vector<TerrainChange> changed;
-    const bool all = !terrain_->changesSince(terrainRevision_, changed);
-    terrainRevision_ = terrain_->revision();
     const uint32_t T = terrain_->tilesPerSide();
+    // An endless window slid: the tiles' bodies stand at world positions, so they move to their
+    // new slots (those now outside go).
+    if (int64_t dx, dz; terrain_->windowMoved(terrainSeenX_, terrainSeenZ_, dx, dz)) {
+        std::vector<TerrainTile> moved(terrainTiles_.size());
+        for (uint32_t tz = 0; tz < T; ++tz)
+            for (uint32_t tx = 0; tx < T; ++tx) {
+                TerrainTile& t = terrainTiles_[tz * T + tx];
+                const int64_t nx = int64_t(tx) - dx, nz = int64_t(tz) - dz;
+                if (nx >= 0 && nz >= 0 && nx < int64_t(T) && nz < int64_t(T))
+                    std::swap(moved[size_t(nz) * T + size_t(nx)], t);
+                else
+                    dropTerrainTile(t);
+            }
+        terrainTiles_.swap(moved);
+    }
+    std::vector<TerrainChange> changed;
+    const bool all = !terrain_->changesSince(terrainRevision_, changed, true);
+    terrainRevision_ = terrain_->revision();
     for (const TerrainChange& c : changed) {
         if (!(c.kinds & (terrain::kChangeHeights | terrain::kChangeHoles)))
             continue;
@@ -330,14 +372,16 @@ void PhysicsWorld::syncTerrain(const Terrain* terrain, std::span<const float3> f
         const uint32_t tx0 = r.x0 > 0 ? uint32_t(r.x0 - 1) / terrain::kTileQuads : 0;
         const uint32_t tz0 = r.z0 > 0 ? uint32_t(r.z0 - 1) / terrain::kTileQuads : 0;
         for (uint32_t tz = tz0; tz <= std::min(uint32_t(r.z1) / terrain::kTileQuads, T - 1); ++tz)
-            for (uint32_t tx = tx0; tx <= std::min(uint32_t(r.x1) / terrain::kTileQuads, T - 1); ++tx)
+            for (uint32_t tx = tx0; tx <= std::min(uint32_t(r.x1) / terrain::kTileQuads, T - 1); ++tx) {
                 terrainTiles_[tz * T + tx].stale = true;
+                terrainTiles_[tz * T + tx].build.reset();  // (read before the change)
+            }
     }
+    if (all)
+        for (TerrainTile& t : terrainTiles_)
+            t.build.reset();
     const TerrainSettings& s = terrain_->settings();
     const float tileSize = float(terrain::kTileQuads) * s.spacing;
-    std::vector<float> heights;
-    std::vector<uint32_t> materials;
-    std::vector<uint8_t> cells(size_t(terrain::kTileQuads) * terrain::kTileQuads);
     b3ShapeDef shapeDef = b3DefaultShapeDef();
     shapeDef.filter.categoryBits = kLayer0;
     shapeDef.baseMaterial.friction = 0.6f;
@@ -350,6 +394,9 @@ void PhysicsWorld::syncTerrain(const Terrain* terrain, std::span<const float3> f
     shapeDef.materials = layerMaterials;
     shapeDef.materialCount = int(terrain::kMaxLayers);
     shapeDef.userData = ownerData(ContactOwner::Ground, 0);
+    // Tiles to (re)build, nearest first: those near a focus now, the others a few a frame (each
+    // is a couple of milliseconds, and a row of them comes in at once as a focus moves on).
+    std::vector<std::pair<float, uint32_t>> build;
     for (uint32_t tz = 0; tz < T; ++tz)
         for (uint32_t tx = 0; tx < T; ++tx) {
             TerrainTile& t = terrainTiles_[tz * T + tx];
@@ -365,43 +412,106 @@ void PhysicsWorld::syncTerrain(const Terrain* terrain, std::span<const float3> f
             if (!wanted) {
                 if (t.data)
                     dropTerrainTile(t);
+                t.build.reset();
                 continue;
             }
             if (t.data && !(t.stale && rebuild))
                 continue;
-            dropTerrainTile(t);
-            // The tile's samples, quantized like the terrain itself (same range): identical heights.
-            const TerrainRect rect = {int32_t(tx * terrain::kTileQuads), int32_t(tz * terrain::kTileQuads),
-                                      int32_t((tx + 1) * terrain::kTileQuads), int32_t((tz + 1) * terrain::kTileQuads)};
-            terrain_->read(rect, heights);
-            // Holes: a cell is cut where its minimum corner's sample says so.
-            terrain_->readMaterials(rect, materials);
-            // Each cell's layer (the stronger of its minimum corner's two), or a hole.
-            for (uint32_t z = 0; z < terrain::kTileQuads; ++z)
-                for (uint32_t x = 0; x < terrain::kTileQuads; ++x) {
-                    const uint32_t m = materials[z * terrain::kTileSamples + x];
-                    const uint32_t layer = terrain::materialWeightB(m) > 127 ? terrain::materialB(m) : terrain::materialA(m);
-                    cells[z * terrain::kTileQuads + x] = (m & terrain::kHole) ? B3_HEIGHT_FIELD_HOLE
-                                                                                 : uint8_t(std::min(layer, terrain::kMaxLayers - 1));
-                }
-            b3HeightFieldDef def = {};
-            def.heights = heights.data();
-            def.materialIndices = cells.data();
-            def.scale = {s.spacing, 1.0f, s.spacing};
-            def.countX = int(terrain::kTileSamples);
-            def.countZ = int(terrain::kTileSamples);
-            def.globalMinimumHeight = s.heightMin;
-            def.globalMaximumHeight = s.heightMax;
-            t.data = b3CreateHeightField(&def);
-            b3BodyDef bd = b3DefaultBodyDef();
-            bd.type = b3_staticBody;
-            bd.position = {x0, 0.0f, z0};
-            ++staticRevision_;  // (rollback: what was kept has no such tile)
-            dropKept();
-            t.body = b3CreateBody(world_, &bd);
-            b3CreateHeightFieldShape(t.body, &shapeDef, t.data);
-            t.stale = false;
+            build.push_back({d, tz * T + tx});
         }
+    std::sort(build.begin(), build.end());
+    constexpr float kNear = 128.0f;
+    constexpr uint32_t kFarPerFrame = 2;
+    const bool first = std::none_of(terrainTiles_.begin(), terrainTiles_.end(), [](const TerrainTile& t) { return t.data != nullptr; });
+    // Those attached now (near ones, a few far ones: the first time all), their height fields made
+    // side by side on the job threads; the next few far ones begun for later frames.
+    constexpr uint32_t kAhead = 4;
+    std::vector<uint32_t> now;
+    uint32_t far = 0;
+    for (const auto& [d, index] : build) {
+        const bool later = !first && d > kNear && far++ >= kFarPerFrame;
+        if (later && far > kFarPerFrame + kAhead)
+            break;
+        startTileBuild(index);
+        if (!later)
+            now.push_back(index);
+    }
+    for (const uint32_t index : now) {
+        const uint32_t tx = index % T, tz = index / T;
+        TerrainTile& t = terrainTiles_[index];
+        const float x0 = s.originX + float(tx) * tileSize, z0 = s.originZ + float(tz) * tileSize;
+        const std::shared_ptr<TileBuild> made = std::move(t.build);
+        dropTerrainTile(t);
+        t.data = made->take();
+        b3BodyDef bd = b3DefaultBodyDef();
+        bd.type = b3_staticBody;
+        bd.position = {x0, 0.0f, z0};
+        ++staticRevision_;  // (rollback: what was kept has no such tile)
+        dropKept();
+        t.body = b3CreateBody(world_, &bd);
+        b3CreateHeightFieldShape(t.body, &shapeDef, t.data);
+        t.stale = false;
+    }
+}
+
+PhysicsWorld::TileBuild::~TileBuild()
+{
+    if (task)
+        jobs::scheduler().WaitforTask(task.get());
+    if (data)
+        b3DestroyHeightField(data);
+}
+
+b3HeightFieldData* PhysicsWorld::TileBuild::take()
+{
+    if (task) {
+        jobs::scheduler().WaitforTask(task.get());
+        task.reset();
+    }
+    b3HeightFieldData* out = data;
+    data = nullptr;
+    return out;
+}
+
+PhysicsWorld::TileBuild& PhysicsWorld::startTileBuild(uint32_t index)
+{
+    TerrainTile& t = terrainTiles_[index];
+    if (t.build)
+        return *t.build;
+    t.build = std::make_shared<TileBuild>();
+    TileBuild& b = *t.build;
+    const uint32_t T = terrain_->tilesPerSide(), tx = index % T, tz = index / T;
+    const TerrainSettings& s = terrain_->settings();
+    // The tile's samples, quantized like the terrain itself (same range): identical heights.
+    const TerrainRect rect = {int32_t(tx * terrain::kTileQuads), int32_t(tz * terrain::kTileQuads),
+                              int32_t((tx + 1) * terrain::kTileQuads), int32_t((tz + 1) * terrain::kTileQuads)};
+    terrain_->read(rect, b.heights);
+    // Holes: a cell is cut where its minimum corner's sample says so.
+    std::vector<uint32_t> materials;
+    terrain_->readMaterials(rect, materials);
+    // Each cell's layer (the stronger of its minimum corner's two), or a hole.
+    b.cells.resize(size_t(terrain::kTileQuads) * terrain::kTileQuads);
+    for (uint32_t z = 0; z < terrain::kTileQuads; ++z)
+        for (uint32_t x = 0; x < terrain::kTileQuads; ++x) {
+            const uint32_t m = materials[z * terrain::kTileSamples + x];
+            const uint32_t layer = terrain::materialWeightB(m) > 127 ? terrain::materialB(m) : terrain::materialA(m);
+            b.cells[z * terrain::kTileQuads + x] = (m & terrain::kHole) ? B3_HEIGHT_FIELD_HOLE
+                                                                         : uint8_t(std::min(layer, terrain::kMaxLayers - 1));
+        }
+    b.def.heights = b.heights.data();
+    b.def.materialIndices = b.cells.data();
+    b.def.scale = {s.spacing, 1.0f, s.spacing};
+    b.def.countX = int(terrain::kTileSamples);
+    b.def.countZ = int(terrain::kTileSamples);
+    b.def.globalMinimumHeight = s.heightMin;
+    b.def.globalMaximumHeight = s.heightMax;
+    TileBuild* p = &b;
+    b.task = std::make_unique<enki::TaskSet>(1, [p](enki::TaskSetPartition, uint32_t) {
+        FX_ZONE_CAT("Terrain height field", Physics);
+        p->data = b3CreateHeightField(&p->def);
+    });
+    jobs::scheduler().AddTaskSetToPipe(b.task.get());
+    return b;
 }
 
 void PhysicsWorld::addEntityBody(flecs::entity e, const PhysicsBody* body, const Collider& collider, int32_t reuse)
@@ -637,6 +747,8 @@ void PhysicsWorld::shutdown()
     terrainTiles_.clear();
     terrain_ = nullptr;
     scatterCells_.clear();  // (destroyed with the world)
+    scatterBodies_.clear();
+    scatterFree_.clear();
     entityBodies_.clear();  // (destroyed with the world)
     entityBodyOf_.clear();
     dirtyBodies_.clear();
@@ -759,8 +871,19 @@ int32_t PhysicsWorld::poolBodyOf(uint64_t entity) const
 bool PhysicsWorld::removeBody(uint64_t entity)
 {
     const int32_t index = poolBodyOf(entity);
-    if (index < 0)
-        return false;
+    if (index < 0) {
+        // An entity's own body (its PhysicsBody or Collider) goes now, not at the next step: a query
+        // before then would hit it and name an entity that is gone.
+        const auto it = entityBodyOf_.find(entity);
+        if (it == entityBodyOf_.end())
+            return false;
+        EntityBody& eb = entityBodies_[it->second];
+        if (b3Body_IsValid(eb.id))
+            b3DestroyBody(eb.id);  // (its joints with it)
+        eb.id = b3_nullBodyId;
+        eb.dynamic = eb.kinematic = eb.floats = false;
+        return true;
+    }
     Body& b = bodies_[uint32_t(index)];
     b.live = false;
     b3DestroyBody(b.id);
@@ -1026,9 +1149,24 @@ void PhysicsWorld::stepBegin()
     }
     for (uint32_t i : active_)
         bodies_[i].prev = bodies_[i].curr;  // bodies without a move event stop interpolating
-    for (EntityBody& eb : entityBodies_) {
-        if (!eb.entity.is_alive() && b3Body_IsValid(eb.id)) {  // (its entity went: a script's, a spawned prefab's)
-            b3DestroyBody(eb.id);
+    // Static bodies are asked about their entities kStaticSlice a step, in turn (a factory's
+    // thousands of belts): their entities' removal reaches rebuild() anyway, and being disabled is
+    // seen within a few steps. Moving bodies are asked every step.
+    constexpr size_t kStaticSlice = 1024;
+    const size_t count = entityBodies_.size();
+    const size_t sliceFrom = count > kStaticSlice ? staticTurn_ % count : 0;
+    const size_t sliceTo = count > kStaticSlice ? sliceFrom + kStaticSlice : count;
+    staticTurn_ = count > kStaticSlice ? sliceTo % count : 0;
+    for (size_t k = 0; k < count; ++k) {
+        EntityBody& eb = entityBodies_[k];
+        eb.prev = eb.curr;
+        if (!eb.dynamic && !eb.kinematic && !(k >= sliceFrom && k < sliceTo) && !(sliceTo > count && k < sliceTo - count))
+            continue;
+        // (its entity went: a script's, a spawned prefab's. Its body may be gone already: a collider's
+        // removal made it dirty, and rebuild above destroyed it. A dead entity is never asked more.)
+        if (!eb.entity.is_alive()) {
+            if (b3Body_IsValid(eb.id))
+                b3DestroyBody(eb.id);
             eb.id = b3_nullBodyId;
             eb.dynamic = eb.kinematic = eb.floats = false;
             continue;
@@ -1042,7 +1180,6 @@ void PhysicsWorld::stepBegin()
             else
                 b3Body_Enable(eb.id);
         }
-        eb.prev = eb.curr;
         // Kinematic bodies follow their entity (scripts, animation): reaching it over the step.
         if (eb.kinematic && eb.entity.is_alive())
             if (const WorldTransform* t = eb.entity.try_get<WorldTransform>()) {

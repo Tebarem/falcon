@@ -161,6 +161,8 @@ void TerrainSurface::setTerrain(const Terrain* terrain, const std::string& scene
     fullCoarse_ = true;
     dataDirty_ = true;
     terrainRevision_ = terrain_->revision();
+    seenX_ = terrain_->windowTileX();
+    seenZ_ = terrain_->windowTileZ();
     if (!layerTex_[0])
         ensureLayerArrays(4, mipCount(kLayerResolution));
 }
@@ -169,7 +171,12 @@ bool TerrainSurface::ensureLayerArrays(uint32_t capacity, uint32_t mips)
 {
     if (capacity <= layerCapacity_ && mips == layerMips_ && layerTex_[0])
         return true;
-    capacity = std::clamp((std::max(capacity, layerCapacity_) + 3) / 4 * 4, 4u, kMaxLayers);
+    // (Room for every listed layer at once: each new size builds every layer again.)
+    capacity = std::clamp((std::max({capacity, layerCapacity_, uint32_t(layers_.size())}) + 3) / 4 * 4, 4u, kMaxLayers);
+    // Writes queued to the old arrays this frame go with them (their layers are built again below).
+    writes_.erase(std::remove_if(writes_.begin(), writes_.end(),
+                                 [&](const TextureWrite& w) { return std::find(std::begin(layerTex_), std::end(layerTex_), w.texture) != std::end(layerTex_); }),
+                  writes_.end());
     for (SDL_GPUTexture*& t : layerTex_) {
         gpumem::releaseTexture(device_, t);
         t = nullptr;
@@ -292,8 +299,43 @@ void TerrainSurface::update(SDL_GPUCommandBuffer* cmd, float3 focus)
 
     // Coarse maps: all of them at first, then the rectangles that changed.
     const uint32_t T = terrain_->tilesPerSide();
+    // An endless window slid: the atlas layers still hold their tiles (world tiles), so the page
+    // table moves along and only the tiles that came in are new; the coarse maps go up again.
+    if (int64_t dx, dz; terrain_->windowMoved(seenX_, seenZ_, dx, dz)) {
+        std::vector<int32_t> atlasOfTile(size_t(T) * T, -1);
+        std::vector<uint32_t> pageTable(size_t(T) * T, 0);
+        // A tile's revision moves with it (what was made from it stays good); the slots that came
+        // in have revisions nothing has seen.
+        std::vector<uint64_t> revisions(size_t(T) * T, 0);
+        for (uint32_t z = 0; z < T; ++z)
+            for (uint32_t x = 0; x < T; ++x) {
+                const int64_t ox = int64_t(x) + dx, oz = int64_t(z) + dz;
+                revisions[size_t(z) * T + x] = ox >= 0 && oz >= 0 && ox < int64_t(T) && oz < int64_t(T)
+                                                   ? tileRevision_[size_t(oz) * T + size_t(ox)]
+                                                   : (uint64_t(1) << 40) + ++freshRevisions_;
+            }
+        tileRevision_.swap(revisions);
+        for (uint32_t a = 0; a < kAtlasTiles; ++a) {
+            const int32_t tile = tileOfAtlas_[a];
+            if (tile < 0)
+                continue;
+            const int64_t nx = int64_t(uint32_t(tile) % T) - dx, nz = int64_t(uint32_t(tile) / T) - dz;
+            if (nx < 0 || nz < 0 || nx >= int64_t(T) || nz >= int64_t(T)) {
+                tileOfAtlas_[a] = -1;
+                continue;
+            }
+            const uint32_t n = uint32_t(nz) * T + uint32_t(nx);
+            atlasOfTile[n] = int32_t(a);
+            pageTable[n] = pageTable_[uint32_t(tile)];
+            tileOfAtlas_[a] = int32_t(n);
+        }
+        atlasOfTile_.swap(atlasOfTile);
+        pageTable_.swap(pageTable);
+        fullCoarse_ = true;
+        dataDirty_ = true;
+    }
     std::vector<TerrainChange> changes;
-    const bool all = !terrain_->changesSince(terrainRevision_, changes);
+    const bool all = !terrain_->changesSince(terrainRevision_, changes, true);
     terrainRevision_ = terrain_->revision();
     std::vector<uint8_t> rows;
     auto coarseRect = [&](uint32_t x0, uint32_t z0, uint32_t x1, uint32_t z1) {
@@ -309,8 +351,10 @@ void TerrainSurface::update(SDL_GPUCommandBuffer* cmd, float3 focus)
     if (fullCoarse_ || all) {
         coarseRect(0, 0, coarseSide_ - 1, coarseSide_ - 1);
         fullCoarse_ = false;
-        std::fill(atlasStale_.begin(), atlasStale_.end(), uint8_t(1));
-    } else {
+        if (all)
+            std::fill(atlasStale_.begin(), atlasStale_.end(), uint8_t(1));
+    }
+    if (!all) {
         for (const TerrainChange& c : changes) {
             const TerrainRect r = c.rect;
             coarseRect(uint32_t(std::max(r.x0, 0)) / kCoarseStep, uint32_t(std::max(r.z0, 0)) / kCoarseStep,

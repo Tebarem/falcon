@@ -36,7 +36,8 @@ struct ResolveUniforms
     uint4 ambient;         // x: AO scale; y: probe GI on; zw: the AO's sample offset
     uint4 terrain;         // x: terrainSurface holds this frame's terrain pixels; y: the live vertices' extra
                            // stream's address, less the first live vertex's (+ vertex * 8); z: layers bound
-    float4 reflect;        // x: the reflection pass adds the specular reflections (reflections.slang)
+    float4 reflect;        // x: the reflection pass adds the specular reflections (reflections.slang);
+                           // y: the background sky's brightness (the GI's sky intensity)
     uint4 decals;          // count, words per tile, tiles across, tile size (pixels)
 };
 
@@ -606,7 +607,7 @@ void cs_resolve(uint3 tid : SV_DispatchThreadID)
     if (packed == 0)
     {
         // Lit view: linear HDR sky radiance for the post chain; debug views: display colour.
-        output[tid.xy] = float4(view.params.z == 0 ? skyRadiance(dir) : skyGradient(dir), 1.0);
+        output[tid.xy] = float4(view.params.z == 0 ? skyRadiance(dir) * view.reflect.y : skyGradient(dir), 1.0);
         velocity[tid.xy] = skyMotion(pixel, dir);
         return;
     }

@@ -242,6 +242,77 @@ void refit(const Aabb* boxes, Bvh& bvh)
     }
 }
 
+namespace {
+Aabb childBoxOf(const Aabb* boxes, const Bvh& bvh, uint32_t c)
+{
+    Aabb box;
+    if (isLeaf(c)) {
+        for (uint32_t i = leafFirst(c), e = i + leafCount(c); i < e; ++i)
+            box.grow(boxes[bvh.order[i]]);
+    } else {
+        const BvhNodeGpu& n = bvh.nodes[c];
+        box = boxOf(n.leftLo, n.leftHi);
+        box.grow(boxOf(n.rightLo, n.rightHi));
+    }
+    return box;
+}
+
+double nodeCost(const BvhNodeGpu& n, uint32_t primitiveCost)
+{
+    const Aabb l = boxOf(n.leftLo, n.leftHi), r = boxOf(n.rightLo, n.rightHi);
+    Aabb u = l;
+    u.grow(r);
+    double cost = u.area();
+    if (isLeaf(n.left))
+        cost += double(l.area()) * leafCount(n.left) * primitiveCost;
+    if (isLeaf(n.right))
+        cost += double(r.area()) * leafCount(n.right) * primitiveCost;
+    return cost;
+}
+}  // namespace
+
+void links(const Bvh& bvh, uint32_t primitives, BvhLinks& out)
+{
+    out.parent.assign(bvh.nodes.size(), ~0u);
+    out.leafOf.assign(primitives, ~0u);
+    for (uint32_t i = 0; i < uint32_t(bvh.nodes.size()); ++i)
+        for (const uint32_t c : {bvh.nodes[i].left, bvh.nodes[i].right}) {
+            if (!isLeaf(c))
+                out.parent[c] = i;
+            else
+                for (uint32_t k = leafFirst(c), e = k + leafCount(c); k < e; ++k)
+                    if (bvh.order[k] < primitives)
+                        out.leafOf[bvh.order[k]] = i;
+        }
+}
+
+void refitNodes(const Aabb* boxes, Bvh& bvh, const uint32_t* nodes, size_t count, double& raw, uint32_t primitiveCost)
+{
+    for (size_t k = 0; k < count; ++k) {
+        BvhNodeGpu& n = bvh.nodes[nodes[k]];
+        raw -= nodeCost(n, primitiveCost);
+        setBox(n.leftLo, n.leftHi, childBoxOf(boxes, bvh, n.left));
+        setBox(n.rightLo, n.rightHi, childBoxOf(boxes, bvh, n.right));
+        raw += nodeCost(n, primitiveCost);
+    }
+}
+
+double sahRaw(const Bvh& bvh, uint32_t primitiveCost)
+{
+    double cost = 0.0;
+    for (const BvhNodeGpu& n : bvh.nodes)
+        cost += nodeCost(n, primitiveCost);
+    return cost;
+}
+
+float sahCostOf(const Bvh& bvh, double raw)
+{
+    if (bvh.nodes.empty())
+        return 0.0f;
+    const float root = rootBounds(bvh).area();
+    return root > 0.0f ? float(raw / root) : 0.0f;
+}
+
 float sahCost(const Bvh& bvh, uint32_t primitiveCost)
 {
     if (bvh.nodes.empty())

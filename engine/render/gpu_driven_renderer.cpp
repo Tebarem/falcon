@@ -104,7 +104,7 @@ struct ResolveUniforms {
     ProbeVolumeGpu probes;
     uint32_t ambient[4];  // AO scale; probe GI on; the AO's sample offset
     uint32_t terrain[4];  // x: the terrain surface texture holds this frame
-    float4 reflect;       // x: the reflection pass adds them
+    float4 reflect;       // x: the reflection pass adds them; y: the background sky's brightness
     uint32_t decals[4];   // count, words per tile, tiles across, tile size
 };
 
@@ -375,6 +375,12 @@ void GpuDrivenRenderer::setTerrain(const Terrain* terrain, const std::string& sc
     terrain_.setTerrain(terrain);
     terrainSurface_.setTerrain(terrain, scenePath);
     scatter_.setTerrain(terrain);
+    updateShadowBounds(terrain);
+}
+
+void GpuDrivenRenderer::updateShadowBounds(const Terrain* terrain)
+{
+    terrainLayout_ = terrain && terrain->valid() ? terrain->layoutRevision() : 0;
     float lo[3], hi[3];
     for (int a = 0; a < 3; ++a) {
         lo[a] = pak_->header().boundsMin[a];
@@ -798,6 +804,12 @@ void GpuDrivenRenderer::pollStats()
         if (!readbackFence_[i] || !SDL_QueryGPUFence(device_, readbackFence_[i]))
             continue;
         gpuprof::completed(readbackTicket_[i]);
+        {
+            static const uint32_t probesName = profiler::intern("probe GI", profiler::Category::Rendering);
+            float ms = 0.0f;
+            if (gpuprof::sectionMs(readbackTicket_[i], probesName, ms))
+                probes_.noteGpuTime(ms, readbackProbes_[i]);
+        }
         const uint32_t* c = static_cast<const uint32_t*>(SDL_MapGPUTransferBuffer(device_, readback_[i], false));
         if (c && readbackFrame_[i] >= stats_.frame) {
             const auto* v = static_cast<const uint32_t*>(SDL_MapGPUTransferBuffer(device_, vsmReadback_[i], false));
@@ -1020,6 +1032,7 @@ void GpuDrivenRenderer::setInstanceHidden(uint32_t slot, bool hidden)
             mirror_[slot].flags &= ~uint32_t(fpak::kInstanceHidden);
         if (own != ownHidden_.end())
             ownHidden_.erase(own);
+        bvh_.recheckRow(slot);
     }
     layeredChanged_.push_back(slot);
 }
@@ -1151,6 +1164,8 @@ void GpuDrivenRenderer::streamInstances(SDL_GPUCommandBuffer* cmd, const std::ve
         if (std::memcmp(&old, &row, sizeof(old)) == 0)
             continue;
         bvh_.rowChanged(u.slot, old, row);
+        if (old.mesh != row.mesh || (old.flags ^ row.flags) >> 16)
+            transparent_.rowChanged(u.slot);
         for (const fpak::InstanceGpu* r : {&old, static_cast<const fpak::InstanceGpu*>(&row)}) {
             float3 c;
             float radius;
@@ -1305,6 +1320,9 @@ void GpuDrivenRenderer::render(SDL_GPUCommandBuffer* cmd, uint32_t displayWidth,
     // Terrain patches for this camera (before the BVH, which traces them, and before culling).
     {
         const CameraState& lodCamera = settings.freezeCulling && wasFrozen_ ? frozen_ : camera;
+        // (An endless terrain's window slid: the shadows' scene moved with it.)
+        if (const Terrain* t = terrain_.terrain(); t && t->valid() && t->layoutRevision() != terrainLayout_)
+            updateShadowBounds(t);
         terrainSurface_.update(cmd, lodCamera.position);  // (first: patches take its layer colours)
         if (terrain_.update(cmd, prevInstances_, lodCamera, displayHeight, settings.terrainPixels, settings.detailDistance)) {
             std::vector<SceneBvh::ExtraInstance> extra;
@@ -1327,7 +1345,7 @@ void GpuDrivenRenderer::render(SDL_GPUCommandBuffer* cmd, uint32_t displayWidth,
         if (live_.takeGiChange(region))
             probes_.invalidateRegion(region);
     }
-    bvh_.update(cmd);  // (the TLAS after this frame's rows, terrain patches and live meshes)
+    bvh_.update(cmd, settings.gi.asyncTopLevel);  // (the TLAS after this frame's rows, terrain patches and live meshes)
     // Probe GI: this frame's probe updates through the BVH (first, like skinning: its passes push
     // their own compute uniforms).
     probes_.setCamera(camera.position);
@@ -1700,7 +1718,8 @@ void GpuDrivenRenderer::render(SDL_GPUCommandBuffer* cmd, uint32_t displayWidth,
         ru.ambient[2] = ambientOffset[0];
         ru.ambient[3] = ambientOffset[1];
         ru.terrain[0] = terrainSurface_.active() ? 1u : 0u;
-        ru.reflect = {reflections ? 1.0f : 0.0f, 0.0f, 0.0f, 0.0f};
+        // (the background follows the sky's light: a game darkens both for the night)
+        ru.reflect = {reflections ? 1.0f : 0.0f, std::max(settings.gi.skyIntensity, 0.0f), 0.0f, 0.0f};
         ru.decals[0] = decals_.count();
         ru.decals[1] = decals_.words();
         ru.decals[2] = decals_.tilesX();
@@ -2140,9 +2159,11 @@ void GpuDrivenRenderer::render(SDL_GPUCommandBuffer* cmd, uint32_t displayWidth,
         SDL_EndGPUCopyPass(copy);
         pendingSlot_ = int32_t(i);
         readbackFrame_[i] = frame_;
+        readbackProbes_[i] = probes_.lastUpdates();
         break;
     }
     ++frame_;
 }
 
 }  // namespace fx
+

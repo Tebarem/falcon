@@ -21,7 +21,9 @@ namespace {
 // Pool sizes: a scene's Model Renderer draws its most; a prefab's may play several times at once
 // (impacts), and a prefab's mesh be spawned many times (kPrefabMeshSlots, or the prefab's "pool").
 constexpr uint32_t kPrefabCopies = 8, kPrefabMeshSlots = 32, kEditorShapeSlots = 64;
-constexpr uint32_t kMaxPoolSlots = 8192, kMaxSlots = 32768;
+// (64 bytes a slot on the GPU and as many on the CPU: 262144 is 16 MB each)
+constexpr uint32_t kMaxPoolSlots = 65536, kMaxSlots = 262144;
+uint32_t s_nextBatch = 1;  // (across sessions: an old session's batch is never found)
 
 void addNeed(std::map<std::string, uint32_t>& out, const std::string& mesh, uint32_t count)
 {
@@ -96,6 +98,7 @@ std::vector<RuntimeMeshes::Need> RuntimeMeshes::needs(const SceneEdits& edits, c
 
 void RuntimeMeshes::reserve(ScenePak& pak, const std::vector<Need>& needs)
 {
+    batches_.clear();
     uint32_t skinCount = 0;
     const auto* skins = pak.view<fpak::MeshSkinGpu>(fpak::Section::MeshSkins, &skinCount);
     uint32_t total = 0;
@@ -188,6 +191,80 @@ flecs::entity RuntimeMeshes::spawn(Scene& scene, ScenePak& pak, uint32_t mesh, c
     spawned_.push_back({e.id(), slot, hidden, hidden});
     pending_.push_back({slot, row});
     return e;
+}
+
+uint32_t RuntimeMeshes::batchCreate(uint32_t mesh, int32_t material, uint32_t flags)
+{
+    if (!has(mesh))
+        return 0;
+    const uint32_t id = s_nextBatch++;
+    Batch& b = batches_[id];
+    b.mesh = mesh;
+    b.material = material;
+    b.flags = flags;
+    return id;
+}
+
+uint32_t RuntimeMeshes::batchDraw(ScenePak& pak, uint32_t batch, const float* rows12, const uint32_t* tints, uint32_t count)
+{
+    const auto it = batches_.find(batch);
+    if (it == batches_.end() || (count && !rows12))
+        return 0;
+    Batch& b = it->second;
+    while (b.slots.size() < count) {
+        const uint32_t slot = acquire(b.mesh);
+        if (slot == ~0u)
+            break;
+        b.slots.push_back(slot);
+    }
+    const uint32_t n = std::min(count, uint32_t(b.slots.size()));
+    std::vector<fpak::InstanceGpu>& instances = pak.mutableInstances();
+    const uint32_t flags = ((b.flags & kBatchUntraced) ? uint32_t(fpak::kInstanceUntraced) : 0u) |
+                           ((b.flags & kBatchNoShadow) ? uint32_t(fpak::kInstanceNoShadow) : 0u) |
+                           (b.material >= 0 ? (uint32_t(b.material) + 1) << fpak::kInstanceMaterialShift : 0u);
+    for (uint32_t i = 0; i < n; ++i) {
+        fpak::InstanceGpu& row = instances[b.slots[i]];
+        const float* m = rows12 + size_t(i) * 12;
+        std::memcpy(row.world, m, sizeof(row.world));
+        // (a zero matrix: that copy hidden, a gap the caller keeps for a copy that comes back)
+        const bool gap = m[0] == 0.0f && m[1] == 0.0f && m[2] == 0.0f && m[4] == 0.0f && m[5] == 0.0f && m[6] == 0.0f &&
+                         m[8] == 0.0f && m[9] == 0.0f && m[10] == 0.0f;
+        row.flags = (row.flags & 0xffffu & ~uint32_t(fpak::kInstanceHidden | fpak::kInstanceUntraced | fpak::kInstanceNoShadow)) | flags |
+                    (gap ? uint32_t(fpak::kInstanceHidden) : 0u);
+        row.tint = tints ? tints[i] : 0u;
+        pending_.push_back({b.slots[i], row});
+    }
+    for (uint32_t i = n; i < b.shown; ++i) {
+        fpak::InstanceGpu& row = instances[b.slots[i]];
+        row.flags |= fpak::kInstanceHidden;
+        pending_.push_back({b.slots[i], row});
+    }
+    // Slots far past what it shows go back to the pool (another batch of the mesh may want them).
+    while (b.slots.size() > size_t(n) + 256) {
+        release(pak, b.slots.back(), pending_);
+        b.slots.pop_back();
+    }
+    stats_.batched += n;
+    stats_.batched -= std::min(stats_.batched, b.shown);
+    b.shown = n;
+    return n;
+}
+
+void RuntimeMeshes::batchDestroy(ScenePak& pak, uint32_t batch)
+{
+    const auto it = batches_.find(batch);
+    if (it == batches_.end())
+        return;
+    for (const uint32_t slot : it->second.slots)
+        release(pak, slot, pending_);
+    stats_.batched -= std::min(stats_.batched, it->second.shown);
+    batches_.erase(it);
+}
+
+void RuntimeMeshes::dropBatches(ScenePak& pak)
+{
+    while (!batches_.empty())
+        batchDestroy(pak, batches_.begin()->first);
 }
 
 bool RuntimeMeshes::setHidden(flecs::entity_t entity, bool hidden)

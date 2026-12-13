@@ -566,7 +566,10 @@ own device, linked into falcon.exe.
       Cooked meshes have no spare instance slots, so they are left out of copies.
     - Rename, delete (with the children), hide, reparent. Undo/redo covers all of it.
     - Children keep a `LocalTransform` and a `Parent`; `Scene::propagate` derives their world
-      transform every frame, parents first.
+      transform every frame, parents first. A child whose parent and local transform haven't
+      changed, and whose world transform is as it was made, is skipped (cached refs), and tables of
+      children that haven't changed aren't walked again: a scene of thousands of still parts costs
+      little.
   - **Play / Pause / Step:**
     - The editor starts in edit mode: scripts, physics and animation hold still (characters
       keep their pose).

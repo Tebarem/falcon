@@ -28,7 +28,7 @@ struct PostSettings {
     uint32_t msaa = 1;    // samples per pixel for edge coverage (GpuDrivenRenderer; 1 = off)
     Upscaler upscaler = Upscaler::Off;
     float renderScale = 1.0f;  // render / display size while upscaling (presets: kUpscalePresets)
-    float sharpness = 0.5f;    // FSR's RCAS, 0-1
+    float sharpness = 0.5f;    // sharpening after the temporal pass, 0-1: FSR's RCAS, or TAA's (in the tonemap)
     AoMode ao = AoMode::Gtao;
     float aoRadius = 0.5f;          // world units
     float aoPower = 1.5f;

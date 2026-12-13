@@ -1,5 +1,6 @@
 #include "render/water_renderer.h"
 
+#include "core/dmath.h"
 #include "core/log.h"
 #include "core/profile.h"
 #include "gpu/device.h"
@@ -538,6 +539,7 @@ void WaterRenderer::selectPatches(uint32_t bodyId, const CameraState& camera, co
 {
     const WaterSystem::Body& b = system_->bodies()[bodyId];
     const WaterBodyDesc& d = b.desc;
+    const float yc = dmath::cos(b.yaw), ys = dmath::sin(b.yaw);
     if (d.shape == WaterShape::River) {
         // Stretches of up to 32 spans of the path, each culled by its box.
         const uint32_t count = uint32_t(b.path.size());
@@ -546,7 +548,7 @@ void WaterRenderer::selectPatches(uint32_t bodyId, const CameraState& camera, co
             const uint32_t spans = std::min(32u, count - 1 - first);
             float lo3[3] = {1e30f, 1e30f, 1e30f}, hi3[3] = {-1e30f, -1e30f, -1e30f};
             for (uint32_t k = first; k <= first + spans; ++k) {
-                const float2 w = waterBodyToWorld(b, {b.path[k].x, b.path[k].z});
+                const float2 w = waterBodyToWorld(b, yc, ys, {b.path[k].x, b.path[k].z});
                 const float y = b.position.y + b.path[k].y;
                 lo3[0] = std::min(lo3[0], w.x), hi3[0] = std::max(hi3[0], w.x);
                 lo3[1] = std::min(lo3[1], y), hi3[1] = std::max(hi3[1], y);
@@ -618,7 +620,7 @@ void WaterRenderer::selectPatches(uint32_t bodyId, const CameraState& camera, co
         int out[5] = {};
         float3 corners[8];
         for (int c = 0; c < 8; ++c) {
-            const float2 w = waterBodyToWorld(b, {qx[c & 1], qz[(c >> 1) & 1]});
+            const float2 w = waterBodyToWorld(b, yc, ys, {qx[c & 1], qz[(c >> 1) & 1]});
             corners[c] = {w.x, b.position.y + ((c & 4) ? pad : -pad), w.y};
             const float4 clip = mulPoint(viewProj, corners[c]);
             out[0] += clip.x > clip.w;
@@ -631,7 +633,7 @@ void WaterRenderer::selectPatches(uint32_t bodyId, const CameraState& camera, co
             if (out[k] == 8)
                 return false;
         // Distance from the camera to the node's box (the morph uses vertex distances).
-        const float2 c = waterBodyToWorld(b, {(qx[0] + qx[1]) * 0.5f, (qz[0] + qz[1]) * 0.5f});
+        const float2 c = waterBodyToWorld(b, yc, ys, {(qx[0] + qx[1]) * 0.5f, (qz[0] + qz[1]) * 0.5f});
         const float half = 0.70710678f * std::max(qx[1] - qx[0], qz[1] - qz[0]);
         const float3 dc = float3{c.x, b.position.y, c.y} - camera.position;
         distance = std::max(length(dc) - half - pad, 0.0f);
@@ -755,9 +757,9 @@ bool WaterRenderer::prepare(SDL_GPUCommandBuffer* cmd, const CameraState& camera
         if (bodies[i].alive && bodies[i].visible && !bodies[i].hidden)
             selectPatches(i, camera, camera.viewProj);
     patchCount_ = uint32_t(patchList_.size());
-    if (patchCount_ != loggedPatches_) {
+    if (system_->count() != loggedBodies_) {  // (not each time the patches change: walking, every few frames)
         FX_INFO("water: %u bodies, %u patches", system_->count(), patchCount_);
-        loggedPatches_ = patchCount_;
+        loggedBodies_ = system_->count();
     }
     // The planar reflections' body: the one with the most surface patches in view (a river's
     // surface is not one plane).
@@ -792,8 +794,9 @@ bool WaterRenderer::prepare(SDL_GPUCommandBuffer* cmd, const CameraState& camera
             break;
         }
         const float pad = system_->usesOcean(b) ? system_->ocean().maxAmplitude * 2.0f : b.waveAmplitude * 2.0f;
+        const float yc = dmath::cos(b.yaw), ys = dmath::sin(b.yaw);
         for (int c = 0; c < 8 && !fullScreen; ++c) {
-            const float2 w = waterBodyToWorld(b, {p.originX + ((c & 1) ? p.size + pad : -pad), p.originZ + ((c & 2) ? p.size + pad : -pad)});
+            const float2 w = waterBodyToWorld(b, yc, ys, {p.originX + ((c & 1) ? p.size + pad : -pad), p.originZ + ((c & 2) ? p.size + pad : -pad)});
             const float4 clip = mulPoint(camera.viewProj, {w.x, b.position.y + ((c & 4) ? pad : -pad), w.y});
             if (clip.w <= camera.zNear) {
                 fullScreen = true;

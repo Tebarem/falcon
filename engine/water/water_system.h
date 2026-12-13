@@ -167,6 +167,12 @@ void writeWaterBodyJson(JsonWriter& w, const char* key, const WaterBodyDesc& d);
 
 // Body-local <-> world on the horizontal plane (the shaders' bodyToWorld / worldToBody).
 float2 waterBodyToWorld(const WaterSystem::Body& b, float2 local);
+// The same with the yaw's cosine and sine taken once (dmath's, so the same points): for loops over
+// many points (the water renderer's patch selection took a millisecond a frame on the trig).
+inline float2 waterBodyToWorld(const WaterSystem::Body& b, float c, float s, float2 local)
+{
+    return {b.position.x + local.x * c + local.y * s, b.position.z - local.x * s + local.y * c};
+}
 float2 waterWorldToBody(const WaterSystem::Body& b, float x, float z);
 
 }  // namespace fx

@@ -85,8 +85,9 @@ endforeach()
 
 # The ray tracing BVH (tools/bvhtest/main.cpp): the CPU copy of the GPU traversal against brute
 # force over random triangles, thousands stacked in one place (still shallow enough for the GPU's
-# stack), refit after moving, rays down a grid's shared edges (no cracks), empty and single trees.
-foreach(t soup stacked refit edges small)
+# stack), refit after moving, a few moved refit along their paths only (the same tree as a whole
+# refit), rays down a grid's shared edges (no cracks), empty and single trees.
+foreach(t soup stacked refit partial edges small)
   add_test(NAME bvh_${t} COMMAND falcon_bvh_test ${t})
 endforeach()
 # The deterministic math (core/dmath.h) gives these bits on every PC; the managed DMath the same
@@ -505,6 +506,46 @@ if(EXISTS "${fx_sponza}")
     --camera 0,45,0,120,10,120 --capture-frame 900 --driver ${fx_native_driver})
   set_tests_properties(render_terrain_scatter_dense PROPERTIES FAIL_REGULAR_EXPRESSION "OVERFLOW"
     PASS_REGULAR_EXPRESSION "gpu: [0-9]+ instances")
+  # An endless terrain (a window of 32 tiles that slides along as the camera flies 15 km, made
+  # from the hills where it goes): the window's tiles and coarse map match the source after
+  # slides both ways, and the view after them is the same every run.
+  set(fx_endless --no-audio --fixed-time --terrain 32 --terrain-endless --terrain-hills 60 --terrain-seed 4 --dolly 1500)
+  foreach(way "east;0,95,0,100,95,0" "southwest;0,80,0,-100,75,-70")
+    list(GET way 0 wayName)
+    list(GET way 1 wayCamera)
+    add_test(NAME terrain_endless_${wayName} COMMAND falcon --hidden --scene "${fx_empty}" ${fx_endless} --camera ${wayCamera}
+      --frames 600 --terrain-check)
+    set_tests_properties(terrain_endless_${wayName} PROPERTIES FIXTURES_REQUIRED empty_pak
+      PASS_REGULAR_EXPRESSION "the window slid[^\n]*\n(.*\n)*terrain: endless check, 0 of [1-9][0-9]* samples differ"
+      FAIL_REGULAR_EXPRESSION "ERROR")
+  endforeach()
+  # A generated world (terrain/world_generator.h): its map is the same every run and on every
+  # machine (the biomes' shares of it), and an endless window over it flown across matches it.
+  add_test(NAME terrain_world_map COMMAND falcon world-map 7 "${dir}/world_map_7.png" --size 256 --metres 160)
+  set_tests_properties(terrain_world_map PROPERTIES PASS_REGULAR_EXPRESSION
+    "world 7: 41 km across; ocean [0-9]+% beach [0-9]+% meadow [0-9]+% forest [0-9]+% desert [0-9]+% badlands [0-9]+% tundra [0-9]+% wetland [0-9]+% mountains [0-9]+%")
+  add_test(NAME terrain_endless_world COMMAND falcon --hidden --scene "${fx_empty}" --no-audio --fixed-time --terrain 32 --terrain-world 3
+    --camera -27000,140,2000,-26200,140,2600 --dolly 600 --frames 600 --terrain-check)
+  set_tests_properties(terrain_endless_world PROPERTIES FIXTURES_REQUIRED empty_pak
+    PASS_REGULAR_EXPRESSION "the window slid[^\n]*\n(.*\n)*terrain: endless check, 0 of [1-9][0-9]* samples differ"
+    FAIL_REGULAR_EXPRESSION "ERROR")
+  # A generated world's rocks: one under the camera found by a ray, removed, and gone once its
+  # cell is made again; the removals kept as a save would keep them.
+  add_test(NAME terrain_world_scatter_remove COMMAND falcon --hidden --scene "${fx_empty}" --no-audio --fixed-time --terrain 32
+    --terrain-world 3 --camera -12300,160,-3200,-12300,140,-3600 --frames 400 --scatter-check)
+  set_tests_properties(terrain_world_scatter_remove PROPERTIES FIXTURES_REQUIRED empty_pak
+    PASS_REGULAR_EXPRESSION "scatter: check passed, the instance is gone \\(1 removal kept\\)"
+    FAIL_REGULAR_EXPRESSION "ERROR|FAILED")
+  # Level ground pressed into a generated world (a game's foundation): level, felt by physics,
+  # then taken away, after which the whole window matches its source again.
+  add_test(NAME terrain_world_stamp COMMAND falcon --hidden --scene "${fx_empty}" --no-audio --fixed-time --terrain 32
+    --terrain-world 3 --camera -12300,160,-3200,-12300,140,-3600 --frames 300 --stamp-check --terrain-check)
+  set_tests_properties(terrain_world_stamp PROPERTIES FIXTURES_REQUIRED empty_pak
+    PASS_REGULAR_EXPRESSION "terrain: stamp check passed[^\n]*\n(.*\n)*terrain: endless check, 0 of [1-9][0-9]* samples differ"
+    FAIL_REGULAR_EXPRESSION "ERROR|FAILED")
+  fx_capture_empty(terrain_endless ${fx_endless} --camera 0,95,0,100,95,0 --capture-frame 620 --driver ${fx_native_driver})
+  fx_capture_empty(terrain_endless_repeat ${fx_endless} --camera 0,95,0,100,95,0 --capture-frame 620 --driver ${fx_native_driver})
+  fx_compare(terrain_endless_deterministic terrain_endless terrain_endless_repeat 50)
   set(fx_empty_world --terrain 8 --terrain-hills 0 --terrain-generate Mountains --terrain-scatter "Boulders,Cliff rocks"
     --camera -150,330,250,0,170,0 --capture-frame 90)
   fx_capture_empty(empty_sky --capture-frame 30)
@@ -1328,7 +1369,7 @@ if(FALCON_UI)
   set_tests_properties(script_project_create PROPERTIES WORKING_DIRECTORY "${sdir}" DEPENDS script_project_clean
     FIXTURES_SETUP script_project)
   set(fx_script_steps entities physics components components_reload)
-  set(fx_library_steps library library_api library_ui game_ui script_input script_flow script_render script_scene script_material shaders post_effect surface_shader script_mesh script_systems script_data script_gizmos script_stream script_ticks transparent refraction vertex_shader level_live level_mesh prefab_nesting selection delete_many level_bar_start level_options level_mode_bar level_window level_menus level_chords level_build_preview level_commands level_ops level_uvs level_trims level_layers level_paint level_paint_panel level_cuts level_cut_art level_cut_bake level_async_cuts level_clip level_prototype level_walls level_openings level_kit level_roofs level_wear level_live_wear level_damage level_shadows level_closed_room level_round_wear level_inspect level_modifiers level_splines level_script_modifier level_arrange level_scatter level_snap level_navigation level_nav_terrain level_volumes level_agents level_views level_runtime_cuts level_sample asset_library game_build)
+  set(fx_library_steps library library_api library_ui game_ui script_input script_flow script_render script_scene script_material shaders post_effect surface_shader script_mesh script_systems script_data script_gizmos script_stream script_ticks transparent refraction vertex_shader level_live level_mesh prefab_nesting selection delete_many level_bar_start level_options level_mode_bar level_window level_menus level_chords level_build_preview level_commands level_ops level_uvs level_trims level_layers level_paint level_paint_panel level_cuts level_cut_art level_cut_bake level_async_cuts level_clip level_prototype level_walls level_openings level_kit level_roofs level_wear level_live_wear level_damage level_shadows level_closed_room level_round_wear level_inspect level_modifiers level_splines level_script_modifier level_arrange level_scatter level_snap level_navigation level_nav_terrain level_volumes level_agents level_views level_runtime_cuts level_sample asset_library game_build script_vehicle)
   set(fx_previous script_project_create)
   foreach(step ${fx_script_steps})
     add_test(NAME editor_script_${step} COMMAND falcon --hidden --editor --no-prefs --no-relaunch
@@ -1450,6 +1491,8 @@ if(FALCON_UI)
   #                       their colour texture), one used (copied into Assets/Falcon) on a box face at its
   #                       real-world size; My Library's folder, material, import, rename, Add to Library
   #   editor_game_build - S8: File > Build Game (NativeAOT, the engine and the project in Build/; no content/library)
+  #   editor_script_vehicle - the Vehicle helper (raycast wheels: settles, drives, turns, brakes) and splines
+  #                           (length, an arc, the nearest point, bent, repeated and swept into a live mesh, frames)
   foreach(step ${fx_library_steps})
     add_test(NAME editor_${step} COMMAND falcon --hidden --editor --no-prefs --no-relaunch
       --project "${sdir}/projects/Script Test" --editor-script "${scripts}/editor_${step}.json" --frames 1000000)

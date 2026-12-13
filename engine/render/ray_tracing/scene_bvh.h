@@ -5,6 +5,12 @@
 // meshes and terrain patches as they are written), and a top level over the instances, rebuilt
 // on the CPU when the set of instances changes and refit when only their transforms do (an
 // editor drag, physics, scripts: they all arrive through the renderer's instance rows).
+// A rebuild may run on a job thread (update's async): walking an endless terrain changes its
+// patches nearly every frame, and a build over thirteen thousand of them took 20-30 ms of the
+// main thread each time. Rays trace the last TLAS meanwhile; BLASes written since it began land
+// with the new one (applyPending, land), so no record ever points into a BLAS it was not built
+// for. The rows it reads are the few that can be traced (candidates_), not every row: a game's
+// pools can hold half a million, read whole on every build (4-10 ms).
 //
 // Everything lives in one storage buffer:
 //   header (256 B)  uint byte offsets: TLAS nodes, instance records, BLAS nodes, BLAS triangles;
@@ -78,6 +84,8 @@ public:
     void setDeformed(const std::unordered_map<uint32_t, uint32_t>* deformed) { deformed_ = deformed; }
     // A row the renderer changed: shown or hidden, another mesh, or moved.
     void rowChanged(uint32_t slot, const fpak::InstanceGpu& before, const fpak::InstanceGpu& after);
+    // A row whose flags the renderer changed in place (setInstanceHidden), read again on update.
+    void recheckRow(uint32_t slot);
     // The terrain's patches in use (replaces the list).
     void setExtraInstances(const std::vector<ExtraInstance>& extra);
     // A mesh's BLAS built ahead (buildMesh: any thread), for setBuilt.
@@ -92,10 +100,20 @@ public:
     void setBuilt(uint32_t mesh, BuiltMesh built);
 
     // Once a frame before anything traces: builds or refits the TLAS and uploads what changed.
-    void update(SDL_GPUCommandBuffer* cmd);
+    // async: a build runs on a job thread and lands at a later update (frames trace the last TLAS
+    // meanwhile); off where frames must come out the same (captures, test scripts).
+    void update(SDL_GPUCommandBuffer* cmd, bool async = false);
+
+    // TLAS builds landed so far, and the count by which every change made so far will have (a
+    // build running and another to follow: two more): what probes lit in a changed region wait for.
+    uint32_t landed() const { return stats_.tlasBuilds; }
+    uint32_t changesLandAt() const
+    {
+        return stats_.tlasBuilds + (job_ ? 1u : 0u) + (job_ && (rebuild_ || !pending_.empty()) ? 1u : 0u);
+    }
 
     SDL_GPUBuffer* buffer() const { return buffer_; }
-    bool ready() const { return buffer_ != nullptr; }
+    bool ready() const { return buffer_ != nullptr && stats_.tlasBuilds > 0; }  // (async: once the first TLAS lands)
     uint32_t triangles() const { return stats_.triangles; }
     const SceneBvhStats& stats() const { return stats_; }
 
@@ -114,15 +132,46 @@ private:
     };
     static_assert(sizeof(Record) == kInstanceBytes);
 
+    // What a TLAS build reads (taken on the main thread) and makes (on any thread).
+    struct TlasInput {
+        struct Row {
+            uint32_t slot, mesh;
+            float world[3][4];
+        };
+        std::vector<Row> rows;  // the rows it includes, in slot order
+        std::vector<ExtraInstance> extra;
+    };
+    struct TlasOutput {
+        rt::Bvh tlas;
+        std::vector<uint32_t> members, meshes;
+        std::vector<Record> records;
+        std::vector<rt::Aabb> local, boxes;
+        rt::BvhLinks links;
+        std::vector<std::pair<uint32_t, uint32_t>> bySlot;  // (slot, record), sorted
+        double raw = 0.0;  // rt::sahRaw
+        uint32_t instances = 0;
+        float ms = 0.0f;
+    };
+
     void buildBlas(Blas& b, std::vector<rt::BvhTriangleGpu>&& triangles);
     bool place(Blas& b);  // room in the arenas (false: they are full)
     bool include(uint32_t slot, const fpak::InstanceGpu& row) const;
+    // A row that may be traced (include, less what depends on its mesh's BLAS).
+    static bool candidate(const fpak::InstanceGpu& row)
+    {
+        return !(row.flags & (fpak::kInstanceHidden | fpak::kInstanceUntraced));
+    }
+    void recheckCandidates();
     // The world-to-mesh rows of an instance (false: it is scaled to nothing).
     static bool inverse(const float world[3][4], Record& r);
-    void buildTlas();
+    void applyPending();  // setBuilt's BLASes (no build running)
+    void snapshot();      // jobIn_ from the rows and terrain patches as they are
+    void buildTlas(const TlasInput& in, TlasOutput& out) const;  // reads blas_, left alone while it runs
+    void land();          // jobOut_ becomes the TLAS; the BLASes written since go up with it
     void refitTlas();
     bool ensureBuffer(uint32_t tlasNodes, uint32_t instances, uint32_t blasNodes, uint32_t blasTriangles);
     void stage(uint32_t offset, const void* data, uint32_t bytes);
+    void flush(SDL_GPUCommandBuffer* cmd);  // the writes up
 
     SDL_GPUDevice* device_ = nullptr;
     const ScenePak* pak_ = nullptr;
@@ -134,17 +183,32 @@ private:
         void operator()(enki::TaskSet* task) const;
     };
     std::unique_ptr<enki::TaskSet, TaskDelete> building_;  // beginBuild's, until init
+    std::unique_ptr<enki::TaskSet, TaskDelete> job_;       // a TLAS build (async), jobIn_ to jobOut_
+    TlasInput jobIn_;
+    TlasOutput jobOut_;
+    std::vector<std::pair<uint32_t, BuiltMesh>> pending_;  // setBuilt's, for applyPending
+    std::vector<uint32_t> candidates_, candidateAt_;  // rows that may be traced; per slot: index + 1 (0: not)
+    std::vector<uint32_t> recheck_;                   // slots whose flags changed
+    bool candidatesSorted_ = false;
     std::chrono::steady_clock::time_point buildStart_;
 
     // TLAS: per record (in leaf order) its instance (slot, or an extra one: kExtraBit | index), the
     // record, its subtree's box in mesh space and in the world.
     static constexpr uint32_t kExtraBit = 0x80000000u;
     rt::Bvh tlas_;
-    std::vector<uint32_t> members_;
+    std::vector<uint32_t> members_, recordMesh_;
     std::vector<Record> records_;
     std::vector<rt::Aabb> local_, boxes_;
-    std::vector<uint8_t> inTlas_;  // per slot: has records
-    std::vector<uint32_t> moved_;    // slots moved since the last update
+    // For refits of a few moved rows: the tree's links, each slot's records, the tree's cost sum.
+    rt::BvhLinks links_;
+    std::vector<std::pair<uint32_t, uint32_t>> bySlot_;
+    double tlasRaw_ = 0.0;
+    std::vector<uint8_t> nodeMark_;
+    std::vector<uint32_t> refitRecords_, refitNodes_;
+    std::vector<uint8_t> inTlas_;      // per slot: has records (2: moved, while refitting)
+    std::vector<uint32_t> inTlasSlots_;  // those slots
+    std::vector<uint32_t> moved_;      // slots moved since the last update
+    std::vector<uint32_t> movedDuringBuild_;  // and since the running build read the rows
     bool rebuild_ = true, tlasUploaded_ = false;
     uint32_t refitsSinceBuild_ = 0;
 
@@ -156,13 +220,17 @@ private:
     uint32_t nodeTop_ = 0, triTop_ = 0;  // arena fill
     bool repack_ = false;                // everything placed and uploaded again
 
+    // Writes point at the data where it lives (BLASes, the TLAS, its records, the header), copied
+    // once into the transfer buffer by flush(), before anything can change or free it.
     struct Write {
-        uint32_t offset, bytes, src;
+        uint32_t offset, bytes;
+        const void* src;
     };
     std::vector<Write> writes_;
-    std::vector<uint8_t> staging_;
+    uint32_t header_[8] = {};
     SDL_GPUTransferBuffer* upload_ = nullptr;
     uint32_t uploadBytes_ = 0;
+    uint32_t uploadIdle_ = 0;  // updates with nothing to upload (a large buffer goes after a while)
     SceneBvhStats stats_;
 };
 

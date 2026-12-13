@@ -27,6 +27,7 @@ struct EngineConfig {
     bool coneCulling = true;
     bool alphaMask = true;              // off: alpha-masked materials are drawn opaque
     bool shadowCache = true;            // off: re-render every shadow page every frame
+    float giBudgetMs = -1.0f;           // --gi-budget: GPU ms a frame for probe GI updates (0: no cap; -1: 2, none in captures and test scripts)
     float shadowBudgetMs = 2.0f;        // --shadow-budget: GPU ms a frame for moved lights' shadows (0: no cap)
     bool reflections = true;            // off: specular sees the ambient only (--no-reflections)
     bool forceRetest = false;           // debug: exercise the occlusion re-test path for every cluster
@@ -94,6 +95,11 @@ struct EngineConfig {
     float terrainSpacing = 0.5f;        // --terrain-spacing: its sample spacing (m)
     float terrainHills = 120.0f;        // --terrain-hills: its hills' height (m; 0 = flat)
     uint32_t terrainSeed = 1;           // --terrain-seed
+    uint32_t terrainWorld = 0;          // --terrain-world SEED: --terrain N is an endless window over a generated world (biomes, sea, ranges)
+    bool scatterCheck = false;          // --scatter-check: a scatter instance under the camera found, removed, gone (test)
+    bool stampCheck = false;            // --stamp-check: level ground pressed in under the camera, felt, taken away (test)
+    bool terrainCheck = false;          // --terrain-check: at --frames' end, an endless window's tiles against its source
+    bool terrainEndless = false;        // --terrain-endless: --terrain N is an endless window of N tiles over the same hills
     float terrainPixels = 1.0f;         // --terrain-pixels: patch levels' max projected error
     uint32_t terrainPatches = 16384;    // --terrain-patches: patch slots reserved for a terrain
     // --live-meshes / --live-clusters: live mesh slots and cluster blocks (128 vertices and

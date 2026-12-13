@@ -15,6 +15,7 @@
 #include <SDL3/SDL.h>
 
 #include <algorithm>
+#include <tuple>
 #include <cmath>
 #include <cstring>
 
@@ -85,6 +86,8 @@ void ScatterRenderer::shutdown()
 void ScatterRenderer::setTerrain(const Terrain* terrain)
 {
     terrain_ = terrain && terrain->valid() ? terrain : nullptr;
+    seenX_ = terrain_ ? terrain_->windowTileX() : 0;
+    seenZ_ = terrain_ ? terrain_->windowTileZ() : 0;
     scatterJson_ = "\x01";  // parsed again on the next update, every cell cleared then
     reset_ = true;
 }
@@ -114,6 +117,58 @@ bool ScatterRenderer::find(uint32_t slot, Hit& hit) const
             }
     }
     return false;
+}
+
+void ScatterRenderer::markStale(uint32_t layer, uint32_t asset, int32_t x, int32_t z)
+{
+    for (uint32_t s = 0; s < subs_.size(); ++s)
+        if (subs_[s].layer == layer && subs_[s].asset == asset)
+            if (const auto it = cells_.find(cellKey(s, x, z)); it != cells_.end())
+                it->second.stale = true;
+}
+
+void ScatterRenderer::remove(const Hit& hit)
+{
+    if (hit.layer >= layers_.size())
+        return;
+    std::vector<uint32_t>& list = removed_[removalKey(hit.layer, hit.asset, hit.cellX, hit.cellZ)];
+    if (std::find(list.begin(), list.end(), hit.candidate) != list.end())
+        return;
+    list.push_back(hit.candidate);
+    named_.push_back({layers_[hit.layer].name, hit.asset, hit.cellX, hit.cellZ, hit.candidate});
+    markStale(hit.layer, hit.asset, hit.cellX, hit.cellZ);
+}
+
+std::vector<ScatterRenderer::Removal> ScatterRenderer::removals() const
+{
+    std::vector<Removal> out = named_;
+    std::sort(out.begin(), out.end(), [](const Removal& a, const Removal& b) {
+        return std::tie(a.layer, a.asset, a.cellZ, a.cellX, a.candidate) < std::tie(b.layer, b.asset, b.cellZ, b.cellX, b.candidate);
+    });
+    return out;
+}
+
+void ScatterRenderer::setRemovals(const std::vector<Removal>& removals)
+{
+    named_ = removals;
+    resolveRemovals();
+}
+
+void ScatterRenderer::resolveRemovals()
+{
+    auto sign = [](uint64_t v) { return int32_t(uint32_t(v & 0xffffff) << 8) >> 8; };  // (24-bit cells, signed)
+    for (const auto& [key, list] : removed_)
+        markStale(uint32_t(key >> 56), uint32_t(key >> 48) & 0xff, sign(key), sign(key >> 24));
+    removed_.clear();
+    for (const Removal& r : named_)
+        for (uint32_t l = 0; l < layers_.size(); ++l)
+            if (layers_[l].name == r.layer) {
+                std::vector<uint32_t>& list = removed_[removalKey(l, r.asset, r.cellX, r.cellZ)];
+                if (std::find(list.begin(), list.end(), r.candidate) == list.end())
+                    list.push_back(r.candidate);
+                markStale(l, r.asset, r.cellX, r.cellZ);
+                break;
+            }
 }
 
 void ScatterRenderer::setPools(std::vector<ScatterPool> pools, uint32_t spareFirst, uint32_t spareCount)
@@ -394,6 +449,7 @@ void ScatterRenderer::update(SDL_GPUCommandBuffer* cmd, SDL_GPUBuffer* prevInsta
                 terrainRevision_ = terrain_->revision();
         }
         layers_ = std::move(layers);
+        resolveRemovals();  // (layer numbers may have moved)
         subs_ = std::move(subs);
         stats_.subs = uint32_t(subs_.size());
         tilePaint_.clear();
@@ -404,8 +460,19 @@ void ScatterRenderer::update(SDL_GPUCommandBuffer* cmd, SDL_GPUBuffer* prevInsta
 
     if (have && !subs_.empty()) {
         // What the terrain changed: cells over it are generated again.
+        // An endless window slid: cells stand in the world, so they stay; the tiles' paint bits
+        // move to their new slots.
+        if (int64_t dx, dz; terrain_->windowMoved(seenX_, seenZ_, dx, dz) && !tilePaint_.empty()) {
+            const int64_t T = int64_t(terrain_->tilesPerSide());
+            std::vector<TilePaint> moved(tilePaint_.size());
+            for (int64_t z = 0; z < T; ++z)
+                for (int64_t x = 0; x < T; ++x)
+                    if (const int64_t ox = x + dx, oz = z + dz; ox >= 0 && oz >= 0 && ox < T && oz < T)
+                        moved[size_t(z * T + x)] = tilePaint_[size_t(oz * T + ox)];
+            tilePaint_.swap(moved);
+        }
         std::vector<TerrainChange> changes;
-        const bool all = !terrain_->changesSince(terrainRevision_, changes);
+        const bool all = !terrain_->changesSince(terrainRevision_, changes, true);
         terrainRevision_ = terrain_->revision();
         const TerrainSettings& ts = terrain_->settings();
         if (all) {
@@ -522,6 +589,8 @@ void ScatterRenderer::update(SDL_GPUCommandBuffer* cmd, SDL_GPUBuffer* prevInsta
             for (const auto& x : layers_[sub.layer].exclusions)
                 if (x[0] == c.x && x[1] == c.z && uint32_t(x[2]) == sub.asset)
                     exclusions.push_back(uint32_t(x[3]));
+            if (const auto r = removed_.find(removalKey(sub.layer, sub.asset, c.x, c.z)); r != removed_.end())
+                exclusions.insert(exclusions.end(), r->second.begin(), r->second.end());
             jobs.push_back({{c.x, c.z}, c.sub, sub.first + c.block * slots, 0, first, uint32_t(exclusions.size()) - first, 0});
             if (sub.collision && c.downloaded)
                 collisionRemoved_.push_back(key);  // its new rows are read back again
@@ -684,11 +753,17 @@ void ScatterRenderer::finishDownloads(uint32_t ring)
         if (owner != cells_.end() && owner->second.generation == it->generation && owner->second.downloaded)
             if (const auto* rows = static_cast<const fpak::InstanceGpu*>(SDL_MapGPUTransferBuffer(device_, it->buffer, false))) {
                 ScatterCellBodies cell = {it->cell, {}};
+                const Sub& sub = subs_[owner->second.sub];
                 for (uint32_t i = 0; i < it->slots; ++i)
                     if (!(rows[i].flags & fpak::kInstanceHidden)) {
                         ScatterBody b;
                         b.mesh = rows[i].mesh;
                         std::memcpy(b.world, rows[i].world, sizeof(b.world));
+                        b.layer = sub.layer;
+                        b.asset = sub.asset;
+                        b.cellX = owner->second.x;
+                        b.cellZ = owner->second.z;
+                        b.candidate = i;
                         cell.bodies.push_back(b);
                     }
                 SDL_UnmapGPUTransferBuffer(device_, it->buffer);

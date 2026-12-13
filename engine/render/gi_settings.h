@@ -23,6 +23,14 @@ struct GiSettings {
     // second however many frames it has (at 400 they took half the frame). New and changed
     // probes may take twice that share.
     float frameSeconds = 1.0f / 60.0f;
+    // GPU milliseconds a frame the probe updates may take (0: no limit), learnt from what they
+    // took a probe in recent frames. Near a mountain each ray crosses many tall terrain patches
+    // and the same probes cost five times what they do over flat ground (9 ms a frame running at
+    // one). Off where the frames must come out the same (captures, test scripts).
+    float gpuBudgetMs = 0.0f;
+    // The BVH's top level rebuilt on a job thread (render/ray_tracing/scene_bvh.h), the probes
+    // tracing the last one until it lands. Off where the frames must come out the same.
+    bool asyncTopLevel = false;
 };
 
 }  // namespace fx

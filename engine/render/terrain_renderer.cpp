@@ -1,6 +1,7 @@
 #include "render/terrain_renderer.h"
 #include "render/ray_tracing/scene_bvh.h"
 
+#include "core/jobs.h"
 #include "core/log.h"
 #include "core/profile.h"
 #include "gpu/gpu_memory.h"
@@ -10,6 +11,7 @@
 #include "terrain/terrain.h"
 
 #include <SDL3/SDL.h>
+#include <TaskScheduler.h>
 
 #include <algorithm>
 #include <chrono>
@@ -69,6 +71,8 @@ void TerrainRenderer::setTerrain(const Terrain* terrain)
     terrain_ = terrain;
     rewriteAll_ = true;
     selectedFrom_ = {1e30f, 1e30f, 1e30f};
+    seenX_ = terrain && terrain->valid() ? terrain->windowTileX() : 0;
+    seenZ_ = terrain && terrain->valid() ? terrain->windowTileZ() : 0;
 }
 
 void TerrainRenderer::Selection::setSplit(uint32_t l, uint32_t x, uint32_t z)
@@ -208,8 +212,9 @@ uint8_t TerrainRenderer::stitchOf(uint64_t k, const Selection& sel) const
     return stitch;
 }
 
-float4 TerrainRenderer::writePatch(uint64_t k, uint8_t stitch, uint32_t slot)
+void TerrainRenderer::buildPatch(uint64_t k, uint8_t stitch, uint32_t slot, PatchBuild& out) const
 {
+    out.slot = slot;
     const Terrain& t = *terrain_;
     const TerrainSettings& s = t.settings();
     const uint32_t level = uint32_t(k >> 48), nx = uint32_t(k & 0xffffff), nz = uint32_t((k >> 24) & 0xffffff);
@@ -255,7 +260,8 @@ float4 TerrainRenderer::writePatch(uint64_t k, uint8_t stitch, uint32_t slot)
                           std::max((hi.z - lo.z) / 65535.0f, 1e-7f)};
 
     // Mesh row: the quantization box.
-    fpak::MeshGpu mesh = {};
+    fpak::MeshGpu& mesh = out.mesh;
+    mesh = {};
     mesh.posOffset[0] = lo.x;
     mesh.posOffset[1] = lo.y;
     mesh.posOffset[2] = lo.z;
@@ -267,7 +273,8 @@ float4 TerrainRenderer::writePatch(uint64_t k, uint8_t stitch, uint32_t slot)
     // Cluster row: bounds; always its own LOD.
     const float3 center = (lo + hi) * 0.5f;
     const float radius = length(hi - lo) * 0.5f;
-    fpak::ClusterGpu cl = {};
+    fpak::ClusterGpu& cl = out.cluster;
+    cl = {};
     for (float* sphere : {cl.cullSphere, cl.selfLod, cl.parentLod}) {
         sphere[0] = center.x;
         sphere[1] = center.y;
@@ -281,7 +288,7 @@ float4 TerrainRenderer::writePatch(uint64_t k, uint8_t stitch, uint32_t slot)
     cl.cone = 127u << 24;
     cl.depth = level;
 
-    fpak::VertexGpu verts[kSample * kSample];
+    fpak::VertexGpu* verts = out.verts;
     for (int32_t j = 0; j < int32_t(kSample); ++j)
         for (int32_t i = 0; i < int32_t(kSample); ++i) {
             const float3 p = pos[j * kSample + i];
@@ -303,7 +310,7 @@ float4 TerrainRenderer::writePatch(uint64_t k, uint8_t stitch, uint32_t slot)
 
     // Triangles: the grid (alternating diagonals, as ScenePak lays it out), holes degenerate. A
     // quad is a hole where the cell at its middle is (coarse patches thin out small holes).
-    uint32_t tris[ScenePak::kPatchTriangles];
+    uint32_t* tris = out.tris;
     uint32_t nt = 0;
     for (uint32_t j = 0; j < kPatchQuads; ++j)
         for (uint32_t i = 0; i < kPatchQuads; ++i) {
@@ -319,6 +326,7 @@ float4 TerrainRenderer::writePatch(uint64_t k, uint8_t stitch, uint32_t slot)
             }
         }
     // Ray tracing: the patch's triangles as quantized (holes left out).
+    out.traced = {};
     if (bvh_) {
         std::vector<rt::BvhTriangleGpu> traced;
         traced.reserve(nt);
@@ -336,7 +344,7 @@ float4 TerrainRenderer::writePatch(uint64_t k, uint8_t stitch, uint32_t slot)
             tri.id = rt::triangleId(slots_.firstCluster + slot, i);
             traced.push_back(tri);
         }
-        bvh_->setMesh(slots_.firstMesh + slot, std::move(traced));
+        out.traced = SceneBvh::buildMesh(std::move(traced));  // (its BLAS, here on a job thread)
     }
     // GI's albedo for the patch: the layers' average colours under its vertices, as the instance
     // tint (none until the layers' textures are built: the default look then).
@@ -363,24 +371,32 @@ float4 TerrainRenderer::writePatch(uint64_t k, uint8_t stitch, uint32_t slot)
             tint = c8(sum.x / total) | c8(sum.y / total) << 8 | c8(sum.z / total) << 16 | 255u << 24;
         }
     }
-    fpak::InstanceGpu row = {};
+    fpak::InstanceGpu& row = out.row;
+    row = {};
     row.world[0][0] = row.world[1][1] = row.world[2][2] = 1.0f;
     row.mesh = slots_.firstMesh + slot;
     row.tint = tint;
+    out.sphere = {center.x, center.y, center.z, radius};
+}
 
+float4 TerrainRenderer::emitPatch(PatchBuild& b)
+{
+    const uint32_t slot = b.slot;
+    if (bvh_)
+        bvh_->setBuilt(slots_.firstMesh + slot, std::move(b.traced));
     auto add = [&](uint32_t section, uint32_t offset, const void* data, uint32_t bytes) {
         writes_.push_back({section, offset, bytes, uint32_t(staging_.size())});
         const uint8_t* b = static_cast<const uint8_t*>(data);
         staging_.insert(staging_.end(), b, b + bytes);
     };
     for (uint32_t section : {uint32_t(fpak::Section::Instances), kPrevInstances})
-        add(section, (slots_.firstInstance + slot) * uint32_t(sizeof(row)), &row, sizeof(row));
-    add(uint32_t(fpak::Section::ClusterTriangles), (slots_.firstTriangle + slot * ScenePak::kPatchTriangles) * 4, tris, sizeof(tris));
-    add(uint32_t(fpak::Section::Meshes), (slots_.firstMesh + slot) * uint32_t(sizeof(mesh)), &mesh, sizeof(mesh));
-    add(uint32_t(fpak::Section::Clusters), (slots_.firstCluster + slot) * uint32_t(sizeof(cl)), &cl, sizeof(cl));
+        add(section, (slots_.firstInstance + slot) * uint32_t(sizeof(b.row)), &b.row, sizeof(b.row));
+    add(uint32_t(fpak::Section::ClusterTriangles), (slots_.firstTriangle + slot * ScenePak::kPatchTriangles) * 4, b.tris, sizeof(b.tris));
+    add(uint32_t(fpak::Section::Meshes), (slots_.firstMesh + slot) * uint32_t(sizeof(b.mesh)), &b.mesh, sizeof(b.mesh));
+    add(uint32_t(fpak::Section::Clusters), (slots_.firstCluster + slot) * uint32_t(sizeof(b.cluster)), &b.cluster, sizeof(b.cluster));
     add(uint32_t(fpak::Section::Vertices), (slots_.firstVertex + slot * ScenePak::kPatchVertices) * uint32_t(sizeof(fpak::VertexGpu)),
-        verts, sizeof(verts));
-    return {center.x, center.y, center.z, radius};
+        b.verts, sizeof(b.verts));
+    return b.sphere;
 }
 
 bool TerrainRenderer::takeGiChange(bool& all, float region[6])
@@ -429,9 +445,40 @@ bool TerrainRenderer::update(SDL_GPUCommandBuffer* cmd, SDL_GPUBuffer* prevInsta
         hideAll();
         giAll_ = true;
     } else {
+        // An endless window slid: patches are world geometry, so each keeps its slot under its
+        // key in the new window. Levels whose nodes the slide doesn't move by whole nodes (above
+        // a quarter window) and patches now outside go, and are made again where wanted.
+        if (int64_t dx, dz; terrain_->windowMoved(seenX_, seenZ_, dx, dz)) {
+            std::unordered_map<uint64_t, Patch> moved;
+            const int64_t sx = dx * int64_t(kTileQuads / kPatchQuads), sz = dz * int64_t(kTileQuads / kPatchQuads);
+            for (auto& [k, patch] : patches_) {
+                const uint32_t l = uint32_t(k >> 48);
+                const int64_t mask = (int64_t(1) << l) - 1;
+                const int64_t n = int64_t(terrain_->nodesPerSide(l));
+                const int64_t nx = int64_t(k & 0xffffff) - (sx >> l), nz = int64_t((k >> 24) & 0xffffff) - (sz >> l);
+                if (!(sx & mask) && !(sz & mask) && nx >= 0 && nz >= 0 && nx < n && nz < n) {
+                    moved.emplace(key(l, uint32_t(nx), uint32_t(nz)), patch);
+                    continue;
+                }
+                freeSlots_.push_back(patch.slot);
+                invalidations_.push_back(patch.sphere);
+                fpak::InstanceGpu row = {};
+                row.world[0][0] = row.world[1][1] = row.world[2][2] = 1.0f;
+                row.mesh = slots_.firstMesh + patch.slot;
+                row.flags = fpak::kInstanceHidden;
+                const uint32_t offset = (slots_.firstInstance + patch.slot) * uint32_t(sizeof(row));
+                for (uint32_t section : {uint32_t(fpak::Section::Instances), kPrevInstances}) {
+                    writes_.push_back({section, offset, uint32_t(sizeof(row)), uint32_t(staging_.size())});
+                    const uint8_t* b = reinterpret_cast<const uint8_t*>(&row);
+                    staging_.insert(staging_.end(), b, b + sizeof(row));
+                }
+            }
+            patches_.swap(moved);
+            selectedFrom_ = {1e30f, 1e30f, 1e30f};
+        }
         // Terrain edits since the last update: rewrite the patches over them.
         std::vector<TerrainChange> changed;
-        if (!terrain_->changesSince(terrainRevision_, changed))
+        if (!terrain_->changesSince(terrainRevision_, changed, true))
             rewriteAll_ = true;
         terrainRevision_ = terrain_->revision();
         // New layer colours: every patch's GI tint.
@@ -514,7 +561,38 @@ bool TerrainRenderer::update(SDL_GPUCommandBuffer* cmd, SDL_GPUBuffer* prevInsta
             }
             return kinds;
         };
+        struct Job {
+            uint64_t key;
+            uint8_t stitch;
+            Patch* patch;
+            bool invalidate;
+        };
+        std::vector<Job> jobs;
+        // New patches a frame: at most a budget, nearest first (a slide brings a strip of
+        // thousands at the window's far edge, which then fills in over a few frames). 768 a frame
+        // held the main thread 10 ms while walking into new ground; 256 keep it near 3.
+        constexpr size_t kFreshBudget = 256;
+        std::unordered_set<uint64_t> later;
+        {
+            std::vector<std::pair<float, uint64_t>> fresh;
+            for (const uint64_t k : leaves)
+                if (!patches_.count(k)) {
+                    const TerrainSettings& ts = terrain_->settings();
+                    const uint32_t l = uint32_t(k >> 48);
+                    const float span = float(kPatchQuads << l) * ts.spacing;
+                    const float cx = ts.originX + (float(k & 0xffffff) + 0.5f) * span - camera.position.x;
+                    const float cz = ts.originZ + (float((k >> 24) & 0xffffff) + 0.5f) * span - camera.position.z;
+                    fresh.push_back({cx * cx + cz * cz, k});
+                }
+            if (fresh.size() > kFreshBudget && !patches_.empty()) {  // (a first view: all at once)
+                std::nth_element(fresh.begin(), fresh.begin() + kFreshBudget, fresh.end());
+                for (size_t i = kFreshBudget; i < fresh.size(); ++i)
+                    later.insert(fresh[i].second);
+            }
+        }
         for (const uint64_t k : leaves) {
+            if (later.count(k))
+                continue;
             const uint8_t stitch = stitchOf(k, sel);
             auto it = patches_.find(k);
             const bool fresh = it == patches_.end();
@@ -530,15 +608,36 @@ bool TerrainRenderer::update(SDL_GPUCommandBuffer* cmd, SDL_GPUBuffer* prevInsta
                 invalidations_.push_back(it->second.sphere);
             }
             it->second.stitch = stitch;
-            it->second.sphere = writePatch(k, stitch, it->second.slot);
-            if (shape || rewriteAll_)
-                invalidations_.push_back(it->second.sphere);
+            jobs.push_back({k, stitch, &it->second, shape || rewriteAll_});
             ++rewritten;
+        }
+        // (Built on the job threads: a slide or a first view brings thousands at once.)
+        if (builds_.size() < jobs.size())
+            builds_.resize(jobs.size());
+        auto build = [&](uint32_t i) { buildPatch(jobs[i].key, jobs[i].stitch, jobs[i].patch->slot, builds_[i]); };
+        if (jobs.size() < 16) {
+            for (uint32_t i = 0; i < uint32_t(jobs.size()); ++i)
+                build(i);
+        } else {
+            enki::TaskSet task(uint32_t(jobs.size()), [&](enki::TaskSetPartition range, uint32_t) {
+                FX_ZONE_CAT("Terrain patches", Rendering);
+                for (uint32_t i = range.start; i < range.end; ++i)
+                    build(i);
+            });
+            task.m_MinRange = 8;
+            fx::jobs::scheduler().AddTaskSetToPipe(&task);
+            fx::jobs::scheduler().WaitforTask(&task);
+        }
+        for (size_t i = 0; i < jobs.size(); ++i) {
+            jobs[i].patch->sphere = emitPatch(builds_[i]);
+            if (jobs[i].invalidate)
+                invalidations_.push_back(jobs[i].patch->sphere);
         }
         patchItems_.clear();
         for (const auto& [k, p] : patches_)
             patchItems_.push_back({slots_.firstInstance + p.slot, slots_.firstCluster + p.slot, p.sphere});
-        selectedFrom_ = camera.position;
+        selectedFrom_ = later.empty() ? camera.position : float3{1e30f, 1e30f, 1e30f};  // (the rest next frame)
+        patchesLater_ = !later.empty();
         selectedPixels_ = pixels;
         selectedDetail_ = detailDistance;
         selectedHeight_ = displayHeight;
@@ -583,3 +682,5 @@ bool TerrainRenderer::update(SDL_GPUCommandBuffer* cmd, SDL_GPUBuffer* prevInsta
 }
 
 }  // namespace fx
+
+

@@ -12,6 +12,9 @@
 //             {"kind": "prefab", "prefab": "<.fprefab, relative to root>", "out": ..., "size": 256},
 //             {"kind": "scene", "out": "<path>.png", "size": 256,
 //              "pose": {"position": [x, y, z], "yaw": 0, "pitch": 0}}]}
+// A job with "background": "<path>.png" (an icon's) stands on no ground, and once it is captured
+// the same view is captured again without it into that file: the sky alone, from which a tool
+// cuts the asset out (the difference of the two is its coverage).
 // A mesh (or a model: its nodes, as cooked from a --library) stands on a grey ground at the
 // origin, seen from the front-right and a little above, framed to its bounds. A material is a
 // sphere drawn with it (cooked into the scene: with its textures; else its factors alone). A
@@ -47,6 +50,7 @@ struct PreviewJob {
     };
     std::vector<Part> parts;
     std::string out;
+    std::string background;  // an icon's: no ground, and the view captured again without it here
     uint32_t size = 256;
     bool hasPose = false;
     FlyCamera::Pose pose = {};
@@ -94,6 +98,8 @@ private:
     size_t next_ = 0;
     uint32_t framesPlaced_ = 0, failures_ = 0;
     bool capture_ = false;
+    bool behind_ = false;    // capturing the current job's background (its asset hidden)
+    bool hideNext_ = false;  // update() hides the asset first
 };
 
 }  // namespace fx

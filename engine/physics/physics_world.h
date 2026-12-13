@@ -11,9 +11,14 @@
 
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <unordered_map>
 #include <span>
 #include <vector>
+
+namespace enki {
+class TaskSet;
+}
 
 namespace fx {
 
@@ -248,6 +253,8 @@ public:
     // Terrain scatter collision (ScatterRenderer::takeCollision): static bodies per cell, with
     // their mesh's collider. Removed cells first, then added ones (replacing what a cell had).
     void syncScatter(const std::vector<ScatterCellBodies>& added, const std::vector<uint64_t>& removed);
+    // A contact side's scatter instance (a ground side with an id: a scatter body), false for none.
+    bool scatterBody(const ContactSide& side, ScatterBody& out) const;
 
     // The scene's entities with a PhysicsBody and / or a Collider (one alone: static), as bodies
     // while the game runs (the editor's Play): built from their components and transforms, they
@@ -380,6 +387,7 @@ private:
     bool entityBodiesBuilt_ = false;
     void writeEntityBodies(float alpha);  // dynamic bodies' poses into their entities (1: the last step's)
     std::vector<EntityBody> entityBodies_;
+    size_t staticTurn_ = 0;  // (stepBegin: where the static bodies' next slice starts)
     uint32_t liveGeneration_ = 0;  // ScenePak::liveGeneration() when entity bodies were last checked
     std::unordered_map<uint32_t, b3BodyId> cookedStatic_;  // cooked instance slot -> its static body
     std::vector<b3BodyId> setAside_;                       // cooked static bodies disabled meanwhile
@@ -393,15 +401,32 @@ private:
     uint64_t spawnCount_ = 0;
     std::vector<b3BodyId> staticBodies_;
     uint32_t staticShapes_ = 0;
+    // A tile's height field built on a job thread (a few milliseconds each): those due in the next
+    // frames start early, and a tile is still attached on the frame it would have been.
+    struct TileBuild {
+        std::vector<float> heights;
+        std::vector<uint8_t> cells;
+        b3HeightFieldDef def = {};
+        b3HeightFieldData* data = nullptr;  // made on the job thread
+        std::unique_ptr<enki::TaskSet> task;
+        b3HeightFieldData* take();  // waits for it
+        ~TileBuild();
+    };
     struct TerrainTile {
         b3BodyId body = {};
         b3HeightFieldData* data = nullptr;
         bool stale = false;  // the terrain changed under it
+        std::shared_ptr<TileBuild> build;  // its next height field, under way
     };
+    TileBuild& startTileBuild(uint32_t index);
     const Terrain* terrain_ = nullptr;
     std::vector<TerrainTile> terrainTiles_;  // tiles per side ^ 2
+    int64_t terrainSeenX_ = 0, terrainSeenZ_ = 0;  // the endless window the tiles were placed for
     const ScenePak* pak_ = nullptr;
     std::unordered_map<uint64_t, std::vector<b3BodyId>> scatterCells_;
+    // Scatter bodies' instances: a body's shape is the ground with id = 1 + its index here.
+    std::vector<ScatterBody> scatterBodies_;
+    std::vector<uint32_t> scatterFree_;
     uint64_t terrainRevision_ = 0;
     void dropTerrainTile(TerrainTile& t);
     uint64_t stepIndex_ = 0;

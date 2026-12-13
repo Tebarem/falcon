@@ -29,6 +29,7 @@
 | `--vt-pages N` | physical virtual-texture cache size in 136×136 pages (default 1024) |
 | `--test-lights N` | add N random point lights (many-light stress test) |
 | `--no-shadow-cache` | re-render every shadow page each frame (cache reference / worst case) |
+| `--gi-budget MS` | GPU time a frame for the probe GI's updates, learnt from what a probe costs (default 2; none in captures, test scripts and thumbnails unless given; 0: no cap). Above 0 the BVH's top level is also rebuilt on a job thread, the probes tracing the last one until it lands |
 | `--shadow-budget MS` | GPU time a frame for re-rendering moved lights' shadows (default 2, 0: no cap) |
 | `--moving-lights SPEED` | benchmark: the sun turns (30 degrees a second) and point and spot lights circle 1 m once a second, times SPEED |
 | `--no-reflections` | no reflection pass: specular sees the ambient |

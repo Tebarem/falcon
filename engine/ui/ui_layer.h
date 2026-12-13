@@ -70,6 +70,10 @@ struct UiStats {
     uint64_t frames = 0;        // page frames that changed the picture (submitted and published)
     double renderMs = 0.0;      // the last page update (UI thread): style, layout, display list and its GPU recording
     double renderMaxMs = 0.0;   // the slowest since the start
+    uint64_t updates = 0;       // page updates (changed or not) and their time in all, for averages
+    double updatesMs = 0.0;
+    double paintMs = 0.0, recordMs = 0.0;  // of the updates that changed the picture, in all: style, layout and display list; GPU recording
+    double fullRedraws = 0.0;               // of those, the ones that redrew the whole view
     uint64_t messagesIn = 0, messagesOut = 0;
 };
 
@@ -241,7 +245,9 @@ private:
     std::atomic<uint64_t> doneSeq_{0};  // queuedSeq_ as of the UI thread's last finished update
     std::condition_variable done_;      // doneSeq_ moved (with queueMutex_: a lockstep pump waits on it)
     std::atomic<uint64_t> frames_{0};
-    std::atomic<double> renderMs_{0.0}, renderMaxMs_{0.0};
+    std::atomic<double> renderMs_{0.0}, renderMaxMs_{0.0}, updatesMs_{0.0};
+    std::atomic<uint64_t> updates_{0};
+    std::atomic<double> paintMs_{0.0}, recordMs_{0.0}, fullRedraws_{0.0};
     std::atomic<uint64_t> messagesIn_{0}, messagesOut_{0};
 
     // ---- main thread
