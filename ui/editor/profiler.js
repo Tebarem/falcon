@@ -13,6 +13,10 @@ const Profiler = (() => {
   // editor.js helpers (block-scoped there, so handed over by Profiler.init).
   let $, el, send, store, isTextField, toggleMaximize;
   const MAX_FRAMES = 600;
+  // How many frames of a chart go into one path. The GPU tests every edge of a path at each pixel of
+  // the box around it: one path per colour over all 600 frames took it more than 10 ms, ten times a
+  // second, and the game's frames waited for that.
+  const PATH_FRAMES = 30;
   const LANE_LABEL = 112, ROW = 17, RULER = 18;
   // Category colors, Unity-like (index = engine profiler::Category).
   const CAT_COLORS = ['#7d7d7d', '#6bb04b', '#4a90d9', '#e08a3c', '#3cbfae', '#b06bd8', '#8a9bb0', '#cdb64e'];
@@ -418,10 +422,12 @@ const Profiler = (() => {
         // Stacked bars, one per frame: each colour's pieces gathered into one path and filled
         // once (a fill style set and a fill per bar piece made the charts the editor page's
         // slowest work: about 60 ms each time they were drawn, ten times a second).
-        const paths = new Map();  // colour -> its pieces, as [x, y, w, h] runs
+        const paths = new Map();  // colour -> its pieces, as [x, y, w, h] runs, per PATH_FRAMES frames
         const piece = (color, k, from, v) => {
-          let list = paths.get(color);
-          if (!list) paths.set(color, list = []);
+          let runs = paths.get(color);
+          if (!runs) paths.set(color, runs = []);
+          const run = Math.floor(k / PATH_FRAMES);
+          const list = runs[run] || (runs[run] = []);
           list.push(X(k), Y(from + v), Math.max(bw, 1), Y(from) - Y(from + v));
         };
         S.frames.forEach((f, k) => {
@@ -442,11 +448,14 @@ const Profiler = (() => {
             }
           }
         });
-        for (const [color, list] of paths) {
+        for (const [color, runs] of paths) {
           g.fillStyle = color;
-          g.beginPath();
-          for (let i = 0; i < list.length; i += 4) g.rect(list[i], list[i + 1], list[i + 2], list[i + 3]);
-          g.fill();
+          for (const list of runs) {
+            if (!list) continue;
+            g.beginPath();
+            for (let i = 0; i < list.length; i += 4) g.rect(list[i], list[i + 1], list[i + 2], list[i + 3]);
+            g.fill();
+          }
         }
         guides(g, w, h, top, Y, 'ms');
       } else {
@@ -465,6 +474,11 @@ const Profiler = (() => {
             if (!Number.isFinite(val)) { started = false; return; }
             const x = X(k) + bw / 2, y = h - 2 - val / top * (plotH - 3);
             if (started) g.lineTo(x, y); else { g.moveTo(x, y); started = true; }
+            if (k % PATH_FRAMES === PATH_FRAMES - 1) {  // (the next piece starts where this one ends)
+              g.stroke();
+              g.beginPath();
+              g.moveTo(x, y);
+            }
           });
           g.stroke();
         }

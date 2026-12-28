@@ -1,0 +1,12 @@
+{
+  "format": 1,
+  "name": "Floor",
+  "baseColor": [
+    0.16,
+    0.17,
+    0.19,
+    1
+  ],
+  "metallic": 0,
+  "roughness": 0.85
+}

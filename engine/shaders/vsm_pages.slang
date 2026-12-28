@@ -2,17 +2,18 @@
 //   cs_clear      reset request/dirty masks and counters
 //   (vsm_mark  depth buffer -> requested pages)
 //   cs_touch      requested pages that are still valid: mark used this frame
-//   cs_invalidate requested valid pages under a moved caster's swept sphere: re-render in place
+//   cs_invalidate requested valid pages under a moved caster's swept sphere: re-render in place (the static layer: stale)
 //   cs_free       physical pages not used this or last frame -> free list
 //   cs_alloc      requested pages without a valid physical page -> allocate (budgeted), mark dirty
+//   cs_stale      stale pages, in turns (budgeted with the new ones) -> dirty; until then they stay as they are
 //   cs_args       dispatch/draw args for clearing and culling
 //   cs_cull       per cluster and dirty level / local face mip: DAG cut at that texel size,
 //                 emit (cluster, page) records for every dirty page it overlaps
 //   cs_args2      expansion + draw args
-//   cs_expand     records -> index buffer (128-triangle slots), without the triangles that miss
+//   cs_expand     records -> index buffer (packed: room for 128 triangles each), without the triangles that miss
 //                 the record's page or every texel centre in it; those crossing the page's edge
 //                 go to a list of their own (discarded outside it per fragment, or clipped)
-//   cs_args3      draw args of the crossing lists
+//   cs_args3      draw args of the packed and crossing lists
 
 import scene_types;
 import culling;
@@ -77,20 +78,8 @@ void cs_clear(uint3 tid : SV_DispatchThreadID)
     }
     if (tid.x < kVsmCounterCount)
         state.Store(counterAddr(tid.x), 0);
-}
-
-[shader("compute")]
-[numthreads(64, 1, 1)]
-void cs_touch(uint3 tid : SV_DispatchThreadID)
-{
-    const uint e = tid.x;
-    if (e >= entries() || !requested(e))
-        return;
-    state.InterlockedAdd(counterAddr(kVsmRequested), 1);
-    if (e >= vsm.local.y)
-        state.InterlockedAdd(counterAddr(kVsmSlotRequested + (e - vsm.local.y) / (6 * kEntriesPerFace)), 1);
-    if (validHit(e))
-        state.Store((vsm.layout.y + (state.Load(e * 4) & 0xffff)) * 4, vsm.config.z);
+    if (tid.x < kPhysicalPages)
+        state.Store(pageFlagsAddr(vsm, tid.x), 0);
 }
 
 // Queue an allocated page for rendering: the moving casters only, over its static layer, or
@@ -98,11 +87,14 @@ void cs_touch(uint3 tid : SV_DispatchThreadID)
 void markDirty(uint e, bool whole)
 {
     const uint bit = 1u << (e & 31);
+    if (!whole && (state.Load((vsm.layout.w + (e >> 5)) * 4) & bit) != 0)
+        return;
     const uint level = e < vsm.local.y ? e / kEntriesPerLevel : 0;
     const uint face = e < vsm.local.y ? 0 : (e - vsm.local.y) / kEntriesPerFace;
     uint old;
     if (whole)
     {
+        state.Store(staleAddr(vsm, state.Load(e * 4) & 0xffff), 0);
         state.InterlockedOr((vsm.layout2.w + (e >> 5)) * 4, bit, old);
         if ((old & bit) == 0)
         {
@@ -124,9 +116,11 @@ void markDirty(uint e, bool whole)
     state.Store((vsm.layout2.z + d) * 4, state.Load(e * 4) & 0xffff);  // the clear and copy passes only need the physical page
 }
 
-// Queue a cached page for re-rendering in its current physical page (no allocation, no budget).
-// Cached pages not requested this frame are dropped instead: re-rendered when next requested.
-void invalidateEntry(uint e, bool whole)
+// A cached page something changed under. Moving casters alone: rendered again now, over its static
+// layer. Its static layer too (whole): stale, rendered again in its turn (cs_stale), or now if what
+// it shows can't be looked up any more (its light moved). Pages not requested this frame are
+// dropped instead: re-rendered when next requested.
+void invalidateEntry(uint e, bool whole, bool now = false)
 {
     if (!validHit(e))
         return;
@@ -135,7 +129,47 @@ void invalidateEntry(uint e, bool whole)
         state.Store((entries() + e) * 4, 0xffffffffu);  // tag mismatch: no longer a valid hit
         return;
     }
+    const uint phys = state.Load(e * 4) & 0xffff;
+    if (whole && !now)
+    {
+        state.Store(staleAddr(vsm, phys), 1);
+        return;
+    }
+    if (whole)
+        state.Store(pageFlagsAddr(vsm, phys), kPageNew);
     markDirty(e, whole);
+}
+
+// A page being rendered whose casters don't all fit: it keeps what it showed (nothing, if it is
+// new) and is stale.
+void failPage(uint e)
+{
+    state.InterlockedOr(counterAddr(kVsmOverflow), 1);
+    const uint st = state.Load(e * 4);
+    if ((st & kAllocated) == 0)
+        return;
+    const uint phys = st & 0xffff;
+    uint old;
+    state.InterlockedOr(pageFlagsAddr(vsm, phys), kPageFailed, old);
+    state.Store(staleAddr(vsm, phys), 1);
+    if ((old & kPageNew) != 0)
+        state.Store(e * 4, 0);
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void cs_touch(uint3 tid : SV_DispatchThreadID)
+{
+    const uint e = tid.x;
+    if (e >= entries())
+        return;
+    if (!requested(e))
+        return;
+    state.InterlockedAdd(counterAddr(kVsmRequested), 1);
+    if (e >= vsm.local.y)
+        state.InterlockedAdd(counterAddr(kVsmSlotRequested + (e - vsm.local.y) / (6 * kEntriesPerFace)), 1);
+    if (validHit(e))
+        state.Store((vsm.layout.y + (state.Load(e * 4) & 0xffff)) * 4, vsm.config.z);
 }
 
 // One thread per local page table entry: entries of the slots flagged in local.w (their light
@@ -149,7 +183,7 @@ void cs_invalidate_slots(uint3 tid : SV_DispatchThreadID)
         return;
     const uint e = vsm.local.y + tid.x;
     if (e < entries())
-        invalidateEntry(e, true);
+        invalidateEntry(e, true, true);
 }
 
 // One thread per (sphere, view): a sun clipmap level or a local light face (all its mips).
@@ -165,6 +199,8 @@ void cs_invalidate(uint3 tid : SV_DispatchThreadID)
     if (sphereIndex >= vsm.local.z)
         return;
     const float4 sphere = ro0.Load<float4>(sphereIndex * 16);
+    if (sphere.w == 0.0)
+        return;  // (posed on the GPU, and it stood still or casts no shadow)
     const float3 center = sphere.xyz;
     const float radius = abs(sphere.w);
     const bool whole = sphere.w >= 0.0 || !splitLayers();
@@ -288,8 +324,63 @@ void cs_alloc(uint3 tid : SV_DispatchThreadID)
     state.Store((vsm.layout.y + phys) * 4, vsm.config.z);
     state.Store(e * 4, kAllocated | phys);
     state.Store((entries() + e) * 4, entryTag(vsm, e));
+    state.Store(pageFlagsAddr(vsm, phys), kPageNew);
     markDirty(e, true);
 }
+
+// Stale pages are rendered again in turns, as many a frame as the new pages left of the budget (a
+// quarter of it at least). In physical page order from where the last frame stopped, so that none
+// waits while others go twice; ordered as cs_free's list, for the same reason.
+[shader("compute")]
+[numthreads(kFreeThreads, 1, 1)]
+void cs_stale(uint3 tid : SV_GroupThreadID)
+{
+    const uint t = tid.x;
+    const uint cursor = state.Load(staleCursorAddr(vsm));
+    uint mask = 0, count = 0;
+    for (uint i = 0; i < kFreePagesPerThread; ++i)
+    {
+        const uint p = (cursor + t * kFreePagesPerThread + i) % kPhysicalPages;
+        const uint e = state.Load((vsm.layout.x + p) * 4);
+        if (e == 0xffffffffu || !validHit(e) || (state.Load(e * 4) & 0xffff) != p || staticDirty(e))
+            continue;
+        if (vsm.lod.w == 0.0 && state.Load(staleAddr(vsm, p)) == 0)
+            continue;
+        if (!requested(e))
+        {
+            state.Store((entries() + e) * 4, 0xffffffffu);
+            continue;
+        }
+        state.Store(staleAddr(vsm, p), 1);
+        mask |= 1u << i;
+        ++count;
+    }
+    freePrefix[t] = count;
+    GroupMemoryBarrierWithGroupSync();
+    for (uint offset = 1; offset < kFreeThreads; offset <<= 1)
+    {
+        const uint add = t >= offset ? freePrefix[t - offset] : 0;
+        GroupMemoryBarrierWithGroupSync();
+        freePrefix[t] += add;
+        GroupMemoryBarrierWithGroupSync();
+    }
+    const uint budget = vsm.config.w;
+    const uint most = max(budget - min(state.Load(counterAddr(kVsmAllocs)), budget), max(budget / 4, 1));
+    uint turn = freePrefix[t] - count;
+    for (uint i = 0; i < kFreePagesPerThread; ++i)
+    {
+        if ((mask & (1u << i)) == 0)
+            continue;
+        const uint p = (cursor + t * kFreePagesPerThread + i) % kPhysicalPages;
+        if (turn < most)
+            markDirty(state.Load((vsm.layout.x + p) * 4), true);
+        else if (turn == most)
+            state.Store(staleCursorAddr(vsm), p);
+        ++turn;
+    }
+}
+
+static const uint kCullRow = 512;
 
 [shader("compute")]
 [numthreads(1, 1, 1)]
@@ -297,7 +388,9 @@ void cs_args(uint3 tid : SV_DispatchThreadID)
 {
     const uint dirtyPages = state.Load(counterAddr(kVsmDirty));
     rw1.Store4(kArgClear, uint4(6, dirtyPages, 0, 0));
-    rw1.Store3(kArgCull, uint3(dirtyPages > 0 ? vsm.config2.x : 0, 1, 1));
+    // In rows: a dispatch holds 65535 groups in one dimension, and a big scene has more chunks.
+    const uint chunks = dirtyPages > 0 ? vsm.config2.x : 0;
+    rw1.Store3(kArgCull, uint3(min(chunks, kCullRow), (chunks + kCullRow - 1) / kCullRow, 1));
 }
 
 // Static layer records fill the buffer from the front, moving casters' from the back (each kind
@@ -308,8 +401,7 @@ void emitRecord(uint instance, uint cluster, uint e, bool moving)
     state.InterlockedAdd(counterAddr(kVsmRecords), 1, n);
     if (n >= vsm.config2.y)
     {
-        state.Store(e * 4, 0);  // incomplete page: drop it so it is re-rendered later
-        state.InterlockedOr(counterAddr(kVsmOverflow), 1);
+        failPage(e);
         return;
     }
     uint slot;
@@ -382,12 +474,16 @@ void emitLocalRecords(uint instance, uint clusterIndex, ClusterGpu cl, float3 ce
 [numthreads(64, 1, 1)]
 void cs_cull(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
 {
-    const uint2 chunk = ro0.Load2(group.x * 8);  // (instance, first cluster): every instance, no frustum
+    const uint at = group.y * kCullRow + group.x;
+    if (at >= vsm.config2.x)
+        return;
+    const uint2 chunk = ro0.Load2(at * 8);  // (instance, which of its mesh's clusters is first): every instance, no frustum
     const InstanceGpu inst = loadInstance(scene, chunk.x);
-    if ((inst.flags & (kInstanceHidden | kInstanceNoShadow)) != 0)
+    if ((inst.flags & (kInstanceHidden | kInstanceNoShadow | kInstanceFarMover)) != 0)
         return;
     const MeshGpu mesh = loadMesh(scene, inst.mesh);
-    const uint clusterIndex = chunk.y + thread.x;
+    // (Of the mesh it has now: a pooled slot gets another one than it was cooked with.)
+    const uint clusterIndex = mesh.clusterOffset + chunk.y + thread.x;
     if (clusterIndex >= mesh.clusterOffset + mesh.clusterCount)
         return;
     const ClusterGpu cl = loadCluster(scene, clusterIndex);
@@ -457,12 +553,15 @@ float3 pageClip(float3 wp, uint e)
 }
 
 groupshared float3 expandClip[128];
+groupshared uint expandKept[4];  // which triangles are drawn from the records' own list
+groupshared uint expandAt;
 
 // Each record draws its cluster into one page. Most of a cluster spread over several pages lies
 // outside any one of them, and many of a detailed mesh's triangles fall between the texel centres
 // of a coarse page: neither writes a texel, but each cost the vertex work and triangle setup of
 // one that does (a played model's moving parts: about a million triangles a frame). Those are
-// left degenerate here. The tests keep a margin (a hundredth of a texel, past the raster's
+// left out here, and the others of all records packed together: the raster fetches each index
+// there is (a crowd of cubes, 12 triangles each in room for 128: ten times what it drew). The tests keep a margin (a hundredth of a texel, past the raster's
 // subpixel snapping), so what is drawn is exactly what it was.
 static const float kCullMargin = 0.01 / float(kVsmPageTexels);
 // The rest must stay inside its page. Clip distances do that, but clipping is slow: about 50k
@@ -485,15 +584,20 @@ void cs_expand(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
     const uint4 record = ro0.Load4(r * 16);
     const InstanceGpu inst = loadInstance(scene, record.x);
     const ClusterGpu cl = loadCluster(scene, record.y);
-    if (thread.x < clusterVertexCount(cl))
+    const uint st = state.Load(record.z * 4);  // (its page may not be rendered after all)
+    const bool drawn = (st & kAllocated) != 0 && (state.Load(pageFlagsAddr(vsm, st & 0xffff)) & kPageFailed) == 0;
+    if (drawn && thread.x < clusterVertexCount(cl))
     {
         const DecodedVertex v = loadInstanceVertex(scene, skin, inst, loadMesh(scene, inst.mesh), loadClusterVertex(scene, cl, thread.x));
         expandClip[thread.x] = pageClip(transformPoint(inst, v.position), record.z);
     }
+    if (thread.x < 4)
+        expandKept[thread.x] = 0;
     GroupMemoryBarrierWithGroupSync();
     const uint key = r << 7;
-    uint3 tri = uint3(key, key, key);
-    if (thread.x < clusterTriangleCount(cl))
+    const uint layer = group.x >= s ? 1 : 0;  // (moving casters': the second half of the lists)
+    uint3 tri = 0;
+    if (drawn && thread.x < clusterTriangleCount(cl))
     {
         const uint packed = loadClusterTriangle(scene, cl, thread.x);
         const uint3 local = uint3(packed & 0xff, (packed >> 8) & 0xff, (packed >> 16) & 0xff);
@@ -513,10 +617,13 @@ void cs_expand(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
                                 b.xy >= -kInsideMargin * b.z && b.xy <= b.z * (1.0 + kInsideMargin) &&
                                 c.xy >= -kInsideMargin * c.z && c.xy <= c.z * (1.0 + kInsideMargin));
         if (keep && inside)
+        {
             tri = key | local;
+            InterlockedOr(expandKept[thread.x >> 5], 1u << (thread.x & 31));
+        }
         else if (keep)
         {
-            const uint half = group.x >= s ? 1 : 0;  // moving casters' half
+            const uint half = layer;
             const float2 extent = max(max(a.xy / a.z, b.xy / b.z), c.xy / c.z) - min(min(a.xy / a.z, b.xy / b.z), c.xy / c.z);
             const bool small = a.z > 0.0 && b.z > 0.0 && c.z > 0.0 && all(extent <= kSmallCrossing);
             const uint h = kMaxCrossing / 2;
@@ -530,12 +637,27 @@ void cs_expand(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
             }
             else
             {
-                state.Store(record.z * 4, 0);  // incomplete page: drop it so it is re-rendered later
-                state.InterlockedOr(counterAddr(kVsmOverflow), 1);
+                failPage(record.z);
             }
         }
     }
-    rw1.Store3((r * kIndicesPerCluster + thread.x * 3) * 4, tri);
+    GroupMemoryBarrierWithGroupSync();
+    if (thread.x == 0)
+    {
+        const uint kept = countbits(expandKept[0]) + countbits(expandKept[1]) + countbits(expandKept[2]) + countbits(expandKept[3]);
+        uint at = 0;
+        if (kept != 0)
+            state.InterlockedAdd(counterAddr(kVsmInside + layer), kept, at);
+        expandAt = at;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    const uint word = thread.x >> 5, bit = 1u << (thread.x & 31);
+    if ((expandKept[word] & bit) == 0)
+        return;
+    uint slot = expandAt + countbits(expandKept[word] & (bit - 1u));
+    for (uint i = 0; i < word; ++i)
+        slot += countbits(expandKept[i]);
+    rw1.Store3(((layer == 0 ? 0 : (vsm.config2.y - d) * kIndicesPerCluster) + slot * 3) * 4, tri);
 }
 
 [shader("compute")]
@@ -543,6 +665,8 @@ void cs_expand(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
 void cs_args3(uint3 tid : SV_DispatchThreadID)
 {
     const uint h = kMaxCrossing / 2;
+    rw1.Store(kArgDraw, state.Load(counterAddr(kVsmInside)) * 3);
+    rw1.Store(kArgDrawMoving, state.Load(counterAddr(kVsmInside + 1)) * 3);
     for (uint half = 0; half < 2; ++half)
     {
         const uint small = min(state.Load(counterAddr(kVsmCrossingSmall + half)), h);

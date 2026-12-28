@@ -8,16 +8,16 @@ namespace fx::rt {
 void Aabb::grow(const float p[3])
 {
     for (int a = 0; a < 3; ++a) {
-        lo[a] = std::min(lo[a], p[a]);
-        hi[a] = std::max(hi[a], p[a]);
+        lo[a] = p[a] < lo[a] ? p[a] : lo[a];  // (by value: no branch, where std::min's references made one)
+        hi[a] = hi[a] < p[a] ? p[a] : hi[a];
     }
 }
 
 void Aabb::grow(const Aabb& b)
 {
     for (int a = 0; a < 3; ++a) {
-        lo[a] = std::min(lo[a], b.lo[a]);
-        hi[a] = std::max(hi[a], b.hi[a]);
+        lo[a] = b.lo[a] < lo[a] ? b.lo[a] : lo[a];
+        hi[a] = hi[a] < b.hi[a] ? b.hi[a] : hi[a];
     }
 }
 
@@ -295,6 +295,46 @@ void refitNodes(const Aabb* boxes, Bvh& bvh, const uint32_t* nodes, size_t count
         setBox(n.rightLo, n.rightHi, childBoxOf(boxes, bvh, n.right));
         raw += nodeCost(n, primitiveCost);
     }
+}
+
+void pieces(const Bvh& bvh, uint32_t most, RefitPieces& out)
+{
+    out.subtrees.clear();
+    out.above.clear();
+    const uint32_t n = uint32_t(bvh.nodes.size());
+    std::vector<uint32_t> size(n, 1);
+    for (uint32_t i = n; i-- > 0;)
+        for (const uint32_t c : {bvh.nodes[i].left, bvh.nodes[i].right})
+            if (!isLeaf(c))
+                size[i] += size[c];
+    for (uint32_t i = 0; i < n;) {
+        if (size[i] > most) {
+            out.above.push_back(i++);
+        } else {
+            out.subtrees.push_back({i, i + size[i]});
+            i += size[i];
+        }
+    }
+    std::reverse(out.above.begin(), out.above.end());
+}
+
+double refitRange(const Aabb* boxes, Bvh& bvh, uint32_t first, uint32_t end, uint32_t primitiveCost)
+{
+    double raw = 0.0;
+    for (uint32_t i = end; i-- > first;) {
+        BvhNodeGpu& n = bvh.nodes[i];
+        const Aabb l = childBoxOf(boxes, bvh, n.left), r = childBoxOf(boxes, bvh, n.right);
+        setBox(n.leftLo, n.leftHi, l);
+        setBox(n.rightLo, n.rightHi, r);
+        Aabb u = l;
+        u.grow(r);
+        raw += u.area();
+        if (isLeaf(n.left))
+            raw += double(l.area()) * leafCount(n.left) * primitiveCost;
+        if (isLeaf(n.right))
+            raw += double(r.area()) * leafCount(n.right) * primitiveCost;
+    }
+    return raw;
 }
 
 double sahRaw(const Bvh& bvh, uint32_t primitiveCost)

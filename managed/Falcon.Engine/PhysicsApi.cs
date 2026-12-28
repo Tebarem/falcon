@@ -35,6 +35,53 @@ public struct BodyInfo
     public bool Awake, Bullet;
 }
 
+/// <summary>(API v52) The physics world and what its steps cost (Physics.Stats; script_api.h FxPhysicsStats).</summary>
+[StructLayout(LayoutKind.Sequential)]
+public readonly struct PhysicsStats
+{
+    /// <summary>Spawned bodies, and the awake ones of all.</summary>
+    public readonly uint Bodies, Awake;
+    /// <summary>Contacts between awake bodies.</summary>
+    public readonly uint Contacts;
+    /// <summary>The last step's contacts on the GPU (0: it ran on the CPU).</summary>
+    public readonly uint GpuContacts;
+    /// <summary>Steps so far.</summary>
+    public readonly uint Steps;
+    /// <summary>The last step's milliseconds from start to end, its work on the GPU, and what of it the main thread did or
+    /// waited for: all of it, unless it ran in the background (as steps do with SetGpu).</summary>
+    public readonly float StepMs, GpuMs, MainMs;
+    /// <summary>All steps' milliseconds: the difference of two readings, over their steps', is a mean.</summary>
+    public readonly double TotalMs;
+}
+
+/// <summary>(API v53) A piece of something that broke (Physics.SpawnPieces): a box body, drawn as one of the
+/// scene's meshes with its origin at the box's centre.</summary>
+[StructLayout(LayoutKind.Sequential)]
+public struct Piece
+{
+    public Vector3 Position;
+    public Quaternion Rotation;
+    /// <summary>Its box's half extents.</summary>
+    public Vector3 Half;
+    public Vector3 Velocity, AngularVelocity;
+    private uint _mesh, _material;
+    private uint _tint;
+
+    public Piece() { Rotation = Quaternion.Identity; _mesh = ~0u; _tint = ~0u; }
+
+    /// <summary>The scene mesh drawn (Scene.FindMesh; at most 64 clusters, some 8000 triangles). Below 0: the box.</summary>
+    public int Mesh { readonly get => (int)_mesh; set => _mesh = (uint)value; }
+    /// <summary>What its mesh's colours are multiplied by.</summary>
+    public Vector3 Tint
+    {
+        set
+        {
+            Vector3 c = Vector3.Clamp(value, Vector3.Zero, Vector3.One) * 255f + new Vector3(0.5f);
+            _tint = (uint)c.X | (uint)c.Y << 8 | (uint)c.Z << 16 | 0xffu << 24;
+        }
+    }
+}
+
 /// <summary>What a query hits: Collider layers (everything without a Collider of its own is on
 /// layer 0), passing through one entity's shapes (yours).</summary>
 public struct QueryFilter
@@ -173,6 +220,53 @@ public readonly unsafe record struct Joint(ulong Handle)
 
 public static unsafe partial class Physics
 {
+    /// <summary>(API v52) The physics world now, and what its steps cost.</summary>
+    public static PhysicsStats Stats
+    {
+        get
+        {
+            PhysicsStats s;
+            Api.Native->physicsStats(Api.Ctx, &s);
+            return s;
+        }
+    }
+
+    /// <summary>(API v52) How many steps (ticks) a frame may run to catch up with the clock, at least 1: a game whose
+    /// steps can take longer than their 1/60 s sets a few, and slows down then instead of stopping between frames.
+    /// (A rollback session sets its own.)</summary>
+    public static void SetMaxSteps(int perFrame) => Api.Native->simMaxTicks(Api.Ctx, (uint)Math.Max(perFrame, 1));
+
+    /// <summary>(API v52) Runs the steps with at least this many awake contacts on the GPU (finding,
+    /// colliding and solving their contacts; -1: none). By itself it does so from 25000 on, about where the GPU starts
+    /// to win: smaller scenes are faster on the CPU. Its
+    /// results are not the same bit for bit from one GPU to another. False: no GPU does it here (Windows only), or
+    /// the session rolls back. Steps then run in the background of the frames: bodies' entities and events are a step
+    /// (1/60 s) later, and reading or changing a body or casting a ray from OnUpdate may wait for the step (in
+    /// OnFixedUpdate none runs). The first call takes a fraction of a second: make it in OnStart. The project's own number is in
+    /// project.falcon ("physics": {"gpuContacts": 25000}).</summary>
+    public static bool SetGpu(int contacts) => Api.Native->physicsGpu(Api.Ctx, contacts) != 0;
+
+    /// <summary>(API v53) Many bodies at once, each drawn as a mesh of the scene: a wall as the pieces it breaks into.
+    /// Some 0.3 us each on the calling thread; their bodies go into the world with the next step, on its thread. The
+    /// oldest spawned boxes make room when the project's "maxBodies" are out, and their entities stand for the new
+    /// ones then. <paramref name="entities"/>: theirs (empty: not wanted).</summary>
+    public static void SpawnPieces(ReadOnlySpan<Piece> pieces, Span<Entity> entities = default)
+    {
+        if (!entities.IsEmpty && entities.Length < pieces.Length)
+            throw new ArgumentException("fewer entities than pieces", nameof(entities));
+        fixed (Piece* p = pieces)
+        fixed (Entity* e = entities)
+            Api.Native->piecesSpawn(Api.Ctx, p, (uint)pieces.Length, (ulong*)e);
+    }
+
+    /// <summary>(API v53) Makes the entities of so many pieces beforehand (OnStart), or the first ones spawned cost ten
+    /// times as much. Returns how many there are.</summary>
+    public static int ReservePieces(int count) => (int)Api.Native->piecesReserve(Api.Ctx, (uint)Math.Max(count, 0));
+
+    /// <summary>(API v53) Throws the spawned bodies within <paramref name="radius"/> outwards with the next step: at up to
+    /// <paramref name="speed"/> m/s at the centre, less the farther off, each a little differently.</summary>
+    public static void Blast(Vector3 center, float radius, float speed) => Api.Native->blast(Api.Ctx, (float*)&center, radius, speed);
+
     // ---- bodies: a spawned one, or a scene entity's (PhysicsBody, Collider) while the game runs
 
     /// <summary>A body's state; false when the entity has none.</summary>
@@ -205,7 +299,12 @@ public static unsafe partial class Physics
         return Set(e, 1, s);
     }
 
-    public static Vector3 AngularVelocity(Entity e) => Body(e, out BodyInfo b) ? b.AngularVelocity : default;
+    public static Vector3 AngularVelocity(Entity e)
+    {
+        Vector3 v, turning;
+        Api.Native->bodyMotion(Api.Ctx, e.Id, (float*)&v, (float*)&turning);
+        return turning;
+    }
 
     public static bool SetAngularVelocity(Entity e, Vector3 velocity)
     {

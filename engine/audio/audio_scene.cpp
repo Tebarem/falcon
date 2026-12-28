@@ -15,6 +15,7 @@
 #include <TaskScheduler.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -41,7 +42,9 @@ constexpr uint32_t kMaxSources = 64;
 constexpr uint32_t kTerrainStep = 4;        // samples per audio quad (2 m at 0.5 m spacing)
 constexpr float kTerrainRadius = 256.0f;     // tiles within this of the listener
 constexpr uint32_t kResolveEvery = 15;       // frames between materials resolved again (moves: every frame)
-constexpr uint32_t kSyncSlice = 2048;        // mesh entities looked at again a frame, besides those changed
+constexpr uint32_t kSyncSlice = 2048;        // up to so many mesh entities are all looked at again every frame,
+constexpr uint64_t kSyncEveryNs = 30'000'000;  // between two looks at the entities of more than that
+constexpr uint32_t kSyncTurn = 512;          // of more so many a frame, besides those changed
 
 // Materials by value (quantized): a changed one shows as another key.
 struct MaterialKey {
@@ -175,13 +178,15 @@ struct AudioScene::Impl {
     Scene* ecs = nullptr;
     MaterialLibrary* materials = nullptr;
     const Terrain* terrain = nullptr;
-    std::unique_ptr<flecs::query<const MeshInstance, const WorldTransform, const AcousticSurface*>> meshes;
+    std::unique_ptr<flecs::query<const MeshInstance, const WorldTransform, const AcousticSurface*, const Collider*>> meshes;
     // Mesh entities taken out of the world (destroyed, disabled, the component removed) since the
     // last sync: their meshes are taken out of the scene.
     flecs::observer gone, goneDisabled;
+    std::array<flecs::observer, 3> changing;
     std::vector<flecs::entity_t> goneIds;
     uint64_t frame = 0;
     bool resolveAll = true;
+    uint64_t syncedNs = 0;  // when the entities were looked at last
     uint64_t sliceStart = 0, meshCount = 0;  // the round of looking at every mesh entity in turn
 
     std::unordered_map<uint32_t, Triangles> triangles;  // by mesh, in its own space (empty: no shape)
@@ -196,7 +201,9 @@ struct AudioScene::Impl {
         IPLScene sub = nullptr;  // instanced: its scene, mesh and instance
         IPLStaticMesh local = nullptr;
         IPLInstancedMesh instance = nullptr;
-        bool placed() const { return mesh || instance; }
+        bool merged = false;  // in a cell's mesh, with what stands about it
+        uint64_t cell = 0;
+        bool placed() const { return mesh || instance || merged; }
         uint32_t meshIndex = ~0u;
         MaterialKey key = {};
         AcousticParams material;
@@ -271,10 +278,40 @@ struct AudioScene::Impl {
         bool occlusion = true, transmission = true, reflections = false, pathing = false;
         float3 position = {};
         float out[4] = {1, 1, 1, 1};
+        bool echoed = false;  // had reflections or paths of its own (which it keeps: not for another sound)
         bool pathed = false;  // the last run found its paths (eq: what they let through)
         float path[3] = {0, 0, 0};
     };
     std::vector<Source> sources;
+    // Of finished sounds, for new ones, and some made ahead on a thread of their own: making one takes two
+    // milliseconds, and an explosion starts dozens of sounds in a frame. (Under snapshot.)
+    std::vector<IPLSource> spareSources;
+    static constexpr size_t kSpareSources = 12;
+    std::thread sourceThread;
+    std::condition_variable sourceWake;
+    bool sourceStop = false;
+    IPLSourceSettings sourceSettings() const
+    {
+        return {reflections ? IPLSimulationFlags(IPL_SIMULATIONFLAGS_DIRECT | IPL_SIMULATIONFLAGS_REFLECTIONS | IPL_SIMULATIONFLAGS_PATHING)
+                            : IPL_SIMULATIONFLAGS_DIRECT};
+    }
+    void sourceLoop()
+    {
+        std::unique_lock<std::mutex> lock(snapshot);
+        for (;;) {
+            sourceWake.wait(lock, [&] { return sourceStop || spareSources.size() < kSpareSources; });
+            if (sourceStop)
+                return;
+            lock.unlock();
+            IPLSourceSettings ss = sourceSettings();
+            IPLSource made = nullptr;
+            const bool ok = iplSourceCreate(simulator, &ss, &made) == IPL_STATUS_SUCCESS;
+            lock.lock();
+            if (!ok)
+                return;
+            spareSources.push_back(made);
+        }
+    }
     AudioSceneStats stats;
 
     const Triangles& trianglesOf(uint32_t mesh)
@@ -298,6 +335,27 @@ struct AudioScene::Impl {
         }
         return t;
     }
+    // The mesh an entity is heard as: its own, or for a detailed one with a box collider that box (a number from
+    // kBoxMesh on, one for each distinct box, whose triangles are in `triangles`): what stops a bullet stops
+    // sound.
+    static constexpr uint32_t kBoxMesh = 0x80000000u, kDetailed = 48;
+    uint32_t shapeOf(uint32_t mesh, const Collider* c)
+    {
+        if (!c || c->shape != 0 || (c->flags & 1u) || pak->liveSlots().ownsMesh(mesh) || trianglesOf(mesh).triangles.size() <= kDetailed)
+            return mesh;
+        std::array<float, 6> box;
+        std::memcpy(box.data(), c->center, 12);
+        std::memcpy(box.data() + 3, c->size, 12);
+        const auto [it, added] = boxes.try_emplace(box, kBoxMesh + uint32_t(boxes.size()));
+        if (added) {
+            Triangles& t = triangles[it->second];
+            cubeTriangles(t);
+            for (IPLVector3& v : t.vertices)
+                v = {box[0] + v.x * box[3], box[1] + v.y * box[4], box[2] + v.z * box[5]};
+        }
+        return it->second;
+    }
+    std::map<std::array<float, 6>, uint32_t> boxes;
     uint64_t meshHash(uint32_t mesh)
     {
         if (auto it = meshHashes.find(mesh); it != meshHashes.end())
@@ -312,9 +370,7 @@ struct AudioScene::Impl {
         return meshHashes[mesh] = h;
     }
 
-    // Meshes taken out of the scene are kept, not released, while it lives: with Embree, releasing
-    // one leaves meshes added later unseen by occlusion rays (Steam Audio 4.8.1). When many have
-    // piled up, the scene is built afresh and the old one released whole (compact()).
+    // Meshes taken out of the scene, released once a commit has let go of them.
     std::vector<IPLStaticMesh> retiredMeshes;
     struct RetiredInstance {
         IPLInstancedMesh instance;
@@ -322,12 +378,15 @@ struct AudioScene::Impl {
         IPLStaticMesh local;
     };
     std::vector<RetiredInstance> retiredInstances;
-    uint64_t retiredTriangles = 0;
     std::vector<flecs::entity_t> moved;  // instanced entities moved since the last commit
     void retire()  // (after a commit, under the simulation lock)
     {
-        if (retiredMeshes.size() + retiredInstances.size() > 256 || retiredTriangles > 1000000)
-            compact();
+        for (IPLStaticMesh& mesh : retiredMeshes)
+            iplStaticMeshRelease(&mesh);
+        retiredMeshes.clear();
+        for (RetiredInstance& r : retiredInstances)
+            release(r);
+        retiredInstances.clear();
     }
     static void release(RetiredInstance& r)
     {
@@ -336,61 +395,21 @@ struct AudioScene::Impl {
         iplStaticMeshRelease(&r.local);
         iplSceneRelease(&r.sub);
     }
-    void compact()
+    // A new, empty scene in the old one's place, which goes with what was retired from it (all of it was).
+    void renew()
     {
         IPLSceneSettings ss = sceneSettings();
         IPLScene fresh = nullptr;
         if (iplSceneCreate(context, &ss, &fresh) != IPL_STATUS_SUCCESS)
             return;
         IPLScene old = scene;
-        std::vector<IPLStaticMesh> oldMeshes;
-        oldMeshes.swap(retiredMeshes);
-        std::vector<RetiredInstance> oldInstances;
-        oldInstances.swap(retiredInstances);
-        std::vector<IPLInstancedMesh> oldInstanced;
         scene = fresh;
-        const auto again = [&](Placed& p) {
-            if (p.instance) {  // (its own scene kept: instanced again in the new one)
-                oldInstanced.push_back(p.instance);
-                p.instance = nullptr;
-                if (!instance(p)) {
-                    retiredInstances.push_back({nullptr, p.sub, p.local});
-                    p.sub = nullptr;
-                    p.local = nullptr;
-                    p.triangles = 0;
-                }
-                return;
-            }
-            if (p.mesh)
-                oldMeshes.push_back(p.mesh);
-            p.mesh = nullptr;
-            p.triangles = 0;
-            place(p, p.meshIndex, p.material, p.rows);
-        };
-        for (auto& [id, p] : entities)
-            again(p);
-        for (auto& [cell, list] : scatter)
-            for (Placed& p : list)
-                again(p);
-        for (Tile& t : tiles)  // (built again over the next frames)
-            if (t.mesh) {
-                oldMeshes.push_back(t.mesh);
-                t.mesh = nullptr;
-                t.triangles = 0;
-                t.stale = true;
-            }
-        moved.clear();  // (instanced where they are now)
+        moved.clear();
         iplSceneCommit(scene);
         iplSimulatorSetScene(simulator, scene);
         iplSimulatorCommit(simulator);
-        for (IPLInstancedMesh& mesh : oldInstanced)
-            iplInstancedMeshRelease(&mesh);
-        for (RetiredInstance& r : oldInstances)
-            release(r);
-        for (IPLStaticMesh& mesh : oldMeshes)
-            iplStaticMeshRelease(&mesh);
+        retire();
         iplSceneRelease(&old);
-        retiredTriangles = 0;
         sceneDirty = simulatorDirty = false;
     }
     // Its world bounds at `rows`, and (world: not null) its vertices there.
@@ -418,6 +437,114 @@ struct AudioScene::Impl {
                 m.elements[r][c] = rows[r * 4 + c];
         m.elements[3][3] = 1.0f;
         return m;
+    }
+    // A big scene's static entities are merged by where they stand, one mesh for each cell of kCell metres: a ray
+    // is tested against every mesh of a scene, and taking one out costs a search through them all. With 21,000 walls
+    // a run took 0.3 s, and a building coming down 15 ms a frame. A cell that changes is built again, kCellsAFrame
+    // of them a frame (what stands where it did is heard as it was a few frames longer).
+    static constexpr float kCell = 16.0f;
+    static constexpr size_t kCellsAFrame = 3;
+    struct Cell {
+        IPLStaticMesh mesh = nullptr;
+        std::vector<flecs::entity_t> members;
+        bool dirty = false;
+    };
+    std::unordered_map<uint64_t, Cell> cells;
+    std::vector<uint64_t> dirtyCells;
+    bool merging = false, buildAll = false;
+    static uint64_t cellOf(const Placed& p)
+    {
+        const auto axis = [](float lo, float hi) { return uint64_t(int64_t(std::floor((lo + hi) * 0.5f / kCell))) & 0x1fffff; };
+        return axis(p.lo.x, p.hi.x) << 42 | axis(p.lo.y, p.hi.y) << 21 | axis(p.lo.z, p.hi.z);
+    }
+    void touch(uint64_t key, Cell& c)
+    {
+        if (!c.dirty)
+            dirtyCells.push_back(key);
+        c.dirty = true;
+    }
+    void merge(flecs::entity_t id, Placed& p, uint32_t mesh, const AcousticParams& material, const float rows[12])
+    {
+        p.meshIndex = mesh;
+        p.key = keyOf(material);
+        p.material = material;
+        std::memcpy(p.rows, rows, sizeof(p.rows));
+        const Triangles& t = trianglesOf(mesh);
+        if (t.triangles.empty())
+            return;  // (no shape: sound passes)
+        bounds(p, t, rows, nullptr);
+        p.triangles = uint32_t(t.triangles.size());
+        p.merged = true;
+        p.cell = cellOf(p);
+        Cell& c = cells[p.cell];
+        c.members.push_back(id);
+        touch(p.cell, c);
+    }
+    void leaveCell(flecs::entity_t id, Placed& p)
+    {
+        Cell& c = cells[p.cell];
+        if (const auto it = std::find(c.members.begin(), c.members.end(), id); it != c.members.end()) {
+            *it = c.members.back();
+            c.members.pop_back();
+        }
+        touch(p.cell, c);
+        p.merged = false;
+        p.triangles = 0;
+    }
+    void buildCells()
+    {
+        const size_t n = buildAll ? dirtyCells.size() : std::min(dirtyCells.size(), kCellsAFrame);
+        buildAll = false;
+        for (size_t k = 0; k < n; ++k) {
+            const uint64_t key = dirtyCells[k];
+            Cell& c = cells[key];
+            c.dirty = false;
+            std::vector<IPLVector3> vertices;
+            std::vector<IPLTriangle> faces;
+            std::vector<IPLMaterial> materials;
+            std::vector<MaterialKey> keys;
+            std::vector<IPLint32> indices;
+            for (const flecs::entity_t id : c.members) {
+                const Placed& p = entities.find(id)->second;
+                const Triangles& t = trianglesOf(p.meshIndex);
+                size_t m = std::find(keys.begin(), keys.end(), p.key) - keys.begin();
+                if (m == keys.size()) {
+                    keys.push_back(p.key);
+                    materials.push_back(iplMaterial(p.material));
+                }
+                const IPLint32 base = IPLint32(vertices.size());
+                const float* r = p.rows;
+                for (const IPLVector3& v : t.vertices)
+                    vertices.push_back({r[0] * v.x + r[1] * v.y + r[2] * v.z + r[3], r[4] * v.x + r[5] * v.y + r[6] * v.z + r[7],
+                                        r[8] * v.x + r[9] * v.y + r[10] * v.z + r[11]});
+                for (const IPLTriangle& f : t.triangles)
+                    faces.push_back({{f.indices[0] + base, f.indices[1] + base, f.indices[2] + base}});
+                indices.resize(faces.size(), IPLint32(m));
+            }
+            if (c.mesh) {
+                iplStaticMeshRemove(c.mesh, scene);
+                retiredMeshes.push_back(c.mesh);
+                c.mesh = nullptr;
+            }
+            sceneDirty = true;
+            if (faces.empty()) {
+                cells.erase(key);
+                continue;
+            }
+            IPLStaticMeshSettings ms{};
+            ms.numVertices = IPLint32(vertices.size());
+            ms.numTriangles = IPLint32(faces.size());
+            ms.numMaterials = IPLint32(materials.size());
+            ms.vertices = vertices.data();
+            ms.triangles = faces.data();
+            ms.materialIndices = indices.data();
+            ms.materials = materials.data();
+            if (iplStaticMeshCreate(scene, &ms, &c.mesh) == IPL_STATUS_SUCCESS)
+                iplStaticMeshAdd(c.mesh, scene);
+            else
+                c.mesh = nullptr;
+        }
+        dirtyCells.erase(dirtyCells.begin(), dirtyCells.begin() + ptrdiff_t(n));
     }
     // instanced: in a scene of its own (its triangles as they are), placed by `rows`.
     bool place(Placed& p, uint32_t mesh, const AcousticParams& material, const float rows[12], bool instanced = false)
@@ -492,15 +619,23 @@ struct AudioScene::Impl {
             bounds(p, trianglesOf(p.meshIndex), rows, nullptr);
             moved.push_back(id);
             sceneDirty = true;
-        } else if (p.mesh) {
+        } else if (p.mesh || p.merged) {
             const AcousticParams material = p.material;
-            unplace(p);
+            unplace(id, p);
             place(p, p.meshIndex, material, rows, true);
         } else {
             std::memcpy(p.rows, rows, sizeof(p.rows));  // (no shape)
         }
     }
-    void unplace(Placed& p)
+    void unplace(flecs::entity_t id, Placed& p)
+    {
+        if (p.merged) {
+            leaveCell(id, p);
+            return;
+        }
+        unplace(p);
+    }
+    void unplace(Placed& p)  // (not merged)
     {
         if (p.instance) {
             iplInstancedMeshRemove(p.instance, scene);
@@ -515,7 +650,6 @@ struct AudioScene::Impl {
         } else {
             return;
         }
-        retiredTriangles += p.triangles;
         p.triangles = 0;
         sceneDirty = true;
     }
@@ -548,12 +682,16 @@ struct AudioScene::Impl {
         if (goneDisabled)
             goneDisabled.destruct();
         gone = goneDisabled = flecs::observer();
+        for (flecs::observer& o : changing)
+            if (o)
+                o.destruct();
+        changing.fill(flecs::observer());
         goneIds.clear();
         sliceStart = meshCount = 0;
     }
 
     // Mesh entities are looked at when their table changed (moved, added, a component set or
-    // added or removed), and kSyncSlice of the others a frame in turn, so a big scene costs what
+    // added or removed), and kSyncTurn of the others a frame in turn, so a big scene costs what
     // changed rather than its size. What the pak's instance row holds (hidden, its material) is no
     // ECS change: it is seen when the entity's turn comes (every frame in a scene of up to
     // kSyncSlice, as is everything).
@@ -565,9 +703,10 @@ struct AudioScene::Impl {
         for (flecs::entity_t id : goneIds)
             if (auto it = entities.find(id); it != entities.end()) {
                 const flecs::entity e(ecs->world(), id);
-                if (e.is_alive() && e.enabled() && e.has<MeshInstance>() && e.has<WorldTransform>())
+                const bool moving = e.is_alive() && (e.has<RigidBody>() || e.has<PhysicsBody>());
+                if (e.is_alive() && e.enabled() && e.has<MeshInstance>() && e.has<WorldTransform>() && (!moving || e.has<AcousticSurface>()))
                     continue;  // (back already: its table is looked at)
-                unplace(it->second);
+                unplace(it->first, it->second);
                 entities.erase(it);
                 ++geometryRevision;
             }
@@ -587,11 +726,13 @@ struct AudioScene::Impl {
                     ++it;
                 }
         }
-        // This frame's turn: [start, start + kSyncSlice) of last frame's count, wrapping round. Its
+        if (resolveAll && !meshCount)
+            merging = uint64_t(meshes->count()) > kSyncSlice, buildAll = true;
+        // This frame's turn: [start, start + kSyncTurn) of last frame's count, wrapping round. Its
         // materials are resolved again (in a small scene, where the turn is everything, every
         // kResolveEvery frames).
         const bool whole = meshCount <= kSyncSlice;
-        const uint64_t start = whole ? 0 : sliceStart % meshCount, end = start + kSyncSlice;
+        const uint64_t start = whole ? 0 : sliceStart % meshCount, end = start + kSyncTurn;
         const auto inTurn = [&](uint64_t k) { return whole || (k >= start && k < end) || (end > meshCount && k < end - meshCount); };
         const bool resolveTurn = !whole || frame % kResolveEvery == 0;
         const bool resolveEvery = resolveAll;
@@ -600,8 +741,15 @@ struct AudioScene::Impl {
         meshes->run([&](flecs::iter& it) {
             while (it.next()) {
                 const uint64_t first = index, n = it.count();
+                const bool moving = it.table().has<RigidBody>() || it.table().has<PhysicsBody>();
+                if (moving && !it.is_set(2)) {  // (never placed; `changing` took out those that were before)
+                    it.skip();
+                    continue;
+                }
                 index += n;
-                const bool changed = it.changed();
+                // (A large table is looked at in turn, whatever of it changed: a wall falling does not have the
+                // whole city looked at.)
+                const bool changed = it.changed() && n <= kSyncSlice;
                 const bool turn = whole || inTurn(first) || inTurn(first + n - 1) || (first < start && first + n > start);
                 if (!all && !changed && !turn) {
                     it.skip();
@@ -610,23 +758,24 @@ struct AudioScene::Impl {
                 const auto mi = it.field<const MeshInstance>(0);
                 const auto w = it.field<const WorldTransform>(1);
                 const AcousticSurface* a = it.is_set(2) ? &it.field<const AcousticSurface>(2)[0] : nullptr;
-                const bool moving = it.table().has<RigidBody>() || it.table().has<PhysicsBody>();
+                const Collider* c = it.is_set(3) ? &it.field<const Collider>(3)[0] : nullptr;
                 for (auto i : it) {
                     const bool mine = inTurn(first + i);
                     if (all || changed || mine)
-                        syncEntity(it.entity(i), mi[i], w[i], a ? &a[i] : nullptr, moving, resolveEvery || (mine && resolveTurn));
+                        syncEntity(it.entity(i), mi[i], w[i], a ? &a[i] : nullptr, c ? &c[i] : nullptr, moving, resolveEvery || (mine && resolveTurn));
                 }
             }
         });
         meshCount = index;
         sliceStart = whole ? 0 : end;
+        buildCells();
     }
-    void syncEntity(flecs::entity e, const MeshInstance& mi, const WorldTransform& w, const AcousticSurface* a, bool moving, bool resolve)
+    void syncEntity(flecs::entity e, const MeshInstance& mi, const WorldTransform& w, const AcousticSurface* a, const Collider* c, bool moving, bool resolve)
     {
         const bool hidden = mi.gpuSlot < pak->instances().size() && (pak->instances()[mi.gpuSlot].flags & fpak::kInstanceHidden);
         if (hidden || (a && (a->flags & 1u)) || (moving && !(a && (a->flags & 4u)))) {
             if (auto it = entities.find(e.id()); it != entities.end()) {
-                unplace(it->second);
+                unplace(it->first, it->second);
                 entities.erase(it);
                 ++geometryRevision;
             }
@@ -635,7 +784,8 @@ struct AudioScene::Impl {
         auto [it, added] = entities.try_emplace(e.id());
         Placed& p = it->second;
         const uint32_t live = pak->liveRevision(mi.mesh);  // (0: not a live mesh)
-        const bool changed = added || p.meshIndex != mi.mesh || p.moving != moving || p.liveRevision != live;
+        const uint32_t mesh = shapeOf(mi.mesh, c);
+        const bool changed = added || p.meshIndex != mesh || p.moving != moving || p.liveRevision != live;
         const bool moves = !changed && std::memcmp(p.rows, w.rows, sizeof(p.rows)) != 0;
         if (!changed && !resolve) {
             if (moves) {
@@ -653,8 +803,11 @@ struct AudioScene::Impl {
             return;
         }
         const bool instanced = !added && (p.instance || moves);  // (one that has moved stays instanced)
-        unplace(p);
-        place(p, mi.mesh, material, w.rows, instanced);
+        unplace(e.id(), p);
+        if (merging && !instanced && !moving)
+            merge(e.id(), p, mesh, material, w.rows);
+        else
+            place(p, mesh, material, w.rows, instanced);
         p.moving = moving;
         p.liveRevision = live;
         if (pak->liveSlots().ownsMesh(mi.mesh))
@@ -712,7 +865,6 @@ struct AudioScene::Impl {
             return;
         iplStaticMeshRemove(t.mesh, scene);
         retiredMeshes.push_back(t.mesh);
-        retiredTriangles += t.triangles;
         t.mesh = nullptr;
         t.triangles = 0;
         sceneDirty = true;
@@ -1032,6 +1184,14 @@ struct AudioScene::Impl {
             directBusy = false;
             directItems.clear();
         }
+        if (sourceThread.joinable()) {
+            {
+                std::lock_guard<std::mutex> lock(snapshot);
+                sourceStop = true;
+            }
+            sourceWake.notify_all();
+            sourceThread.join();
+        }
         if (!thread.joinable())
             return;
         {
@@ -1045,8 +1205,16 @@ struct AudioScene::Impl {
     void clearGeometry()
     {
         for (auto& [id, p] : entities)
-            unplace(p);
+            if (!p.merged)
+                unplace(p);
         entities.clear();
+        for (auto& [key, c] : cells)
+            if (c.mesh) {
+                iplStaticMeshRemove(c.mesh, scene);
+                retiredMeshes.push_back(c.mesh);
+            }
+        cells.clear();
+        dirtyCells.clear();
         for (auto& [cell, list] : scatter)
             for (Placed& p : list)
                 unplace(p);
@@ -1057,7 +1225,8 @@ struct AudioScene::Impl {
         tiles.clear();
         layersJson.clear();
         triangles.clear();
-        compact();  // (no simulation runs: under the lock, or the thread stopped): an empty scene, the rest released
+        boxes.clear();
+        renew();  // (no simulation runs: under the lock, or the thread stopped): an empty scene, the rest released
     }
 };
 
@@ -1119,6 +1288,9 @@ bool AudioScene::init(SteamAudio& steam, MaterialResolver resolver, bool reflect
     iplSimulatorCommit(m.simulator);
     m.directStop = m.directBusy = false;
     m.directThread = std::thread([&m] { m.directLoop(); });
+    m.sourceStop = false;
+    if (!m.synchronous)  // (fixed-time runs make them as they go: the same every time)
+        m.sourceThread = std::thread([&m] { m.sourceLoop(); });
     if (m.reflections && !m.synchronous) {
         m.stop = false;
         m.thread = std::thread([&m] { m.reflectionsLoop(); });
@@ -1143,6 +1315,9 @@ void AudioScene::shutdown()
             iplSourceRelease(&s.source);
         }
     m.sources.clear();
+    for (IPLSource& s : m.spareSources)
+        iplSourceRelease(&s);
+    m.spareSources.clear();
     if (m.listener) {
         iplSourceRemove(m.listener, m.simulator);
         iplSourceRelease(&m.listener);
@@ -1181,8 +1356,8 @@ void AudioScene::attach(ScenePak* pak, Scene* scene, MaterialLibrary* materials,
     m.meshes.reset();
     m.forget();
     if (pak && scene) {
-        m.meshes = std::make_unique<flecs::query<const MeshInstance, const WorldTransform, const AcousticSurface*>>(
-            scene->world().query_builder<const MeshInstance, const WorldTransform, const AcousticSurface*>().cached().detect_changes().build());
+        m.meshes = std::make_unique<flecs::query<const MeshInstance, const WorldTransform, const AcousticSurface*, const Collider*>>(
+            scene->world().query_builder<const MeshInstance, const WorldTransform, const AcousticSurface*, const Collider*>().cached().detect_changes().build());
         Impl* impl = impl_.get();
         m.gone = scene->world().observer().with<MeshInstance>().event(flecs::OnRemove).each([impl](flecs::entity e) {
             impl->goneIds.push_back(e.id());
@@ -1191,6 +1366,15 @@ void AudioScene::attach(ScenePak* pak, Scene* scene, MaterialLibrary* materials,
         m.goneDisabled = scene->world().observer().with(flecs::Disabled).with<MeshInstance>().event(flecs::OnAdd).each([impl](flecs::entity e) {
             impl->goneIds.push_back(e.id());
         });
+        // (One that begins to move, or loses the surface that had it placed though it does: syncEntities passes
+        // such by without a look.)
+        const auto look = [impl](flecs::entity e) {
+            if (impl->entities.count(e.id()))
+                impl->goneIds.push_back(e.id());
+        };
+        m.changing = std::array<flecs::observer, 3>{scene->world().observer().with<RigidBody>().event(flecs::OnAdd).each(look),
+                      scene->world().observer().with<PhysicsBody>().event(flecs::OnAdd).each(look),
+                      scene->world().observer().with<AcousticSurface>().event(flecs::OnRemove).each(look)};
     }
     m.resolveAll = true;
 }
@@ -1224,7 +1408,7 @@ void AudioScene::materialsChanged()
     impl_->layersJson.clear();  // (terrain tiles too)
 }
 
-void AudioScene::update(float3 focus, const ListenerPose& listener)
+void AudioScene::update(float3 focus, const ListenerPose& listener, bool busy)
 {
     Impl& m = *impl_;
     if (!m.scene)
@@ -1232,9 +1416,12 @@ void AudioScene::update(float3 focus, const ListenerPose& listener)
     FX_ZONE_CAT("AudioScene::update", Other);
     const uint64_t t0 = SDL_GetTicksNS();
     if (m.pak) {
-        {
+        // (A big scene's some thirty times a second: nobody hears a wall that is gone a frame earlier.)
+        const uint64_t since = t0 - m.syncedNs;
+        if (m.synchronous || m.resolveAll || m.meshCount <= kSyncSlice || since >= (busy ? 2 : 1) * kSyncEveryNs) {
             FX_ZONE_CAT("AudioScene sync entities", Other);
             m.syncEntities();
+            m.syncedNs = t0;
         }
         FX_ZONE_CAT("AudioScene sync terrain", Other);
         m.syncTerrain(focus);
@@ -1266,7 +1453,10 @@ void AudioScene::update(float3 focus, const ListenerPose& listener)
                     if (s.removing) {
                         if (s.added)
                             iplSourceRemove(s.source, m.simulator);
-                        iplSourceRelease(&s.source);
+                        if (s.echoed)
+                            iplSourceRelease(&s.source);
+                        else
+                            m.spareSources.push_back(s.source);
                         s = {};
                         m.simulatorDirty = true;
                     } else if (!s.added) {
@@ -1334,7 +1524,7 @@ void AudioScene::update(float3 focus, const ListenerPose& listener)
         m.stats.reflecting += s.used && s.reflections ? 1u : 0u;
 }
 
-uint32_t AudioScene::addSource()
+uint32_t AudioScene::addSource(bool brief)
 {
     Impl& m = *impl_;
     if (!m.simulator)
@@ -1343,14 +1533,18 @@ uint32_t AudioScene::addSource()
         Impl::Source& s = m.sources[i];
         if (s.used)
             continue;
-        IPLSourceSettings ss{m.reflections ? IPLSimulationFlags(IPL_SIMULATIONFLAGS_DIRECT | IPL_SIMULATIONFLAGS_REFLECTIONS |
-                                                                IPL_SIMULATIONFLAGS_PATHING)
-                                           : IPL_SIMULATIONFLAGS_DIRECT};
-        if (iplSourceCreate(m.simulator, &ss, &s.source) != IPL_STATUS_SUCCESS)
-            return 0;
         std::lock_guard<std::mutex> lock(m.snapshot);
+        if (!m.spareSources.empty()) {
+            s.source = m.spareSources.back();
+            m.spareSources.pop_back();
+            m.sourceWake.notify_one();
+        } else if (brief && m.sourceThread.joinable()) {
+            return 0;  // (more at once than were made ahead)
+        } else if (IPLSourceSettings ss = m.sourceSettings(); iplSourceCreate(m.simulator, &ss, &s.source) != IPL_STATUS_SUCCESS) {
+            return 0;
+        }
         s.used = true;  // (added to the simulator between reflection runs)
-        s.added = s.removing = s.reflections = s.pathing = s.pathed = false;
+        s.added = s.removing = s.reflections = s.pathing = s.echoed = s.pathed = false;
         s.out[0] = s.out[1] = s.out[2] = s.out[3] = 1.0f;
         return i + 1;
     }
@@ -1379,6 +1573,7 @@ void AudioScene::setSource(uint32_t source, float3 position, bool occlusion, boo
     s.transmission = transmission;
     s.reflections = reflections && !s.removing;
     s.pathing = pathing && !s.removing;
+    s.echoed = s.echoed || s.reflections || s.pathing;
 }
 
 void* AudioScene::sourceHandle(uint32_t source) const
@@ -1635,7 +1830,7 @@ void AudioScene::attach(ScenePak*, Scene*, MaterialLibrary*, const Terrain*) {}
 void AudioScene::syncScatter(const std::vector<ScatterCellBodies>&, const std::vector<uint64_t>&) {}
 void AudioScene::materialsChanged() {}
 void AudioScene::update(float3, const ListenerPose&) {}
-uint32_t AudioScene::addSource() { return 0; }
+uint32_t AudioScene::addSource(bool) { return 0; }
 void AudioScene::removeSource(uint32_t) {}
 void AudioScene::setSource(uint32_t, float3, bool, bool, bool, bool) {}
 bool AudioScene::direct(uint32_t, float&, float*) const { return false; }

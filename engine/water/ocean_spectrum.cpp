@@ -50,6 +50,7 @@ float jonswap(float w, float wp, float alpha)
 
 void OceanSpectrum::build(const WaterMaterial& m, uint32_t size, uint32_t seed)
 {
+    phasesAt = -1.0f;
     n = size;
     choppiness = m.choppiness;
     const float wind = std::max(m.windSpeed, 0.5f);
@@ -118,15 +119,33 @@ void OceanSpectrum::build(const WaterMaterial& m, uint32_t size, uint32_t seed)
     ++revision;
 }
 
+namespace {
+
+// h(k, t) = h0 e^(i w t) + conj(h0(-k)) e^(-i w t)
+OceanSpectrum::Phase phaseOf(const OceanSpectrum::Wave& w, float t)
+{
+    const float ct = dmath::cos(w.omega * t), st = dmath::sin(w.omega * t);
+    return {w.h0r * ct - w.h0i * st + w.h0mr * ct + w.h0mi * st, w.h0r * st + w.h0i * ct - w.h0mr * st + w.h0mi * ct};
+}
+
+}  // namespace
+
+void OceanSpectrum::setTime(float t)
+{
+    phases.resize(cpuWaves.size());
+    for (size_t i = 0; i < cpuWaves.size(); ++i)
+        phases[i] = phaseOf(cpuWaves[i], t);
+    phasesAt = t;
+}
+
 void OceanSpectrum::sample(float x, float z, float t, float& height, float3& normal) const
 {
+    const bool prepared = phasesAt == t && phases.size() == cpuWaves.size();
     auto evaluate = [&](float sx, float sz, float& dx, float& h, float& dz, float& hx, float& hz) {
         dx = h = dz = hx = hz = 0.0f;
-        for (const Wave& w : cpuWaves) {
-            const float ct = dmath::cos(w.omega * t), st = dmath::sin(w.omega * t);
-            // h(k, t) = h0 e^(i w t) + conj(h0(-k)) e^(-i w t)
-            const float hr = w.h0r * ct - w.h0i * st + w.h0mr * ct + w.h0mi * st;
-            const float hi = w.h0r * st + w.h0i * ct - w.h0mr * st + w.h0mi * ct;
+        for (size_t i = 0; i < cpuWaves.size(); ++i) {
+            const Wave& w = cpuWaves[i];
+            const auto [hr, hi] = prepared ? phases[i] : phaseOf(w, t);
             const float ph = w.kx * sx + w.kz * sz;
             const float cp = dmath::cos(ph), sp = dmath::sin(ph);
             const float re = hr * cp - hi * sp, im = hr * sp + hi * cp;  // h e^(i k.x)

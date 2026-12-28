@@ -86,8 +86,8 @@ endforeach()
 # The ray tracing BVH (tools/bvhtest/main.cpp): the CPU copy of the GPU traversal against brute
 # force over random triangles, thousands stacked in one place (still shallow enough for the GPU's
 # stack), refit after moving, a few moved refit along their paths only (the same tree as a whole
-# refit), rays down a grid's shared edges (no cracks), empty and single trees.
-foreach(t soup stacked refit partial edges small)
+# refit), a whole refit in subtrees (the same tree), rays down a grid's shared edges (no cracks), empty and single trees.
+foreach(t soup stacked refit partial pieces edges small)
   add_test(NAME bvh_${t} COMMAND falcon_bvh_test ${t})
 endforeach()
 # The deterministic math (core/dmath.h) gives these bits on every PC; the managed DMath the same
@@ -160,6 +160,8 @@ add_test(NAME matgraph_unknown_type COMMAND "${CMAKE_COMMAND}" -DFALCON=$<TARGET
 #   physics_vsm_cache - bodies falling through cached shadow pages invalidate exactly the
 #                pages they touch (matches every page rendered fresh)
 #   physics_threads - Box3D is deterministic across worker counts (1 thread vs the default)
+#   physics_pose_on_gpu - bodies posed on the GPU (render/posed_instances.h) draw as from the CPU's rows, their
+#                shadow pages too
 #   script_modes - the Sandbox game gives the same frame JIT-hosted (CoreCLR) and NativeAOT
 #   script_reload - a hot reload mid-run unloads the old code (else the run fails) and, since
 #                game state lives in the ECS, changes nothing
@@ -214,6 +216,21 @@ if(EXISTS "${fx_sponza}")
   fx_capture(physics_cache ${fx_drop})
   fx_capture(physics_nocache ${fx_drop} --no-shadow-cache)
   fx_capture(physics_1thread ${fx_drop} --threads 1)
+  fx_capture(physics_posed ${fx_drop} --pose-on-gpu)
+  fx_capture(physics_posed_nocache ${fx_drop} --pose-on-gpu --no-shadow-cache)
+  # Physics on the GPU (--gpu-physics: Windows): bodies land in Sponza with every step there; with rollback,
+  # whose ticks must come out the same again, none is.
+  if(WIN32)
+    set(fx_gpu_physics --hidden --scene "${pak}" --physics-drop 2000 --gpu-physics 0 --frames 400)
+    add_test(NAME physics_gpu COMMAND falcon ${fx_gpu_physics})
+    set_tests_properties(physics_gpu PROPERTIES FIXTURES_REQUIRED sponza_pak
+      PASS_REGULAR_EXPRESSION "the last step on the GPU, [1-9]" FAIL_REGULAR_EXPRESSION "crash report;not on the GPU")
+    add_test(NAME physics_gpu_rollback COMMAND falcon --hidden --scene "${pak}" --gpu-physics 0 --frames 400
+      --script "${CMAKE_BINARY_DIR}/sample_scripts/arena/jit/Arena.dll" --sim-input-demo 3 --sim-rollback 4)
+    set_tests_properties(physics_gpu_rollback PROPERTIES FIXTURES_REQUIRED sponza_pak
+      PASS_REGULAR_EXPRESSION "ticks simulated again .4 back each frame.: identical"
+      FAIL_REGULAR_EXPRESSION "the last step on the GPU")
+  endif()
   set(fx_scripts "${CMAKE_BINARY_DIR}/sample_scripts")  # (managed/CMakeLists.txt)
   # The simulation's determinism (sim/sim_recorder.h): the Sandbox with 256 falling bodies, 600
   # frames of a synthetic player's input and uneven frame times recorded, then replayed tick by
@@ -370,6 +387,8 @@ if(EXISTS "${fx_sponza}")
   fx_compare(taa_repeat taa_a taa_b 50)
   fx_compare(physics_vsm_cache physics_cache physics_nocache 50)
   fx_compare(physics_threads physics_cache physics_1thread 50)
+  fx_compare(physics_pose_on_gpu physics_cache physics_posed 150)
+  fx_compare(physics_pose_on_gpu_vsm_cache physics_posed physics_posed_nocache 50)
   fx_compare(script_modes script_jit script_aot 50)
   fx_compare(script_reload script_jit script_reloaded 50)
   # Scenes in process (L1): the scene torn down and loaded again mid-run renders as it would have;
@@ -495,6 +514,22 @@ if(EXISTS "${fx_sponza}")
   set(fx_empty "${dir}/empty.fpak")
   add_test(NAME render_empty_cook COMMAND falcon cook --empty "${fx_empty}" --rocks --verify)
   set_tests_properties(render_empty_cook PROPERTIES FIXTURES_SETUP empty_pak)
+  # The sun of a scene cooked without a directional light: the default one, moved by an edit of it
+  # (cooked light 0), and a directional light the scene adds itself, which the default gives way to.
+  set(fx_sun_default "0.35, 0.90, 0.25")
+  set(fx_sun_moved "0.00, 0.60, 0.80")
+  set(fx_sun_authored "0.60, 0.80, 0.00")
+  foreach(sun default moved authored)
+    set(fx_sun_pak "${dir}/sun_${sun}.fpak")
+    set(fx_sun_edits "${CMAKE_CURRENT_SOURCE_DIR}/tests/data/sun_${sun}.edits.json")
+    add_test(NAME render_sun_${sun}_cook COMMAND falcon cook --empty "${fx_sun_pak}")
+    if(EXISTS "${fx_sun_edits}")
+      configure_file("${fx_sun_edits}" "${dir}/sun_${sun}.edits.json" COPYONLY)
+    endif()
+    add_test(NAME render_sun_${sun} COMMAND falcon --hidden --scene "${fx_sun_pak}" --frames 3)
+    string(REPLACE "." "\\." fx_sun_at "${fx_sun_${sun}}")
+    set_tests_properties(render_sun_${sun} PROPERTIES DEPENDS render_sun_${sun}_cook PASS_REGULAR_EXPRESSION "sun dir .${fx_sun_at}.")
+  endforeach()
   function(fx_capture_empty name)
     add_test(NAME render_${name} COMMAND falcon --hidden --scene "${fx_empty}" --capture "${dir}/${name}.png" --look base ${ARGN})
     set_tests_properties(render_${name} PROPERTIES FIXTURES_REQUIRED empty_pak FIXTURES_SETUP capture_${name})
@@ -697,6 +732,27 @@ if(EXISTS "${fx_fox}")
     set_tests_properties(script_bench_${mode} PROPERTIES FIXTURES_REQUIRED fox_pak
       PASS_REGULAR_EXPRESSION "bench: PASS" FAIL_REGULAR_EXPRESSION "bench: FAIL")
   endforeach()
+  # Bodies enabled by the thousand while physics steps run in the background, and long frames (managed/Bench/WakeCheck.cs).
+  if(WIN32)
+    add_test(NAME physics_gpu_wake COMMAND falcon --hidden --scene "${fox}" --gpu-physics 0 --frames 1000000 --audio-null
+      --script "${fx_scripts}/bench/jit/Bench${fx_ext_jit}" --no-hot-reload)
+    set_tests_properties(physics_gpu_wake PROPERTIES FIXTURES_REQUIRED fox_pak ENVIRONMENT "WAKE_CHECK=1"
+      PASS_REGULAR_EXPRESSION "wake check: long frames ok" FAIL_REGULAR_EXPRESSION "wake check: [a-z ]* BAD;crash report")
+    # Stacks that are frozen one by one among bodies that move: they fall, ride and fly when they should (managed/Bench/FreezeCheck.cs).
+    add_test(NAME physics_gpu_freeze COMMAND falcon --hidden --scene "${fox}" --gpu-physics 0 --frames 1000000 --audio-null
+      --script "${fx_scripts}/bench/jit/Bench${fx_ext_jit}" --no-hot-reload)
+    set_tests_properties(physics_gpu_freeze PROPERTIES FIXTURES_REQUIRED fox_pak ENVIRONMENT "FREEZE_CHECK=1"
+      PASS_REGULAR_EXPRESSION "freeze check: pushed ok" FAIL_REGULAR_EXPRESSION "freeze check: [a-z ]* BAD;crash report")
+    # Pieces spawned many at once, recycled, blasted, and in the place of a wall that goes (managed/Bench/PieceCheck.cs).
+    set(fx_pieces_gpu --gpu-physics 0)
+    set(fx_pieces_cpu --no-gpu-physics)
+    foreach(where gpu cpu)
+      add_test(NAME physics_pieces_${where} COMMAND falcon --hidden --scene "${fox}" ${fx_pieces_${where}} --frames 1000000 --audio-null
+        --script "${fx_scripts}/bench/jit/Bench${fx_ext_jit}" --no-hot-reload)
+      set_tests_properties(physics_pieces_${where} PROPERTIES FIXTURES_REQUIRED fox_pak ENVIRONMENT "PIECE_CHECK=1"
+        PASS_REGULAR_EXPRESSION "piece check: stopped ok" FAIL_REGULAR_EXPRESSION "piece check: [a-z' ]* BAD;crash report")
+    endforeach()
+  endif()
   # The same locomotion as a v2 graph (samples/graphs/fox.fgraph: shared @id nodes) animates alike;
   # a graph with errors reports each, with its node, in one cook.
   set(fox_v2 "${dir}/fox_v2.fpak")
@@ -780,6 +836,8 @@ endif()
 #                     subtrees, reparenting keeps world positions, an icon click selects an empty
 #   editor_lights     point and spot lights created, edited and moved: with the shadow page
 #                     cache the frame matches the one without (moved lights re-render their pages)
+#   editor_sun        the default sun gives way to a directional light created in the editor, and is back
+#                     when that one is deleted; hiding the scene's sun turns it off
 #   editor_camera     camera objects: Play and the Game tab look through the main camera, one main
 #   editor_physics    Rigidbody and Box / Sphere Colliders: Play drops a crate onto a static platform
 #                     (its child with it) and a ball onto Sponza; Stop puts them back
@@ -851,6 +909,9 @@ if(FALCON_UI AND EXISTS "${fx_sponza}")
   add_test(NAME editor_lights COMMAND falcon_imgdiff "${dir}/lights_cache.png" "${dir}/lights_nocache.png" --tolerance 3
     --max-pixels 50 --out "${dir}/lights_diff.png")
   set_tests_properties(editor_lights PROPERTIES DEPENDS editor_lights_nocache_keep)
+  add_test(NAME editor_sun COMMAND falcon --hidden --scene "${pak}" --editor --no-prefs --no-edits
+    --editor-script "${scripts}/editor_sun.json" --frames 1000000)
+  set_tests_properties(editor_sun PROPERTIES WORKING_DIRECTORY "${dir}" DEPENDS editor_hierarchy)
   # Bodies to simulate, so physics tasks run on the workers (their timeline lanes).
   add_test(NAME editor_profiler COMMAND falcon --hidden --physics-drop 256 --scene "${pak}" --editor --no-prefs --no-edits
     --editor-script "${scripts}/editor_profiler.json" --frames 1000000)
@@ -1354,7 +1415,7 @@ if(FALCON_UI)
   #                       visibility as drawn, transforms, a cached Ref, a spawned mesh; Stop puts
   #                       every one back
   #   editor_script_physics - API v19: bodies (state, velocity, teleport), rays with layers and an
-  #                       ignored entity, shape casts, overlaps, a hinge's motor, triggers, the
+  #                       ignored entity, shape casts, overlaps, a hinge's motor, locks, triggers, the
   #                       character controller (a step climbed, a wall), a collider set while playing
   #   editor_script_components - API v20: a C# script component added in the Inspector, its
   #                       properties set (an entity, an enum), undo, a prefab of it, Play (its
@@ -1687,6 +1748,75 @@ if(FALCON_UI)
   add_test(NAME sample_game_play_keys COMMAND falcon --hidden --editor --no-prefs --no-relaunch
     --project "${gdir}/Dronefall" --editor-script "${CMAKE_CURRENT_SOURCE_DIR}/tests/sample_game_play_keys.json" --frames 1000000)
   set_tests_properties(sample_game_play_keys PROPERTIES WORKING_DIRECTORY "${gdir}" FIXTURES_REQUIRED sample_game)
+  # The propeller (samples/Propeller), from a copy too: opened in the editor and played there (Space adds
+  # objects, C times both), then on its own, filling itself up to 3000 objects.
+  add_test(NAME propeller_copy COMMAND "${CMAKE_COMMAND}" "-DFROM=${CMAKE_SOURCE_DIR}/samples/Propeller" "-DTO=${gdir}/Propeller"
+    -DLEAST=10 -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/sample_game_copy.cmake")
+  add_test(NAME propeller_play COMMAND falcon --hidden --editor --no-prefs --no-relaunch
+    --project "${gdir}/Propeller" --editor-script "${CMAKE_CURRENT_SOURCE_DIR}/tests/propeller_play.json" --frames 1000000)
+  set_tests_properties(propeller_play PROPERTIES WORKING_DIRECTORY "${gdir}" DEPENDS propeller_copy)
+  add_test(NAME propeller_demo COMMAND falcon --hidden --no-prefs --project "${gdir}/Propeller" --frames 100000)
+  set_tests_properties(propeller_demo PROPERTIES WORKING_DIRECTORY "${gdir}" DEPENDS propeller_play
+    ENVIRONMENT "PROPELLER_DEMO=3000" PASS_REGULAR_EXPRESSION "propeller: done, (29[0-9][0-9]|3000) objects"
+    FAIL_REGULAR_EXPRESSION "crash report")
+  # The city (samples/Demolition): a building blown up and brought down in real time, and all of them, one after the
+  # other. No piece may lie under the ground or shoot out of a pile. (The editor first: it builds the scripts.)
+  add_test(NAME demolition_copy COMMAND "${CMAKE_COMMAND}" "-DFROM=${CMAKE_SOURCE_DIR}/samples/Demolition" "-DTO=${gdir}/Demolition"
+    -DLEAST=10 -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/sample_game_copy.cmake")
+  add_test(NAME demolition_play COMMAND falcon --hidden --editor --no-prefs --no-relaunch
+    --project "${gdir}/Demolition" --editor-script "${CMAKE_CURRENT_SOURCE_DIR}/tests/demolition_play.json" --frames 1000000)
+  set_tests_properties(demolition_play PROPERTIES WORKING_DIRECTORY "${gdir}" DEPENDS demolition_copy)
+  add_test(NAME demolition_sound COMMAND falcon --hidden --editor --no-prefs --no-relaunch
+    --project "${gdir}/Demolition" --editor-script "${CMAKE_CURRENT_SOURCE_DIR}/tests/demolition_sound.json" --frames 1000000)
+  set_tests_properties(demolition_sound PROPERTIES WORKING_DIRECTORY "${gdir}" DEPENDS demolition_play)
+  set(fx_demolition_blast "[1-9] of 52 buildings down, 0 pieces under the ground, 0 shot out")
+  set(fx_demolition_collapse "[1-9] of 52 buildings down, 0 pieces under the ground, 0 shot out")
+  set(fx_demolition_flatten "[2-5][0-9] of 52 buildings down, 0 pieces under the ground, 0 shot out")
+  foreach(way blast collapse flatten)
+    add_test(NAME demolition_${way} COMMAND falcon --hidden --no-prefs --project "${gdir}/Demolition" --frames 1000000)
+    set_tests_properties(demolition_${way} PROPERTIES WORKING_DIRECTORY "${gdir}" DEPENDS demolition_sound RUN_SERIAL TRUE
+      ENVIRONMENT "DEMOLITION_DEMO=${way}"
+      PASS_REGULAR_EXPRESSION "demolition: done, .* ${fx_demolition_${way}}.* on the GPU"
+      FAIL_REGULAR_EXPRESSION "crash report")
+  endforeach()
+  # Its shadows (the shadow debug view), at one moment: as they were kept while everything changed, and with every
+  # page rendered again. While the rubble flies, once it lies, all of the city about to go, and built again.
+  # (Broken pieces have meshes of their own: that they cast shadows, the log's count of moving casters says.)
+  foreach(when blast:400 blast:700 flatten:900 rebuild:365 rebuild:420)
+    string(REPLACE ":" ";" fx_when ${when})
+    list(GET fx_when 0 way)
+    list(GET fx_when 1 frame)
+    set(shot "${gdir}/shadows_${way}_${frame}")
+    add_test(NAME demolition_shadows_${way}_${frame} COMMAND falcon --hidden --no-prefs --audio-null --project "${gdir}/Demolition"
+      --debug-view 11 --capture "${shot}.png" --capture-frame ${frame} --capture-shadows)
+    set_tests_properties(demolition_shadows_${way}_${frame} PROPERTIES WORKING_DIRECTORY "${gdir}" DEPENDS demolition_sound
+      ENVIRONMENT "DEMOLITION_DEMO=${way}" FAIL_REGULAR_EXPRESSION "crash report" FIXTURES_SETUP shadows_${way}_${frame})
+    add_test(NAME demolition_shadows_${way}_${frame}_kept COMMAND falcon_imgdiff "${shot}_kept.png" "${shot}.png"
+      --tolerance 25 --max-pixels 60 --out "${shot}_diff.png")
+    set_tests_properties(demolition_shadows_${way}_${frame}_kept PROPERTIES FIXTURES_REQUIRED shadows_${way}_${frame})
+  endforeach()
+  # The shadows cover what the project placed (its cooked scene is an empty one, 100 m wide): the sea behind the city
+  # was dark in a square as wide as the shadows reached, and so were the buildings by it.
+  add_test(NAME demolition_shadows_cover COMMAND falcon --hidden --no-prefs --audio-null --project "${gdir}/Demolition"
+    --capture "${gdir}/shore.png" --capture-frame 60)
+  set_tests_properties(demolition_shadows_cover PROPERTIES WORKING_DIRECTORY "${gdir}" DEPENDS demolition_sound
+    ENVIRONMENT "DEMOLITION_DEMO=shore" FAIL_REGULAR_EXPRESSION "crash report"
+    PASS_REGULAR_EXPRESSION "the sun's shadows cover 1[2-9][0-9][0-9] x [0-9]+ x 1[2-9][0-9][0-9] units")
+  # Simplified, the city looks as it does at full detail (its parts are boxes with several pictures of one texture:
+  # they had the wrong ones from a distance, and surfaces that went through one another).
+  foreach(detail full:0 usual:0.5)
+    string(REPLACE ":" ";" fx_detail ${detail})
+    list(GET fx_detail 0 name)
+    list(GET fx_detail 1 pixels)
+    add_test(NAME demolition_detail_${name} COMMAND falcon --hidden --no-prefs --audio-null --project "${gdir}/Demolition"
+      --lod-pixels ${pixels} --capture "${gdir}/detail_${name}.png" --capture-frame 60)
+    set_tests_properties(demolition_detail_${name} PROPERTIES WORKING_DIRECTORY "${gdir}" DEPENDS demolition_sound
+      ENVIRONMENT "DEMOLITION_DEMO=shore" FAIL_REGULAR_EXPRESSION "crash report" FIXTURES_SETUP demolition_detail)
+  endforeach()
+  add_test(NAME demolition_detail_same COMMAND falcon_imgdiff "${gdir}/detail_full.png" "${gdir}/detail_usual.png"
+    --tolerance 25 --max-pixels 60 --out "${gdir}/detail_diff.png")
+  set_tests_properties(demolition_detail_same PROPERTIES FIXTURES_REQUIRED demolition_detail)
+  set_tests_properties(demolition_shadows_blast_700 PROPERTIES PASS_REGULAR_EXPRESSION "records, [1-9][0-9]* of moving casters")
   # The editor may build the scripts again while a run on its own loads them.
   set_tests_properties(sample_game_demo sample_game_again sample_game_keys sample_game_play_keys PROPERTIES RESOURCE_LOCK sample_game_project)
 endif()
@@ -1772,6 +1902,18 @@ if(FALCON_STEAM_AUDIO)
     fx_audio_check(physics_drop_check physics_drop_a --rms 0.003,0.3)
     add_test(NAME audio_physics_drop_repeat COMMAND falcon_wavdiff "${adir}/physics_drop_a.wav" "${adir}/physics_drop_b.wav" --exact)
     set_tests_properties(audio_physics_drop_repeat PROPERTIES FIXTURES_REQUIRED "audio_physics_drop_a;audio_physics_drop_b")
+    # A heap of 2000: thousands of hits are some impacts and rubble, in few voices (never a hundred),
+    # and the same each time.
+    foreach(run a b)
+      add_test(NAME audio_rubble_${run} COMMAND falcon --hidden --scene "${CMAKE_BINARY_DIR}/test/render/sponza.fpak" --fixed-time
+        --frames 400 --physics-drop 2000 --audio-reflections 0 --audio-capture "${adir}/rubble_${run}.wav")
+      set_tests_properties(audio_rubble_${run} PROPERTIES FIXTURES_REQUIRED sponza_pak FIXTURES_SETUP audio_rubble_${run}
+        PASS_REGULAR_EXPRESSION "physics sounds: [1-9][0-9]* impacts of [0-9][0-9][0-9][0-9]+ hits,[^\n]*, [1-9][0-9]* of rubble"
+        FAIL_REGULAR_EXPRESSION "audio: 1[0-9][0-9] voices")
+    endforeach()
+    fx_audio_check(rubble_check rubble_a --rms 0.01,0.3)
+    add_test(NAME audio_rubble_repeat COMMAND falcon_wavdiff "${adir}/rubble_a.wav" "${adir}/rubble_b.wav" --exact)
+    set_tests_properties(audio_rubble_repeat PROPERTIES FIXTURES_REQUIRED "audio_rubble_a;audio_rubble_b")
     # Water sounds: 64 bodies dropped into a pool (synthesized splashes and slosh), twice: splashes
     # played (the stats line), and identical.
     foreach(run a b)

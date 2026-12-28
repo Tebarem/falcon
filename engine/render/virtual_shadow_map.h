@@ -1,5 +1,6 @@
 #pragma once
 
+#include "assets/fpak_format.h"
 #include "core/math.h"
 #include "scene/fly_camera.h"
 
@@ -45,6 +46,11 @@ struct VsmStats {
 // even alone goes alone once it has waited long enough to average within the budget. A light that
 // waits keeps the pose its pages were rendered with (LightSystem's slot lights, the sun's basis
 // here): its shadow lags it by a few frames but stays right for that pose.
+//
+// Pages under a change of what stands still (something starts or stops moving, appears, goes) are
+// stale: rendered again in turns, within the budget and as many as their casters fit, and shown as
+// they were until then. (All at once, they overflowed the records and were dropped, over and over:
+// a city breaking up lost its shadows in squares.)
 class VirtualShadowMap {
 public:
     static constexpr uint32_t kLevels = 12;
@@ -54,9 +60,9 @@ public:
     static constexpr uint32_t kAtlasTexels = kAtlasPagesPerSide * 128;
     static constexpr uint32_t kDirectionalEntries = kLevels * kPagesPerSide * kPagesPerSide;
     static constexpr uint32_t kEntriesPerFace = 1365;  // 6 mips: 32^2 .. 1^2 pages
-    static constexpr uint32_t kMaxRecords = 1u << 16;
+    static constexpr uint32_t kMaxRecords = (1u << 16) - 1;  // (each a group of one dispatch: 65535 at most)
     static constexpr uint32_t kAllocBudget = 256;  // newly rendered pages per frame
-    static constexpr uint32_t kMaxInvalidations = 8192;  // spheres per frame (more: re-render everything)
+    static constexpr uint32_t kMaxInvalidations = 8192;  // spheres per frame (more: every page is stale)
     static constexpr uint32_t kCounterWords = 64;         // counters read back (stats, budget costs)
 
     // `maxSlots`: local shadow slots to make room for (the editor's lights can come and go: 32).
@@ -68,6 +74,10 @@ public:
     void setSunDirection(float3 towardSun);
     // What the clipmap must cover (the scene's bounds, grown by a terrain): every page re-rendered.
     void setSceneBounds(const float lo[3], const float hi[3]);
+    // Something stands here: the clipmap covers it too, from the next render() on (nothing if it is
+    // hidden or casts no shadow). A project's scene is mostly what it adds to the cooked one, whose
+    // bounds setSceneBounds gets.
+    void cover(const fpak::InstanceGpu& row, const fpak::MeshGpu& mesh);
     void shutdown();
     // Records the whole page pipeline; `depth` is this frame's final visibility depth.
     // cache = false re-renders every requested page each frame (reference for cache tests).
@@ -92,6 +102,8 @@ public:
     bool takeTiming(float& meanMs, float& worstMs);
     // LightSystem's slot chooser: the slots that re-render this frame (see the class comment).
     uint32_t chooseSlots(uint32_t waiting, uint32_t forced);
+    // Drops every page: all are rendered again (what a cached page should have looked like).
+    void rebuild() { rebuildAll_ = true; }
     // Something moves: from now on casters flagged kInstanceDynamic are drawn over each page's
     // cached static layer (a second atlas, made here), so re-rendering a page under them costs
     // only them. Every page is rendered again once. Invalidation spheres with a negative radius
@@ -100,8 +112,10 @@ public:
     bool movingCasters() const { return staticAtlas_ != nullptr; }
     float scatterTexels() const { return params_.lod.z; }  // smallest scatter caster, shadow texels
     void uploadInvalidations(SDL_GPUCopyPass* copy, const std::vector<float4>& spheres, bool append = false);
-    // Inside a copy pass before render(): the live meshes' caster chunks ((instance, first cluster)
-    // pairs, 64 clusters each), after the cooked ones. Their clusters move whenever one is built
+    // This frame's spheres of instances posed on the GPU (render/posed_instances.h), as many as `count`.
+    void setPosedInvalidations(SDL_GPUBuffer* spheres, uint32_t count) { posedSpheres_ = spheres, posedCount_ = count; }
+    // Inside a copy pass before render(): the live meshes' caster chunks ((instance, first cluster
+    // in its mesh) pairs, 64 clusters each), after the cooked ones. Their clusters move whenever one is built
     // again, so LiveGeometry sends the whole list when any changes. Room: liveChunkCapacity().
     void setLiveChunks(SDL_GPUCopyPass* copy, const std::vector<uint32_t>& chunks);
     uint32_t liveChunkCapacity() const { return liveChunkCapacity_; }
@@ -116,7 +130,7 @@ public:
 private:
     SDL_GPUDevice* device_ = nullptr;
     const ScenePak* pak_ = nullptr;
-    SDL_GPUComputePipeline *clear_ = nullptr, *mark_ = nullptr, *touch_ = nullptr, *free_ = nullptr, *alloc_ = nullptr,
+    SDL_GPUComputePipeline *clear_ = nullptr, *mark_ = nullptr, *touch_ = nullptr, *free_ = nullptr, *alloc_ = nullptr, *stale_ = nullptr,
                            *args_ = nullptr, *cull_ = nullptr, *args2_ = nullptr, *expand_ = nullptr,
                            *invalidate_ = nullptr, *invalidateSlots_ = nullptr, *args3_ = nullptr;
     SDL_GPUGraphicsPipeline *clearPages_ = nullptr, *raster_ = nullptr, *rasterInside_ = nullptr, *rasterEdge_ = nullptr,
@@ -129,8 +143,11 @@ private:
     SDL_GPUBuffer* invalidations_ = nullptr;
     SDL_GPUTransferBuffer* invalidationUpload_ = nullptr;
     uint32_t invalidationCount_ = 0;
+    SDL_GPUBuffer* posedSpheres_ = nullptr;  // (not its own)
+    uint32_t posedCount_ = 0;
     bool invalidateAll_ = false;
-    bool rebuildAll_ = false;  // every page is stale (no static layer yet)
+    bool fillStatic_ = false;  // the static layer is new: it starts as a copy of the pages
+    bool rebuildAll_ = false;  // every page is dropped and rendered again (rebuild)
     bool rebuildSun_ = false;  // the sun moved (or the scene's bounds changed): the sun's pages are stale
     const LightSystem* lights_ = nullptr;
     const SkinningSystem* skinning_ = nullptr;
@@ -143,6 +160,8 @@ private:
     float3 sunDirection_ = {};
     float2 sceneLightMin_ = {}, sceneLightMax_ = {};  // the scene bounds' light-space XY extent
     float boundsMin_[3] = {}, boundsMax_[3] = {};
+    float coverMin_[3] = {}, coverMax_[3] = {};  // what cover() added (covers_: anything)
+    bool covers_ = false, coverGrew_ = false;
     // Budget: pages this frame may re-render for moved lights; whether an item (cost in pages, how
     // many frames it has waited) re-renders now.
     float pageBudget() const;

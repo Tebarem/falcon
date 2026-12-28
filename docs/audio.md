@@ -51,9 +51,14 @@ Steam Audio (see [Building](building.md)). It has sources and sounds with HRTF, 
 - **The geometry** is kept in step with the scene every frame, on the main thread:
   - every visible mesh entity, from its mesh's cooked collider (the built-in cube and sphere: their
     shapes; meshes without a collider, such as foliage, let sound through), as a world-space
-    static mesh of its own. One that changes material is placed again.
+    static mesh of its own. One that changes material is placed again. A mesh of more than 48 triangles with a box
+    collider is heard as that box.
+  - In a scene of more than 2048 mesh entities, those that stand still are merged by where they are, one mesh for
+    each 16 m cell: a ray is tested against every mesh of a Steam Audio scene. In `samples/Demolition` (21,000
+    walls) a run of the direct simulation took 300 ms with a mesh each, and takes 9. A cell that changes is built
+    again, three a frame, so a wall that falls may be heard a few frames longer.
   - What is looked at each frame: mesh entities whose table changed (moved, added, a component
-    set; flecs change detection), and 2048 of the others in turn, so a big scene costs what
+    set; flecs change detection; a table of more than 2048 is looked at in turn only), and 2048 of the others in turn, so a big scene costs what
     changed rather than its size. What the pak's instance row holds (hidden, its material) is no
     ECS change and is seen on the entity's turn (every frame in a scene of up to 2048). Removed,
     disabled (the editor's delete) or destroyed entities are taken out through observers. The
@@ -65,9 +70,8 @@ Steam Audio (see [Building](building.md)). It has sources and sounds with HRTF, 
     main-thread time, plus a rebuild of the whole audio scene every ~230 frames as removed meshes
     piled up. (Steam Audio's Embree scenes lose instanced meshes added after one was removed;
     the runtime uses Steam Audio's own tracer, which does not.)
-  - Not instanced, and removed meshes are kept until the scene is rebuilt (more than 256 of them,
-    or a million triangles): with Steam Audio 4.8.1's Embree scenes, releasing a removed mesh
-    leaves meshes added later unseen by occlusion rays (reproduced outside the engine);
+  - Removed meshes are released once a commit has let go of them. (With Steam Audio 4.8.1's Embree scenes that
+    leaves meshes added later unseen by occlusion rays; its own tracer, which the runtime uses, has no such trouble.)
   - the terrain's tiles within 256 m of the listener, at 2 m quads, each with its dominant layer's
     material (holes stay open);
   - scatter cells as physics gets them.
@@ -225,14 +229,26 @@ Box3D simulates is heard while the game runs, on the Physics bus.
   under some force is a scrape. Each is a loop that follows its contact (the still or heavier
   side's sound), its volume and pitch following the speed and force, faded out when it stops or
   parts.
+- **Groups:** what sounds alike and is close together is one sound, at the middle of it and as loud
+  as all of it (the powers added). Alike: the same surface sounds, whatever their volume and pitch.
+  Close: within 1.5 m, farther from the listener within a fifth of the distance (at most 10 m).
+  - A group's hits of 60 ms are one impact. A single thing sounds as it did alone.
+  - From 4 hits in that time on, more and more of them are rubble: a loop made of 180 of the
+    surface's impacts (its own sound's clips, or synthesized), loud as they come fast and hard. Over
+    it the loudest hit still plays, a few times a second. It is made once a surface, on a thread.
+  - What slides or rolls in a group shares one loop.
+  - Loud groups are heard farther than 60 m: up to 240.
 - **Synth:** an impact is a few damped inharmonic modes over a filtered noise transient (with a
   thud on soft surfaces); a scrape is band-limited noise with grains; a roll is a low rumble with
   bumps. Each surface's are made once (four variations of an impact) and kept.
-- **Budgets:** at most 8 new impacts a frame (the loudest), 60 ms between two hits of the same
-  pair, 16 scrape or roll loops (the loudest), nothing beyond 60 m from the listener.
+- **Budgets:** at most 8 new impacts a frame and 48 ringing, 10 loops of rubble and 8 scrapes or
+  rolls (the loudest), and each of the two kinds of loops only so loud together. Of more than 256
+  hits (or sliding contacts) a step, the loudest 256 stand for all.
 - **Settings:** Project Settings > Audio > Physics sounds (on by default).
-- **The stats line** adds `audio: physics sounds: N impacts, N scrapes, N rolls; N sliding or
-  rolling now`. Sponza with 64 bodies dropped: 161 impacts, 95 scrapes and 127 rolls in 400 frames.
+- **The stats line** adds `audio: physics sounds: N impacts of N hits, N scrapes, N rolls; N sliding
+  or rolling now, N of rubble`. In `samples/Demolition` some 690,000 hits in 12 seconds are 800
+  impacts and 10 loops of rubble: 70 voices, where one a hit and a contact filled all 128 and cut
+  off the explosion.
 
 **Water sounds** (`water_audio.*`, `procedural_synth.*`): while the game runs, from each body's
 water material.

@@ -53,8 +53,7 @@ bool LightSystem::init(const GpuDevice& gpu, const ScenePak& pak, Scene& scene, 
     if (!clear_ || !bin_)
         return false;
 
-    // Lights are entities (Scene::spawnLights), gathered every frame: the sun is the first
-    // directional one.
+    // Lights are entities (Scene::spawnLights), gathered every frame, the sun too.
     sunScale_ = sunScale;
 
     base_ = extra;
@@ -136,14 +135,16 @@ void LightSystem::gather()
         keys_.push_back(kExtraKey | i);
         wantsShadow_.push_back(baseShadows_[i]);
     }
-    // Entities in id order (deterministic across runs). The sun: the oldest directional light
-    // (none, or hidden: no sun).
+    // Entities in id order (deterministic across runs). The sun: the oldest directional light, the
+    // default sun only without any other, though it is the oldest (none, or hidden: no sun. A hidden
+    // light still is the scene's sun, turned off: the default one doesn't come up in its place).
     std::vector<std::pair<flecs::entity_t, fpak::LightGpu>> entities;
     flecs::entity_t sun = 0;
+    const flecs::entity_t defaultSun = scene_->defaultSun();
     sunColor_ = {0, 0, 0};
     scene_->world().each([&](flecs::entity e, const Light& l, const WorldTransform& t) {
         if (l.type == 2) {
-            if (sun && e.id() > sun)
+            if (sun && sun != defaultSun && (e.id() == defaultSun || e.id() > sun))
                 return;
             sun = e.id();
             const float* m = t.rows;

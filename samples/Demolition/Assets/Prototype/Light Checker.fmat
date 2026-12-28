@@ -1,0 +1,40 @@
+{
+  "format": 1,
+  "name": "Light Checker",
+  "baseColor": [1, 1, 1, 1],
+  "metallic": 0,
+  "roughness": 0.85,
+  "emissive": [0, 0, 0],
+  "emissiveStrength": 1,
+  "normalScale": 1,
+  "occlusionStrength": 1,
+  "alpha": "opaque",
+  "alphaCutoff": 0.5,
+  "doubleSided": false,
+  "displacement": 0,
+  "heightCenter": 0,
+  "displacementDetail": 0,
+  "textures": {
+    "baseColor": "Assets/Prototype/Textures/Light/checker.png"
+  },
+  "acoustic": {
+    "preset": "generic",
+    "absorption": [0.1, 0.2, 0.3],
+    "scattering": 0.05,
+    "transmission": [0.1, 0.05, 0.03]
+  },
+  "surface": {
+    "preset": "generic",
+    "impact": "",
+    "scrape": "",
+    "roll": "",
+    "synth": true,
+    "hardness": 0.5,
+    "roughness": 0.5,
+    "gain": 1,
+    "pitch": 1,
+    "frequency": 600,
+    "decay": 0.12,
+    "noise": 0.3
+  }
+}

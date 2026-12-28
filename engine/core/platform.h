@@ -34,6 +34,9 @@ void setThreadName(std::string_view name);
 // The calling thread yields to the others when the cores are busy: background work (an endless
 // terrain's tile loaders) that would otherwise take the main thread's core for milliseconds.
 void lowerThreadPriority();
+// The calling thread before the others of the program when there are more of them than cores (Windows; not
+// allowed to an ordinary program elsewhere).
+void raiseThreadPriority();
 
 uint32_t processId();
 

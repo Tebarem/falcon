@@ -4,6 +4,7 @@
 
 #include "assets/scene_pak.h"
 #include "core/log.h"
+#include "core/parallel.h"
 #include "core/profile.h"
 #include "gpu/device.h"
 #include "gpu/gpu_memory.h"
@@ -320,12 +321,17 @@ bool GpuDrivenRenderer::init(const GpuDevice& gpu, const ScenePak& pak, VirtualT
         SDL_SubmitGPUCommandBuffer(cmd);
     }
 
+    posedSlot_.assign(mirror_.size(), 0);
+    if (!posed_.init(gpu, pak))
+        return false;
     terrain_.init(device_, pak, vsm);
     live_.init(device_, pak, &vsm);
     // Ray tracing: a BLAS per cooked mesh now; live meshes and terrain patches as they are written.
     if (bvh_.init(device_, pak)) {
         bvh_.setInstanceRows(&mirror_);
         bvh_.setDeformed(&deformOf_);
+        if (!bvh_.initRefit(gpu))
+            return false;
         live_.setBvh(&bvh_);
         terrain_.setBvh(&bvh_);
         if (!probes_.init(gpu, pak, vt))
@@ -456,6 +462,8 @@ void GpuDrivenRenderer::shutdown()
 {
     probes_.shutdown();
     bvh_.shutdown();
+    posed_.shutdown();
+    posedRevision_ = 0;
     terrain_.shutdown();
     live_.shutdown();
     terrainSurface_.shutdown();
@@ -809,6 +817,13 @@ void GpuDrivenRenderer::pollStats()
             float ms = 0.0f;
             if (gpuprof::sectionMs(readbackTicket_[i], probesName, ms))
                 probes_.noteGpuTime(ms, readbackProbes_[i]);
+            // While a crowd moves, reflections keep to a time: what they trace starts at stronger ones (up
+            // to mirrors), and what is fainter takes the probes' light.
+            static const uint32_t reflectName = profiler::intern("Reflections", profiler::Category::Rendering);
+            if (crowdTurns_ == 0 || !paced_)
+                reflectFrom_ = kReflectFrom;
+            else if (gpuprof::sectionMs(readbackTicket_[i], reflectName, ms))
+                reflectFrom_ = std::clamp(reflectFrom_ * std::clamp(std::pow(ms / kCrowdReflectMs, 0.1f), 0.98f, 1.05f), kReflectFrom, 1.0f);
         }
         const uint32_t* c = static_cast<const uint32_t*>(SDL_MapGPUTransferBuffer(device_, readback_[i], false));
         if (c && readbackFrame_[i] >= stats_.frame) {
@@ -1049,9 +1064,53 @@ void GpuDrivenRenderer::setInstanceLayer(uint32_t slot, int32_t layer)
     layeredChanged_.push_back(slot);
 }
 
-void GpuDrivenRenderer::streamInstances(SDL_GPUCommandBuffer* cmd, const std::vector<InstanceUpdate>& incoming)
+void GpuDrivenRenderer::readPoses()
+{
+    const PosedStep* step = posed_.step();
+    if (!step)
+        return;
+    FX_ZONE_CAT("GpuDrivenRenderer::readPoses", Rendering);
+    jobs::forRanges(uint32_t(step->items.size()), 1024, [&](uint32_t first, uint32_t end) {  // (each its own slot)
+        for (uint32_t i = first; i < end; ++i)
+            if (const PosedInstance& p = step->items[i]; p.slot < mirror_.size() && posedSlot_[p.slot])
+                posedTransform(p, mirror_[p.slot].world);
+    });
+}
+
+void GpuDrivenRenderer::streamInstances(SDL_GPUCommandBuffer* cmd, const std::vector<InstanceUpdate>& rows, const PosedStep* posed,
+                                        float alpha)
 {
     FX_ZONE_CAT("GpuDrivenRenderer::streamInstances", Rendering);
+    streamRows(cmd, rows);
+    crowdTurns_ = 0;
+    posed_.set(posed && !posed->items.empty() ? posed : nullptr, alpha);
+    if (posed_.count() && frameMs_ > 0.0f)
+        crowdTurns_ = std::clamp(uint32_t(1000.0f / 45.0f / frameMs_), 1u, 4u);
+    // (only with frames enough between two steps, and never two in a row)
+    crowdHeld_ = crowdTurns_ >= 3 && !crowdHeld_ && posedRevision_ != posed->revision;
+    posed_.setCasters(shadowMovers_, lastCamera_);
+    bvh_.setPosed(posed_.count() != 0, posed_.moved(), crowdHeld_ ? ~0u : std::max(crowdTurns_, 1u), [this] { readPoses(); });
+    if (!posed_.count())
+        return;
+    if (posedRevision_ != posed->revision) {
+        posedRevision_ = posed->revision;
+        vsm_->enableMovingCasters();
+        const uint32_t dynamic = vsm_->movingCasters() ? uint32_t(fpak::kInstanceDynamic) : 0u;
+        jobs::forRanges(uint32_t(posed->items.size()), 2048, [&](uint32_t first, uint32_t end) {  // (each its own slot)
+            for (uint32_t i = first; i < end; ++i)
+                if (const uint32_t slot = posed->items[i].slot; slot < posedSlot_.size() && !posedSlot_[slot]) {
+                    posedSlot_[slot] = 1;
+                    mirror_[slot].flags |= dynamic;  // (as the pass writes it)
+                }
+        });
+    }
+    if (posed_.moved())
+        probes_.wakeRegion(posed->bounds);
+    posed_.record(cmd, prevInstances_, *vsm_);
+}
+
+void GpuDrivenRenderer::streamRows(SDL_GPUCommandBuffer* cmd, const std::vector<InstanceUpdate>& incoming)
+{
     // (V1) Deformed instances: their rows keep the skinned flag and record (the scene's rows don't
     // have them); rows whose deforming starts or stops are added.
     std::vector<InstanceUpdate> patched;
@@ -1158,12 +1217,21 @@ void GpuDrivenRenderer::streamInstances(SDL_GPUCommandBuffer* cmd, const std::ve
     std::vector<uint32_t> current;  // their slots
     current.reserve(rows.size());
     for (const InstanceUpdate& u : rows) {
+        // Posed on the GPU until now, and this is where it was left: the mirror takes that over. (Between its
+        // last two poses in fact: the shadow pages of a wider sphere.)
+        const bool left = posedSlot_[u.slot] != 0;
+        if (left) {
+            posedSlot_[u.slot] = 0;
+            std::memcpy(mirror_[u.slot].world, u.row.world, sizeof(u.row.world));
+        }
         const fpak::InstanceGpu& old = mirror_[u.slot];
         fpak::InstanceGpu row = u.row;
         row.flags |= old.flags & fpak::kInstanceDynamic;
-        if (std::memcmp(&old, &row, sizeof(old)) == 0)
+        if (!left && std::memcmp(&old, &row, sizeof(old)) == 0)
             continue;
         bvh_.rowChanged(u.slot, old, row);
+        if (!(row.flags & fpak::kInstanceDynamic))
+            vsm_->cover(row, meshes[row.mesh]);  // (not each frame of what moves: where it began)
         if (old.mesh != row.mesh || (old.flags ^ row.flags) >> 16)
             transparent_.rowChanged(u.slot);
         for (const fpak::InstanceGpu* r : {&old, static_cast<const fpak::InstanceGpu*>(&row)}) {
@@ -1182,11 +1250,15 @@ void GpuDrivenRenderer::streamInstances(SDL_GPUCommandBuffer* cmd, const std::ve
             vsm_->enableMovingCasters();  // (once: something really moves)
         if (vsm_->movingCasters()) {
             row.flags |= fpak::kInstanceDynamic;
-            if (!wasMoving && movedFrame_[u.slot] != streamFrame_)
+            if ((!wasMoving || left) && movedFrame_[u.slot] != streamFrame_)
                 movingSlots_.push_back(u.slot);
             movedFrame_[u.slot] = streamFrame_;
         }
+        const size_t firstBound = movedBounds_.size();
         invalidate(old, row, wasMoving);
+        if (left)
+            for (size_t i = firstBound; i < movedBounds_.size(); ++i)
+                movedBounds_[i].w *= 2.0f;
         // GI: a row shown, hidden or given another mesh (a level mesh's live slot once it is
         // built, an entity hidden in the editor) relights the probes where it is and was first.
         // (Moves are the editor's to report: a moving body would do it every frame; it wakes them.)
@@ -1212,6 +1284,12 @@ void GpuDrivenRenderer::streamInstances(SDL_GPUCommandBuffer* cmd, const std::ve
         probes_.wakeRegion(moveBox);
     for (size_t i = 0; i < movingSlots_.size();) {  // settled: back into the static layer
         const uint32_t s = movingSlots_[i];
+        if (posedSlot_[s]) {  // (in the GPU's hands: listed again when it leaves them)
+            movedFrame_[s] = 0;
+            movingSlots_[i] = movingSlots_.back();
+            movingSlots_.pop_back();
+            continue;
+        }
         if (streamFrame_ - movedFrame_[s] < kSettleFrames) {
             ++i;
             continue;
@@ -1219,6 +1297,7 @@ void GpuDrivenRenderer::streamInstances(SDL_GPUCommandBuffer* cmd, const std::ve
         fpak::InstanceGpu row = mirror_[s];
         row.flags &= ~uint32_t(fpak::kInstanceDynamic);
         invalidate(row, row, false);
+        vsm_->cover(row, meshes[row.mesh]);  // (dragged there in the editor)
         changed.push_back({s, row});
         current.push_back(s);
         movingSlots_[i] = movingSlots_.back();
@@ -1236,10 +1315,16 @@ void GpuDrivenRenderer::streamInstances(SDL_GPUCommandBuffer* cmd, const std::ve
     // is their current one), so rewriting them is harmless, and a played model's thousands of
     // scattered moving parts would otherwise cost a copy each.
     constexpr uint32_t kRow = sizeof(fpak::InstanceGpu), kGap = 32;
-    const auto runs = [](const std::vector<uint32_t>& slots) {
+    // (Not across one posed on the GPU: its row here is an old one.)
+    const auto whole = [&](uint32_t from, uint32_t to) {
+        while (from < to && !posedSlot_[from])
+            ++from;
+        return from >= to;
+    };
+    const auto runs = [&](const std::vector<uint32_t>& slots) {
         std::vector<std::pair<uint32_t, uint32_t>> r;  // first, last
         for (const uint32_t s : slots)
-            if (!r.empty() && s <= r.back().second + kGap)
+            if (!r.empty() && s <= r.back().second + kGap && whole(r.back().second + 1, s))
                 r.back().second = s;
             else
                 r.push_back({s, s});
@@ -1316,7 +1401,10 @@ void GpuDrivenRenderer::render(SDL_GPUCommandBuffer* cmd, uint32_t displayWidth,
         upscalerStatus_ = status;
     }
     shadowCacheEnabled_ = settings.shadowCache;
+    paced_ = settings.gi.gpuBudgetMs > 0.0f;
+    frameMs_ += (settings.frameTimeMs - frameMs_) * (frameMs_ > 0.0f ? 0.1f : 1.0f);
     vsm_->setBudget(settings.shadowBudgetMs);
+    shadowMovers_ = settings.shadowMovers;
     // Terrain patches for this camera (before the BVH, which traces them, and before culling).
     {
         const CameraState& lodCamera = settings.freezeCulling && wasFrozen_ ? frozen_ : camera;
@@ -1349,7 +1437,11 @@ void GpuDrivenRenderer::render(SDL_GPUCommandBuffer* cmd, uint32_t displayWidth,
     // Probe GI: this frame's probe updates through the BVH (first, like skinning: its passes push
     // their own compute uniforms).
     probes_.setCamera(camera.position);
-    probes_.update(cmd, bvh_, *lights_, settings.gi);
+    GiSettings gi = settings.gi;
+    if (crowdTurns_ && gi.gpuBudgetMs > 0.0f)
+        gi.gpuBudgetMs = std::min(gi.gpuBudgetMs, kCrowdGiMs);
+    gi.hold = crowdHeld_ && gi.gpuBudgetMs > 0.0f;
+    probes_.update(cmd, bvh_, *lights_, gi);
     // Skinning first: it pushes its own compute uniforms, and every pass below reads its output.
     // (V1: with the vertex functions' pass, on this frame's materials and time.)
     skinning_->setDeformInputs(vt_->materialData(), vt_->paramsOffset(), settings.seconds);
@@ -1870,6 +1962,7 @@ void GpuDrivenRenderer::render(SDL_GPUCommandBuffer* cmd, uint32_t displayWidth,
         water_.composite(cmd, camera, width, height, wi);
     }
     if (reflections && !hizView) {
+        FX_GPU_SECTION(cmd, "Reflections");
         ReflectUniforms rf = {};
         rf.cameraPos = f4(camera.position, 1.0f);
         rf.cameraRight = f4(camera.right, 1.0f / camera.p00);
@@ -1886,7 +1979,7 @@ void GpuDrivenRenderer::render(SDL_GPUCommandBuffer* cmd, uint32_t displayWidth,
         rf.sunColor = f4(sunColor, settings.gi.skyIntensity);
         const ReflectionSettings& rs = settings.reflect;
         const uint32_t traceScale = rs.halfRes ? 2u : 1u;
-        rf.reflect = {probesOn ? 1.0f : 0.0f, rs.screenSpace ? std::clamp(rs.maxRoughness, 0.0f, 1.0f) : 0.0f, camera.zNear, 0.0f};
+        rf.reflect = {probesOn ? 1.0f : 0.0f, rs.screenSpace ? std::clamp(rs.maxRoughness, 0.0f, 1.0f) : 0.0f, camera.zNear, reflectFrom_};
         const bool traced = probesOn && bvh_.ready();
         rf.trace[0] = vt_->pageTableOffset();
         rf.trace[1] = traced ? 1u : 0u;
@@ -1910,8 +2003,8 @@ void GpuDrivenRenderer::render(SDL_GPUCommandBuffer* cmd, uint32_t displayWidth,
                                                              probeBinding(0),
                                                              probeBinding(1),
                                                              probeBinding(2)};
-        // (Without the BVH the scene buffer stands in: not read.)
-        SDL_GPUBuffer* const traceBuffers[3] = {traced ? bvh_.buffer() : scene, scene, materials};
+        // (Without the BVH another one stands in, not read: not the scene's, a buffer changes state once a pass.)
+        SDL_GPUBuffer* const traceBuffers[3] = {traced ? bvh_.buffer() : visible_, scene, materials};
         const uint32_t tracedW = (width + traceScale - 1) / traceScale, tracedH = (height + traceScale - 1) / traceScale;
         // The screen-space trace, at half resolution by default (into reflectHits_; the first two
         // bindings are the reflection pass's, unused here)...

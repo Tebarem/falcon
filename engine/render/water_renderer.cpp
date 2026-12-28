@@ -1024,9 +1024,9 @@ void WaterRenderer::composite(SDL_GPUCommandBuffer* cmd, const CameraState& came
     samplers[12] = {terrain ? in.terrainMaterials : caustics_, in.pointSampler};
     samplers[13] = in.vtAlbedo;
     SDL_BindGPUComputeSamplers(pass, 0, samplers, 14);
-    // (Without the BVH the scene buffer stands in: not read.)
+    // (Without the BVH another one stands in, not read: one that isn't bound yet, a buffer changes state once a pass.)
     SDL_GPUBuffer* buffers[7] = {bodies_, in.vsmState, mirror ? ssprSources_ : outlines_, terrain ? in.terrainData : patches_,
-                                 in.bvh ? in.bvh : in.scene, in.scene, in.materials};
+                                 in.bvh ? in.bvh : mirror ? outlines_ : ssprSources_, in.scene, in.materials};
     SDL_BindGPUComputeStorageBuffers(pass, 0, buffers, 7);
     SDL_DispatchGPUCompute(pass, uint32_t(rect_[2] - rect_[0] + 7) / 8, uint32_t(rect_[3] - rect_[1] + 7) / 8, 1);
     SDL_EndGPUComputePass(pass);

@@ -1,0 +1,36 @@
+// Editor test: which directional light is the sun. The scene has none of its own, so it starts with the
+// default sun ("Directional Light"), which moves when turned. One created takes over; hiding it turns
+// the sun off (the default one stays out of it); deleting it, or undoing it, brings the default back.
+[
+  {"type": "test.wait", "frames": 5},
+  {"type": "test.expect", "sun": [0.351, 0.902, 0.251], "sunLit": true},
+  {"type": "editor.transform.set", "id": "Directional Light", "position": [0, 5, 0], "rotation": [-90, 0, 0], "scale": [1, 1, 1]},
+  {"type": "test.wait", "frames": 5},
+  {"type": "test.expect", "sun": [0, 1, 0], "sunLit": true},
+
+  {"type": "editor.entity.create", "kind": "light", "light": "directional", "name": "Sun"},
+  {"type": "test.wait", "frames": 5},
+  {"type": "test.expect", "selectedName": "Sun", "sun": [0.287, 0.819, 0.497], "sunLit": true},
+  {"type": "editor.transform.set", "id": "Sun", "position": [0, 30, 0], "rotation": [-34, 128, 0], "scale": [1, 1, 1]},
+  {"type": "test.wait", "frames": 5},
+  {"type": "test.expect", "sun": [0.653, 0.559, -0.510], "sunLit": true},
+
+  {"type": "editor.render.set", "id": "Directional Light", "visible": false},
+  {"type": "test.wait", "frames": 5},
+  {"type": "test.expect", "sun": [0.653, 0.559, -0.510], "sunLit": true},
+  {"type": "editor.render.set", "id": "Directional Light", "visible": true},
+  {"type": "editor.render.set", "id": "Sun", "visible": false},
+  {"type": "test.wait", "frames": 5},
+  {"type": "test.expect", "sunLit": false},
+  {"type": "editor.render.set", "id": "Sun", "visible": true},
+  {"type": "test.wait", "frames": 5},
+  {"type": "test.expect", "sun": [0.653, 0.559, -0.510], "sunLit": true},
+
+  {"type": "editor.entity.delete", "id": "Sun"},
+  {"type": "test.wait", "frames": 5},
+  {"type": "test.expect", "sun": [0, 1, 0], "sunLit": true},
+  {"type": "editor.undo"},
+  {"type": "test.wait", "frames": 5},
+  {"type": "test.expect", "sun": [0.653, 0.559, -0.510], "sunLit": true},
+  {"type": "test.exit"}
+]

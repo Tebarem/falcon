@@ -1,0 +1,116 @@
+{
+ "format": 1,
+ "name": "Dust",
+ "entities": [
+  {
+   "id": "0",
+   "name": "Dust",
+   "kind": "empty",
+   "particleEffect": {
+    "maxParticles": 3500,
+    "lifetime": {
+     "mode": "range",
+     "a": 4,
+     "b": 10
+    },
+    "randomVelocity": 0.7,
+    "damping": 1.4,
+    "rotation": true,
+    "initialRoll": {
+     "mode": "range",
+     "a": 0,
+     "b": 360
+    },
+    "roll": {
+     "mode": "range",
+     "a": -10,
+     "b": 10
+    },
+    "color": true,
+    "gradient": {
+     "mode": "gradient",
+     "gradientA": {
+      "colors": [
+       [
+        0,
+        0.5,
+        0.46,
+        0.41
+       ],
+       [
+        1,
+        0.6,
+        0.57,
+        0.53
+       ]
+      ],
+      "alphas": [
+       [
+        0,
+        0
+       ],
+       [
+        0.08,
+        0.6
+       ],
+       [
+        0.5,
+        0.36
+       ],
+       [
+        1,
+        0
+       ]
+      ]
+     }
+    },
+    "size": true,
+    "initialScale": {
+     "mode": "range",
+     "a": 1.4,
+     "b": 2.6
+    },
+    "scale": {
+     "mode": "curve",
+     "curveA": [
+      [
+       0,
+       0.5
+      ],
+      [
+       0.25,
+       1.5
+      ],
+      [
+       1,
+       3
+      ]
+     ]
+    },
+    "force": true,
+    "forceDirection": [
+     0.4,
+     0.15,
+     0
+    ]
+   },
+   "particleSphereEmitter": {
+    "loop": true,
+    "burst": 0,
+    "rate": 0,
+    "radius": 1.2,
+    "velocity": {
+     "mode": "range",
+     "a": 0.4,
+     "b": 3
+    }
+   },
+   "particleSprite": {
+    "material": "Assets/Effects/Puff.fmat",
+    "blend": "alpha",
+    "lit": true,
+    "depthFeather": 1.5
+   }
+  }
+ ]
+}

@@ -1,6 +1,6 @@
 # The sample game as a checkout has it: the files git tracks under FROM, copied to TO (emptied
 # first). No Cache, cooked scene or Build comes along, so the editor must make them from the rest.
-#   cmake -DFROM=<repo>/samples/Dronefall -DTO=<dir> -P sample_game_copy.cmake
+#   cmake -DFROM=<repo>/samples/Dronefall -DTO=<dir> [-DLEAST=<files>] -P sample_game_copy.cmake
 file(REMOVE_RECURSE "${TO}")
 file(MAKE_DIRECTORY "${TO}")
 find_program(git git)
@@ -25,7 +25,10 @@ foreach(f IN LISTS files)
   file(COPY "${FROM}/${f}" DESTINATION "${dir}")
   math(EXPR count "${count} + 1")
 endforeach()
-if(count LESS 20)
+if(NOT DEFINED LEAST)
+  set(LEAST 20)
+endif()
+if(count LESS LEAST)
   message(FATAL_ERROR "sample game: only ${count} files found in ${FROM}")
 endif()
 message(STATUS "sample game: ${count} files copied to ${TO}")

@@ -8,8 +8,9 @@
 // Rough surfaces (from kRoughTrace up, all of it at kRoughProbes) take the probes' light round the
 // reflection instead: what a single ray hits is sharp, a rough reflection is a blur. So do faint
 // ones: how much of the far reflection the pixel shows (its weight's brightness, less what its
-// screen-space hit covers) below kTraceShown (all of it under half that): the probes' blur is as
-// good there, and most of a frame's pixels reflect a few percent. Without the BVH, only the
+// screen-space hit covers) below reflect.w (all of it under half that; 0.12, more while a crowd moves:
+// GpuDrivenRenderer's reflection budget): the probes' blur is as good there, and most of a frame's
+// pixels reflect a few percent. Without the BVH, only the
 // probes; without GI, the resolve's flat ambient for that direction.
 // cs_reflect puts each pixel's far reflection together from the four around it.
 
@@ -38,7 +39,6 @@ import view_common;
 
 static const float kTraceMax = 32.0;
 static const float kRoughTrace = 0.3, kRoughProbes = 0.6;
-static const float kTraceShown = 0.12;
 
 struct Probes : IProbeTextures
 {
@@ -62,7 +62,7 @@ float3 traceFar(float3 wpos, float3 n, float3 r, float roughness, float shown, u
     const Probes probes;
     const float3 toEye = normalize(view.cameraPos.xyz - wpos);
     const float rough = max(saturate((roughness - kRoughTrace) / (kRoughProbes - kRoughTrace)),
-                            1.0 - saturate(shown / kTraceShown * 2.0 - 1.0));
+                            1.0 - saturate(shown / view.reflect.w * 2.0 - 1.0));
     const float3 blurred = rough > 0.0 || view.trace.y == 0 ? probeIrradiance(view.probes, probes, wpos, n, r, toEye) : 0.0;
     if (rough >= 1.0 || view.trace.y == 0)
         return blurred;

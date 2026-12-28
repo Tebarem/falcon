@@ -2,14 +2,19 @@
 
 #include "assets/scene_pak.h"
 #include "core/jobs.h"
+#include "core/parallel.h"
 #include "core/log.h"
 #include "core/profile.h"
+#include "gpu/device.h"
 #include "gpu/gpu_memory.h"
 #include "gpu/gpu_profiler.h"
+
+#include "bvh_refit.shader.h"
 
 #include <TaskScheduler.h>
 
 #include <algorithm>
+#include <atomic>
 #include <functional>
 #include <chrono>
 #include <cmath>
@@ -75,11 +80,7 @@ std::vector<rt::BvhTriangleGpu> cookedTriangles(const ScenePak& pak, uint32_t me
     return out;
 }
 
-void transform(const float world[3][4], const float p[3], float out[3])
-{
-    for (int r = 0; r < 3; ++r)
-        out[r] = world[r][0] * p[0] + world[r][1] * p[1] + world[r][2] * p[2] + world[r][3];
-}
+using jobs::forRanges;
 
 }  // namespace
 
@@ -161,13 +162,19 @@ void SceneBvh::shutdown()
     gpumem::releaseTransferBuffer(device_, upload_);
     upload_ = nullptr;
     uploadBytes_ = 0;
+    for (SDL_GPUComputePipeline** p : {&refitRecordsPass_, &refitSubtreesPass_, &refitNodesPass_})
+        SDL_ReleaseGPUComputePipeline(device_, std::exchange(*p, nullptr));
+    for (SDL_GPUBuffer** b : {&gpuRecords_, &gpuBoxes_, &gpuLists_})
+        gpumem::releaseBuffer(device_, std::exchange(*b, nullptr));
+    gpuRecordCap_ = gpuListCap_ = 0;
+    posed_ = stale_ = wholeAsked_ = refitStaged_ = false;
+    readPoses_ = nullptr;
     blas_.clear();
     records_.clear();
     members_.clear();
     boxes_.clear();
     local_.clear();
     inTlas_.clear();
-    inTlasSlots_.clear();
     recordMesh_.clear();
     pending_.clear();
     candidates_.clear();
@@ -271,6 +278,7 @@ void SceneBvh::recheckRow(uint32_t slot)
 
 void SceneBvh::recheckCandidates()
 {
+    FX_ZONE_CAT("SceneBvh::recheckCandidates", Rendering);
     const auto& rows = *rows_;
     if (candidateAt_.size() != rows.size()) {  // (first: every row)
         candidates_.clear();
@@ -350,14 +358,22 @@ namespace {
 
 rt::Aabb worldBox(const float world[3][4], const rt::Aabb& local)
 {
-    rt::Aabb box;
-    for (int corner = 0; corner < 8; ++corner) {
-        const float p[3] = {(corner & 1) ? local.hi[0] : local.lo[0], (corner & 2) ? local.hi[1] : local.lo[1],
-                            (corner & 4) ? local.hi[2] : local.lo[2]};
-        float w[3];
-        transform(world, p, w);
-        box.grow(w);
+    // The box round its eight corners: along each world axis, each of its own axes adds the smaller
+    // or the larger of its two ends (the same floats as going through the corners).
+    float lo[3], hi[3];
+    for (int r = 0; r < 3; ++r) {
+        float a[3], b[3];
+        for (int c = 0; c < 3; ++c) {
+            const float x = world[r][c] * local.lo[c], y = world[r][c] * local.hi[c];
+            a[c] = x < y ? x : y;
+            b[c] = x < y ? y : x;
+        }
+        lo[r] = a[0] + a[1] + a[2] + world[r][3];
+        hi[r] = b[0] + b[1] + b[2] + world[r][3];
     }
+    rt::Aabb box;
+    box.grow(lo);
+    box.grow(hi);
     return box;
 }
 
@@ -379,6 +395,12 @@ const float kIdentity[3][4] = {{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}};
 
 void SceneBvh::snapshot()
 {
+    FX_ZONE_CAT("SceneBvh::snapshot", Rendering);
+    if (posed_ && readPoses_)
+        readPoses_();
+    jobIn_.posed = posed_;
+    posesMoved_ = false;
+    lastBuild_ = Clock::now();
     const auto& rows = *rows_;
     if (!candidatesSorted_) {
         std::sort(candidates_.begin(), candidates_.end());
@@ -386,15 +408,17 @@ void SceneBvh::snapshot()
             candidateAt_[candidates_[i]] = i + 1;
         candidatesSorted_ = true;
     }
-    jobIn_.rows.clear();
-    for (const uint32_t s : candidates_)
-        if (include(s, rows[s])) {
-            TlasInput::Row r;
-            r.slot = s;
+    jobIn_.slots = uint32_t(rows.size());
+    jobIn_.rows.resize(candidates_.size());
+    forRanges(uint32_t(candidates_.size()), 2048, [&](uint32_t first, uint32_t end) {
+        for (uint32_t i = first; i < end; ++i) {
+            const uint32_t s = candidates_[i];
+            TlasInput::Row& r = jobIn_.rows[i];
+            r.slot = include(s, rows[s]) ? s : ~0u;
             r.mesh = rows[s].mesh;
             std::memcpy(r.world, rows[s].world, sizeof(r.world));
-            jobIn_.rows.push_back(r);
         }
+    });
     jobIn_.extra = extra_;
     rebuild_ = false;
     moved_.clear();  // (the build reads the rows as they are now)
@@ -429,7 +453,8 @@ void SceneBvh::buildTlas(const TlasInput& in, TlasOutput& out) const
         base.push_back(r);
     };
     for (const TlasInput::Row& r : in.rows)
-        add(r.slot, r.slot, r.world, r.mesh);
+        if (r.slot != ~0u)
+            add(r.slot, r.slot, r.world, r.mesh);
     for (uint32_t e = 0; e < in.extra.size(); ++e) {
         const ExtraInstance& x = in.extra[e];
         if (x.mesh < blas_.size() && !blas_[x.mesh].triangles.empty())
@@ -493,18 +518,62 @@ void SceneBvh::buildTlas(const TlasInput& in, TlasOutput& out) const
         out.tlas.order[i] = uint32_t(i);
     }
     rt::links(out.tlas, uint32_t(done.size()), out.links);
+    rt::pieces(out.tlas, 512, out.pieces);
     out.bySlot.clear();
     for (uint32_t i = 0; i < uint32_t(out.members.size()); ++i)
         if (!(out.members[i] & kExtraBit))
             out.bySlot.push_back({out.members[i], i});
     std::sort(out.bySlot.begin(), out.bySlot.end());
     out.raw = rt::sahRaw(out.tlas);
+    // For a refit on the GPU: subtrees small enough for a thread each, then what is above them by height.
+    out.gpuRecords.resize(out.members.size());
+    for (size_t i = 0; i < out.members.size(); ++i) {
+        GpuRecord& r = out.gpuRecords[i];
+        std::memcpy(r.lo, out.local[i].lo, sizeof(r.lo));
+        std::memcpy(r.hi, out.local[i].hi, sizeof(r.hi));
+        r.slot = out.members[i] & kExtraBit ? ~0u : out.members[i];
+        r.pad = 0;
+    }
+    rt::RefitPieces small;
+    rt::pieces(out.tlas, 48, small);
+    out.gpuLists.clear();
+    for (const auto& [first, end] : small.subtrees) {
+        out.gpuLists.push_back(first);
+        out.gpuLists.push_back(end);
+    }
+    out.gpuLevels.assign(1, {0u, uint32_t(small.subtrees.size())});
+    std::vector<uint32_t> height(out.tlas.nodes.size(), 0);
+    std::vector<std::vector<uint32_t>> levels;
+    for (const uint32_t n : small.above) {  // (children first)
+        uint32_t h = 0;
+        for (const uint32_t c : {out.tlas.nodes[n].left, out.tlas.nodes[n].right})
+            if (!(c & rt::kLeafBit))
+                h = std::max(h, height[c]);
+        height[n] = h + 1;
+        if (levels.size() <= h)
+            levels.resize(h + 1);
+        levels[h].push_back(n);
+    }
+    for (const std::vector<uint32_t>& level : levels) {
+        out.gpuLevels.push_back({uint32_t(out.gpuLists.size()), uint32_t(level.size())});
+        out.gpuLists.insert(out.gpuLists.end(), level.begin(), level.end());
+    }
+    // Which slots it has, and where their records are.
+    out.inTlas.assign(in.slots, 0);
+    for (const TlasInput::Row& r : in.rows)
+        if (r.slot < in.slots)
+            out.inTlas[r.slot] = 1;
+    out.bySlotAt.resize(in.slots);
+    for (uint32_t i = uint32_t(out.bySlot.size()); i-- > 0;)
+        if (out.bySlot[i].first < in.slots)
+            out.bySlotAt[out.bySlot[i].first] = i;
     out.instances = uint32_t(memberIds.size());
     out.ms = msSince(t0);
 }
 
 void SceneBvh::land()
 {
+    FX_ZONE_CAT("SceneBvh::land", Rendering);
     std::swap(tlas_, jobOut_.tlas);
     std::swap(members_, jobOut_.members);
     std::swap(recordMesh_, jobOut_.meshes);
@@ -512,21 +581,17 @@ void SceneBvh::land()
     std::swap(local_, jobOut_.local);
     std::swap(boxes_, jobOut_.boxes);
     std::swap(links_, jobOut_.links);
+    std::swap(pieces_, jobOut_.pieces);
     std::swap(bySlot_, jobOut_.bySlot);
+    std::swap(refitRecordData_, jobOut_.gpuRecords);
+    std::swap(refitLists_, jobOut_.gpuLists);
+    std::swap(refitLevels_, jobOut_.gpuLevels);
+    refitStaged_ = false;
+    if (!jobIn_.posed)
+        stale_ = wholeAsked_ = false;
     tlasRaw_ = jobOut_.raw;
-    const auto& rows = *rows_;
-    if (inTlas_.size() != rows.size()) {
-        inTlas_.assign(rows.size(), 0);
-        inTlasSlots_.clear();
-    }
-    for (const uint32_t s : inTlasSlots_)
-        inTlas_[s] = 0;
-    inTlasSlots_.clear();
-    for (const TlasInput::Row& r : jobIn_.rows)
-        if (r.slot < inTlas_.size() && !inTlas_[r.slot]) {
-            inTlas_[r.slot] = 1;
-            inTlasSlots_.push_back(r.slot);
-        }
+    std::swap(inTlas_, jobOut_.inTlas);
+    std::swap(bySlotAt_, jobOut_.bySlotAt);
     // Rows moved while it was built (refit into the last TLAS): into this one too.
     moved_.insert(moved_.end(), movedDuringBuild_.begin(), movedDuringBuild_.end());
     movedDuringBuild_.clear();
@@ -542,10 +607,12 @@ void SceneBvh::land()
     // never points into a BLAS it was not built for.
     if (!ensureBuffer(uint32_t(tlas_.nodes.size()), uint32_t(records_.size()), nodeTop_, triTop_))
         return;
-    for (size_t i = 0; i < records_.size(); ++i) {
-        records_[i].nodeBase = blas_[recordMesh_[i]].nodeBase;
-        records_[i].triBase = blas_[recordMesh_[i]].triBase;
-    }
+    forRanges(uint32_t(records_.size()), 8192, [&](uint32_t first, uint32_t end) {
+        for (uint32_t i = first; i < end; ++i) {
+            records_[i].nodeBase = blas_[recordMesh_[i]].nodeBase;
+            records_[i].triBase = blas_[recordMesh_[i]].triBase;
+        }
+    });
     for (Blas& b : blas_) {
         if (b.uploaded || b.triangles.empty())
             continue;
@@ -566,9 +633,8 @@ void SceneBvh::refitTlas()
     for (const uint32_t s : moved_)
         if (s < inTlas_.size() && inTlas_[s] == 1) {
             inTlas_[s] = 2;  // (once)
-            auto it = std::lower_bound(bySlot_.begin(), bySlot_.end(), std::pair<uint32_t, uint32_t>{s, 0u});
-            for (; it != bySlot_.end() && it->first == s; ++it)
-                refitRecords_.push_back(it->second);
+            for (size_t i = bySlotAt_[s]; i < bySlot_.size() && bySlot_[i].first == s; ++i)
+                refitRecords_.push_back(bySlot_[i].second);
         }
     for (const uint32_t s : moved_)
         if (s < inTlas_.size() && inTlas_[s] == 2)
@@ -576,15 +642,17 @@ void SceneBvh::refitTlas()
     moved_.clear();
     if (refitRecords_.empty())
         return;
-    bool degenerate = false;
-    for (const uint32_t i : refitRecords_) {
-        const uint32_t s = members_[i];
-        if (!inverse(rows[s].world, records_[i])) {
-            degenerate = true;  // (scaled to nothing: dropped by a rebuild)
-            continue;
+    std::atomic<bool> degenerate = false;
+    forRanges(uint32_t(refitRecords_.size()), 512, [&](uint32_t first, uint32_t end) {
+        for (uint32_t k = first; k < end; ++k) {
+            const uint32_t i = refitRecords_[k], s = members_[i];
+            if (!inverse(rows[s].world, records_[i])) {
+                degenerate = true;  // (scaled to nothing: dropped by a rebuild)
+                continue;
+            }
+            boxes_[i] = worldBox(rows[s].world, local_[i]);
         }
-        boxes_[i] = worldBox(rows[s].world, local_[i]);
-    }
+    });
     // A few: only their leaves' paths to the root are refit, and only those go up (a whole refit
     // and upload of a 17k-record tree for the player moving was ~1.5 ms a frame).
     const bool partial = refitRecords_.size() * 16 < records_.size() && links_.parent.size() == tlas_.nodes.size();
@@ -607,8 +675,17 @@ void SceneBvh::refitTlas()
                 stage(instancesAt_ + i * kInstanceBytes, &records_[i], kInstanceBytes);
         }
     } else {
-        rt::refit(boxes_.data(), tlas_);
-        tlasRaw_ = rt::sahRaw(tlas_);
+        // Many (a pile of bodies): the whole tree, its subtrees side by side, then what is above them.
+        pieceRaw_.assign(pieces_.subtrees.size(), 0.0);
+        forRanges(uint32_t(pieces_.subtrees.size()), 4, [&](uint32_t first, uint32_t end) {
+            for (uint32_t p = first; p < end; ++p)
+                pieceRaw_[p] = rt::refitRange(boxes_.data(), tlas_, pieces_.subtrees[p].first, pieces_.subtrees[p].second);
+        });
+        tlasRaw_ = 0.0;
+        for (const double raw : pieceRaw_)
+            tlasRaw_ += raw;
+        for (const uint32_t n : pieces_.above)
+            tlasRaw_ += rt::refitRange(boxes_.data(), tlas_, n, n + 1);
         tlasUploaded_ = false;
     }
     ++refitsSinceBuild_;
@@ -646,7 +723,7 @@ bool SceneBvh::ensureBuffer(uint32_t tlasNodes, uint32_t instances, uint32_t bla
     blasTrisAt_ = uint32_t(trisAt);
     gpumem::releaseBuffer(device_, buffer_);
     SDL_GPUBufferCreateInfo info = {};
-    info.usage = SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ;
+    info.usage = SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ | SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_WRITE;
     info.size = uint32_t(bytes);
     buffer_ = gpumem::createBuffer("Ray tracing", device_, &info);
     if (!buffer_) {
@@ -681,12 +758,32 @@ void SceneBvh::update(SDL_GPUCommandBuffer* cmd, bool async)
         return;
     FX_ZONE_CAT("SceneBvh::update", Rendering);
     recheckCandidates();
+    bool landed = false;
     if (job_ && (!async || job_->GetIsComplete())) {
         jobs::scheduler().WaitforTask(job_.get());
         job_.reset();
         land();
+        landed = true;
     }
     const bool building = job_ != nullptr;
+    // (While frames are not to repeat: the next build starts a frame after the last landed, each of them work for
+    // this thread; and while a crowd moves, of which some come and go all the time, not at once.)
+    const bool waits = async && (landed || (posed_ && Clock::now() - lastBuild_ < std::chrono::milliseconds(200)));
+    if (posed_) {
+        stale_ = true;
+        wholeAsked_ = false;
+        // (they move on: the tree fits them less and less)
+        if (posesMoved_ && Clock::now() - lastBuild_ > std::chrono::seconds(1))
+            rebuild_ = true;
+    } else if (stale_ && !wholeAsked_) {
+        wholeAsked_ = true;
+        rebuild_ = true;
+    }
+    if (stale_ && !moved_.empty()) {  // (the GPU's refit reads its rows as they are)
+        if (building)
+            movedDuringBuild_.insert(movedDuringBuild_.end(), moved_.begin(), moved_.end());
+        moved_.clear();
+    }
     // Moved rows: refit (while a build runs, into this TLAS and, once it lands, into that one),
     // unless a build starts now and reads them as they are.
     if (!moved_.empty() && (building || async || !(rebuild_ || !pending_.empty()))) {
@@ -695,7 +792,7 @@ void SceneBvh::update(SDL_GPUCommandBuffer* cmd, bool async)
         refitTlas();
     }
     flush(cmd);  // (before applyPending replaces BLASes the writes read)
-    if (!building && (rebuild_ || !pending_.empty())) {
+    if (!building && !waits && (rebuild_ || !pending_.empty())) {
         applyPending();
         snapshot();
         if (async) {
@@ -703,6 +800,7 @@ void SceneBvh::update(SDL_GPUCommandBuffer* cmd, bool async)
                 FX_ZONE_CAT("TLAS build", Rendering);
                 buildTlas(jobIn_, jobOut_);
             }));
+            job_->m_Priority = enki::TASK_PRIORITY_LOW;  // (long: not in the way of a frame's own tasks)
             jobs::scheduler().AddTaskSetToPipe(job_.get());
         } else {
             buildTlas(jobIn_, jobOut_);
@@ -710,6 +808,8 @@ void SceneBvh::update(SDL_GPUCommandBuffer* cmd, bool async)
             flush(cmd);
         }
     }
+    if (stale_)
+        refitOnGpu(cmd);
     if (writes_.empty() && upload_ && uploadBytes_ > (16u << 20) && ++uploadIdle_ > 600) {
         // A big transfer buffer (the load's) is not kept long once nothing needs it.
         gpumem::releaseTransferBuffer(device_, upload_);
@@ -718,8 +818,106 @@ void SceneBvh::update(SDL_GPUCommandBuffer* cmd, bool async)
     }
 }
 
+bool SceneBvh::initRefit(const GpuDevice& gpu)
+{
+    refitRecordsPass_ = gpu.createComputePipeline(shaders::bvh_refit_cs_records);
+    refitSubtreesPass_ = gpu.createComputePipeline(shaders::bvh_refit_cs_subtrees);
+    refitNodesPass_ = gpu.createComputePipeline(shaders::bvh_refit_cs_nodes);
+    return refitRecordsPass_ && refitSubtreesPass_ && refitNodesPass_;
+}
+
+void SceneBvh::setPosed(bool posed, bool moved, uint32_t every, std::function<void()> readPoses)
+{
+    posesMoved_ |= moved;
+    posesMoving_ = moved;
+    refitEvery_ = every;
+    posed_ = posed && refitNodesPass_;
+    readPoses_ = std::move(readPoses);
+}
+
+bool SceneBvh::stageRefit()
+{
+    FX_ZONE_CAT("SceneBvh::stageRefit", Rendering);
+    if (refitStaged_)
+        return true;
+    const uint32_t records = uint32_t(refitRecordData_.size()), lists = uint32_t(refitLists_.size());
+    const auto make = [&](SDL_GPUBuffer*& b, uint32_t bytes, bool written, const char* name) {
+        gpumem::releaseBuffer(device_, b);
+        SDL_GPUBufferCreateInfo info = {};
+        info.usage = SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ | (written ? SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_WRITE : 0u);
+        info.size = bytes;
+        b = gpumem::createBuffer("Ray tracing", device_, &info);
+        if (b)
+            gpumem::setBufferName(device_, b, name);
+    };
+    if (records > gpuRecordCap_) {
+        gpuRecordCap_ = records + records / 2 + 64;
+        make(gpuRecords_, gpuRecordCap_ * uint32_t(sizeof(GpuRecord)), false, "bvh refit records");
+        make(gpuBoxes_, gpuRecordCap_ * 32, true, "bvh refit boxes");
+    }
+    if (lists > gpuListCap_) {
+        gpuListCap_ = lists + lists / 2 + 64;
+        make(gpuLists_, gpuListCap_ * 4, false, "bvh refit lists");
+    }
+    if (!gpuRecords_ || !gpuBoxes_ || !gpuLists_) {
+        gpuRecordCap_ = gpuListCap_ = 0;
+        return false;
+    }
+    gpuBoxData_.resize(size_t(records) * 8);
+    forRanges(records, 8192, [&](uint32_t first, uint32_t end) {
+        for (uint32_t i = first; i < end; ++i) {
+            std::memcpy(&gpuBoxData_[size_t(i) * 8], boxes_[i].lo, 12);
+            std::memcpy(&gpuBoxData_[size_t(i) * 8 + 4], boxes_[i].hi, 12);
+        }
+    });
+    writes_.push_back({0, records * uint32_t(sizeof(GpuRecord)), refitRecordData_.data(), gpuRecords_});
+    writes_.push_back({0, records * 32, gpuBoxData_.data(), gpuBoxes_});
+    writes_.push_back({0, lists * 4, refitLists_.data(), gpuLists_});
+    refitStaged_ = true;
+    return true;
+}
+
+void SceneBvh::refitOnGpu(SDL_GPUCommandBuffer* cmd)
+{
+    if (!ready() || refitRecordData_.empty() || !refitNodesPass_)
+        return;
+    if (!refitStaged_) {
+        if (!stageRefit())
+            return;
+        flush(cmd);
+    } else if (posesMoving_ && ++refitTurn_ < refitEvery_) {
+        return;
+    }
+    refitTurn_ = 0;
+    FX_GPU_PASS(cmd, "bvh refit");
+    struct {
+        uint32_t count, first, nodesAt, recordsAt;
+    } u = {uint32_t(refitRecordData_.size()), 0, tlasNodesAt_, instancesAt_};
+    // (a pass each: every one reads what the one before wrote)
+    const auto run = [&](SDL_GPUComputePipeline* pipeline) {
+        if (!u.count)
+            return;
+        SDL_PushGPUComputeUniformData(cmd, 0, &u, sizeof(u));
+        const SDL_GPUStorageBufferReadWriteBinding rw[2] = {{buffer_, false}, {gpuBoxes_, false}};
+        SDL_GPUComputePass* pass = SDL_BeginGPUComputePass(cmd, nullptr, 0, rw, 2);
+        SDL_BindGPUComputePipeline(pass, pipeline);
+        SDL_GPUBuffer* const ro[3] = {pak_->sceneBuffer(), gpuRecords_, gpuLists_};
+        SDL_BindGPUComputeStorageBuffers(pass, 0, ro, 3);
+        SDL_DispatchGPUCompute(pass, (u.count + 63) / 64, 1, 1);
+        SDL_EndGPUComputePass(pass);
+    };
+    run(refitRecordsPass_);
+    for (size_t l = 0; l < refitLevels_.size(); ++l) {
+        u.first = refitLevels_[l].first;
+        u.count = refitLevels_[l].second;
+        run(l ? refitNodesPass_ : refitSubtreesPass_);
+    }
+    ++stats_.tlasRefits;
+}
+
 void SceneBvh::flush(SDL_GPUCommandBuffer* cmd)
 {
+    FX_ZONE_CAT("SceneBvh::flush", Rendering);
     if (!buffer_) {
         writes_.clear();
         return;
@@ -759,18 +957,33 @@ void SceneBvh::flush(SDL_GPUCommandBuffer* cmd)
     }
     uint8_t* mapped = static_cast<uint8_t*>(SDL_MapGPUTransferBuffer(device_, upload_, true));
     if (mapped) {
+        // (A whole tree is megabytes: by several threads.)
+        struct Part {
+            uint8_t* to;
+            const uint8_t* from;
+            uint32_t bytes;
+        };
+        std::vector<Part> parts;
         uint32_t at = 0;
         for (const Write& w : writes_) {
-            std::memcpy(mapped + at, w.src, w.bytes);
+            for (uint32_t done = 0; done < w.bytes; done += 256u << 10)
+                if (total > (512u << 10))
+                    parts.push_back({mapped + at + done, static_cast<const uint8_t*>(w.src) + done, std::min(w.bytes - done, 256u << 10)});
+                else if (!done)
+                    std::memcpy(mapped + at, w.src, w.bytes);
             at += w.bytes;
         }
+        forRanges(uint32_t(parts.size()), 1, [&](uint32_t first, uint32_t end) {
+            for (uint32_t i = first; i < end; ++i)
+                std::memcpy(parts[i].to, parts[i].from, parts[i].bytes);
+        });
         SDL_UnmapGPUTransferBuffer(device_, upload_);
         FX_GPU_PASS(cmd, "bvh upload");
         SDL_GPUCopyPass* copy = SDL_BeginGPUCopyPass(cmd);
         at = 0;
         for (const Write& w : writes_) {
             const SDL_GPUTransferBufferLocation src = {upload_, at};
-            const SDL_GPUBufferRegion dst = {buffer_, w.offset, w.bytes};
+            const SDL_GPUBufferRegion dst = {w.to ? w.to : buffer_, w.offset, w.bytes};
             SDL_UploadToGPUBuffer(copy, &src, &dst, false);
             at += w.bytes;
         }

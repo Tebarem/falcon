@@ -459,7 +459,10 @@ void ProbeGi::update(SDL_GPUCommandBuffer* cmd, const SceneBvh& bvh, const Light
             markRegion(wake_, Mark::Wake);
             pendingWake_ = false;
         }
-        schedule();
+        if (settings.hold)
+            entries_.clear();
+        else
+            schedule();
     }
     lastUpdates_ = uint32_t(entries_.size());
 

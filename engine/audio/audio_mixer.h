@@ -71,6 +71,7 @@ struct AudioVoiceParams {
     float minDistance = 1.0f, maxDistance = 100.0f;
     AudioBus bus = AudioBus::Sfx;
     uint32_t flags = 0;
+    float start = 0.0f;   // where in the clip it begins (0 .. 1: the share of it)
     float toneHz = 0.0f;  // no clip: a sine at this frequency, amplitude 1 (tests)
     AudioStream* stream = nullptr;  // (X4) no clip: what a script writes (pitch does not apply)
 };

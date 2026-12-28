@@ -1,0 +1,18 @@
+{
+ "format": 1,
+ "name": "Earth",
+ "baseColor": [
+  0.2,
+  0.15,
+  0.1,
+  1
+ ],
+ "metallic": 0,
+ "roughness": 1,
+ "acoustic": {
+  "preset": "concrete"
+ },
+ "surface": {
+  "preset": "concrete"
+ }
+}

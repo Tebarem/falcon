@@ -115,6 +115,8 @@ public:
 
     // The water at world point p (its x, z; depth is measured from p.y), at the simulation's time.
     WaterSample sample(float3 p) const;
+    // No body's surface is above this at any time: what floats is looked for below it.
+    float top() const;
     bool inside(const Body& b, float x, float z) const;
     // The point of a body's still surface nearest world point p (inside its outline: right below
     // or above p; an ocean: always).

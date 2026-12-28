@@ -1,0 +1,29 @@
+{
+ "format": 1,
+ "name": "Concrete",
+ "baseColor": [
+  0.93,
+  0.95,
+  1,
+  1
+ ],
+ "metallic": 0,
+ "roughness": 1,
+ "roughnessMin": 0.6,
+ "size": [
+  3,
+  3
+ ],
+ "textures": {
+  "baseColor": "Assets/Materials/Textures/Grey Plaster/color.jpg",
+  "normal": "Assets/Materials/Textures/Grey Plaster/normal.jpg",
+  "metallicRoughness": "Assets/Materials/Textures/Grey Plaster/arm.jpg",
+  "occlusion": "Assets/Materials/Textures/Grey Plaster/arm.jpg"
+ },
+ "acoustic": {
+  "preset": "concrete"
+ },
+ "surface": {
+  "preset": "concrete"
+ }
+}

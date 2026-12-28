@@ -232,7 +232,8 @@ void watch()
         if (at == 0)
             continue;
         const uint64_t beat = g_beats.load();
-        const double stopped = double(SDL_GetTicksNS() - at) * 1e-9;
+        // (signed: SDL's clock starts again at 0 once SDL has quit, just before stop())
+        const double stopped = double(int64_t(SDL_GetTicksNS() - at)) * 1e-9;
         if (beat != reportedBeat && stopped >= g_seconds) {
             reportedBeat = beat;
             again = false;

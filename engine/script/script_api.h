@@ -11,7 +11,7 @@
 
 extern "C" {
 
-inline constexpr uint32_t kFxScriptApiVersion = 51;
+inline constexpr uint32_t kFxScriptApiVersion = 54;
 
 // (v17) A character handle (animCharacter): every animation call that takes a character's entity
 // takes one instead, and skips finding the character (its skinned record) from the entity. The
@@ -164,6 +164,18 @@ struct FxPerfStats {
     float ramProcessMB, ramUsedMB, ramTotalMB;  // process: in physical RAM (Task Manager's figure)
     float vramProcessMB, vramTotalMB;
     float ramProcessCommittedMB;                 // process: all its private memory, committed
+};
+
+// (v52) The physics world (PhysicsWorld::stats()).
+struct FxPhysicsStats {
+    uint32_t bodies, awake;  // spawned ones; awake ones of all
+    uint32_t contacts;       // between awake bodies
+    uint32_t gpuContacts;    // whose last step ran on the GPU (0: a CPU step)
+    uint32_t steps;          // so far
+    float stepMs;            // the last step's time, start to end
+    float gpuMs;             // its work on the GPU
+    float mainMs;            // what of the step the main thread did or waited for (all, unless it ran in the background)
+    double totalMs;          // all steps' time
 };
 
 // (v18) A cached reference to an entity's component (flecs' ecs_ref_t): refGet finds it again only
@@ -725,6 +737,20 @@ struct FxNativeApi {
     uint32_t (*meshBatchCreate)(void* ctx, const char* utf8Mesh, const char* utf8Material, uint32_t flags);
     uint32_t (*meshBatchDraw)(void* ctx, uint32_t batch, const float* rows12, const uint32_t* tints, uint32_t count);
     void (*meshBatchDestroy)(void* ctx, uint32_t batch);
+    // (v52) The physics steps' cost, and where they run: those with at least `contacts` awake contacts on
+    // the GPU (-1: none); 0 when no GPU does it here.
+    void (*physicsStats)(void* ctx, FxPhysicsStats* out);
+    int32_t (*physicsGpu)(void* ctx, int32_t contacts);
+    // (v53) Pieces of something that broke, many at once (PhysicsWorld::spawnPieces; `pieces` as its Piece,
+    // 19 words each), their entities in `entities` (may be null); entities for so many made beforehand; a blast
+    // that throws spawned bodies; a scene mesh's index (-1: none by that name).
+    void (*piecesSpawn)(void* ctx, const void* pieces, uint32_t count, uint64_t* entities);
+    uint32_t (*piecesReserve)(void* ctx, uint32_t count);
+    void (*blast)(void* ctx, const float* center3, float radius, float speed);
+    int32_t (*meshFind)(void* ctx, const char* utf8Mesh);
+    // (v54) A body's velocity and its turning (3 floats each); as of the last step while one runs, without waiting
+    // for it (spawned bodies). 0: no body.
+    int32_t (*bodyMotion)(void* ctx, uint64_t entity, float* linear3, float* angular3);
 };
 
 struct FxManagedApi {

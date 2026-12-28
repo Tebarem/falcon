@@ -31,6 +31,7 @@ void init(uint32_t threads)
     g_scheduler = new enki::TaskScheduler();
     enki::TaskSchedulerConfig config;
     config.numTaskThreadsToCreate = g_threads - 1;  // the calling thread works too
+    config.numExternalTaskThreads = 2;  // (physics worlds' step threads: a scene and the next one loading)
     // Worker names for the profiler's timeline (and debuggers).
     config.profilerCallbacks.threadStart = [](uint32_t threadnum) {
         dmath::setupFloatingPoint();  // (MXCSR is per thread: the simulation's steps run here too)

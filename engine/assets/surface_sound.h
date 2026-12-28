@@ -29,6 +29,8 @@ struct SurfaceSound {
     float frequency = 600.0f;  // the ringing's base pitch (Hz)
     float decay = 0.12f;       // how long it rings (s)
     float noise = 0.3f;        // the share of a hit that is noise (dirt, gravel) rather than tone (metal, glass)
+
+    bool operator==(const SurfaceSound&) const = default;
 };
 
 struct SurfacePreset {

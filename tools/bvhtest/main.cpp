@@ -3,6 +3,7 @@
 //   falcon_bvh_test soup      random triangles, random rays: the same nearest hit
 //   falcon_bvh_test stacked   thousands of triangles in one place: the tree stays shallow enough
 //                             for the GPU's stack, and still finds every hit
+//   falcon_bvh_test pieces    a whole refit in subtrees, for several threads: the same tree
 //   falcon_bvh_test refit     triangles moved, the tree refit: the same hits as brute force
 //   falcon_bvh_test partial   a few boxes moved, only their paths refit: the same tree as a
 //                             whole refit, and the same cost
@@ -232,6 +233,54 @@ void partialTest()
     check(std::fabs(a - b) <= 1e-3f * b, "partial: the same cost as a whole refit");
 }
 
+void piecesTest()
+{
+    // A whole refit in pieces, the subtrees in any order: the same nodes and cost as one pass.
+    std::mt19937 rng(9);
+    std::uniform_real_distribution<float> at(-50.0f, 50.0f), size(0.1f, 2.0f);
+    int differ = 0, wrong = 0;
+    float worst = 0.0f;
+    for (const uint32_t count : {1u, 2u, 3u, 40u, 5000u, 20000u}) {
+        std::vector<Aabb> boxes(count);
+        auto scatter = [&] {
+            for (Aabb& b : boxes) {
+                const float c[3] = {at(rng), at(rng), at(rng)}, s = size(rng);
+                const float lo[3] = {c[0] - s, c[1] - s, c[2] - s}, hi[3] = {c[0] + s, c[1] + s, c[2] + s};
+                b = {};
+                b.grow(lo);
+                b.grow(hi);
+            }
+        };
+        scatter();
+        Bvh whole;
+        build(boxes.data(), count, 1, whole);
+        Bvh inPieces = whole;
+        RefitPieces p;
+        pieces(inPieces, 512, p);
+        std::vector<int> seen(inPieces.nodes.size(), 0);
+        for (const auto& [first, end] : p.subtrees)
+            for (uint32_t i = first; i < end; ++i)
+                ++seen[i];
+        for (const uint32_t n : p.above)
+            ++seen[n];
+        wrong += std::count_if(seen.begin(), seen.end(), [](int n) { return n != 1; }) != 0;
+        scatter();
+        refit(boxes.data(), whole);
+        std::shuffle(p.subtrees.begin(), p.subtrees.end(), rng);
+        double raw = 0.0;
+        for (const auto& [first, end] : p.subtrees)
+            raw += refitRange(boxes.data(), inPieces, first, end);
+        for (const uint32_t n : p.above)
+            raw += refitRange(boxes.data(), inPieces, n, n + 1);
+        differ += std::memcmp(inPieces.nodes.data(), whole.nodes.data(), whole.nodes.size() * sizeof(BvhNodeGpu)) != 0;
+        worst = std::max(worst, std::fabs(sahCostOf(inPieces, raw) / sahCost(whole) - 1.0f));
+    }
+    std::printf("pieces: %d trees differ, %d not covered once, cost off by %.6f at most\n", differ, wrong, double(worst));
+    check(differ == 0, "pieces: the same nodes as a whole refit");
+    check(wrong == 0, "pieces: every node in one piece");
+    check(worst < 1e-3f, "pieces: the same cost as a whole refit");
+}
+
 void edgesTest()
 {
     // A 64 x 64 grid of quads (two triangles each) on z = 0: rays straight down through every
@@ -292,6 +341,7 @@ int main(int argc, char** argv)
     run("stacked", stackedTest);
     run("refit", refitTest);
     run("partial", partialTest);
+    run("pieces", piecesTest);
     run("edges", edgesTest);
     run("small", smallTest);
     if (!ran) {

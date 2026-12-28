@@ -32,7 +32,7 @@ component Parent
 # as its light visibly does, from the intensity). Spot angles are half angles in degrees.
 # flags: 1 = casts shadows (up to 32 point / spot lights get a shadow slot), 2 = hidden (editor).
 # The first directional light is the sun (its virtual shadow map and the GI's light); there
-# is one.
+# is one. A scene without any gets a default sun, which gives way to any other directional light.
 component Light
     u32 type
     f32 color[3]

@@ -2,8 +2,8 @@
 
 #include "assets/material_asset.h"
 #include "assets/scene_pak.h"
-#include "audio/procedural_synth.h"
 #include "core/log.h"
+#include "core/profile.h"
 #include "editor/material_library.h"
 #include "terrain/terrain.h"
 #include "terrain/terrain_layers.h"
@@ -11,6 +11,7 @@
 #include "scene/scene.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
@@ -84,6 +85,7 @@ bool AudioSystem::init(const AudioConfig& config)
                 return materialAcoustics(fmat, preset, out);
             },
             true, config.synchronousReflections);
+    synchronous_ = config.synchronousReflections;
     freeReflectionSlots_.clear();
     for (int s = int(steam_->reflectionSlots()); s-- > 0;)
         freeReflectionSlots_.push_back(s);
@@ -105,6 +107,7 @@ void AudioSystem::shutdown()
     simulated_.clear();
     materialCache_.clear();
     steam_->shutdown();
+    rubble_.clear();
     clips_.clear();
     sounds_.clear();
     sceneVoices_.clear();
@@ -246,7 +249,7 @@ AudioVoice AudioSystem::play(uint32_t id, const SoundPlay& how)
     return voice;
 }
 
-AudioVoice AudioSystem::launch(const AudioClip* data, const SoundParams& p, const SoundPlay& how, float gain, float pitch)
+AudioVoice AudioSystem::launch(const AudioClip* data, const SoundParams& p, const SoundPlay& how, float gain, float pitch, bool brief)
 {
     AudioVoiceParams v;
     v.gain = gain;
@@ -254,6 +257,7 @@ AudioVoice AudioSystem::launch(const AudioClip* data, const SoundParams& p, cons
     v.position = how.position;
     v.minDistance = p.minDistance;
     v.maxDistance = p.maxDistance;
+    v.start = how.start;
     v.bus = AudioBus(std::min(p.bus, 4u) + 1);
     if (p.loop || how.loop)
         v.flags |= kVoiceLoop;
@@ -272,7 +276,7 @@ AudioVoice AudioSystem::launch(const AudioClip* data, const SoundParams& p, cons
     // Placed in the world: the scene simulates what is in its way, and its echoes.
     if (voice && (v.flags & kVoiceSpatial) && !(v.flags & kVoiceListenerRelative) && (p.occlusion || p.transmission || p.reflections) &&
         scene_.active())
-        if (const uint32_t source = scene_.addSource()) {
+        if (const uint32_t source = scene_.addSource(brief || (!p.loop && !how.loop))) {
             scene_.setSource(source, how.position, p.occlusion, p.transmission, false);
             simulated_[voice] = {source, how.position, p.occlusion, p.transmission, p.reflections};
         }
@@ -477,8 +481,7 @@ void AudioSystem::update(Scene* scene, bool gameRunning, const CameraState& came
     }
     // Physics sounds while the game runs.
     if (physics_ && gameRunning && settings_.physicsSounds)
-        physicsAudio_.update(*physics_, *this, [this](const ContactSide& side, float3 point) { return surfaceOf(side, point); }, l.position,
-                             time_);
+        physicsAudio_.update(*physics_, *this, l.position, time_);
     else
         physicsAudio_.stopAll(*this);
     if (water_ && gameRunning && settings_.waterSounds)
@@ -534,7 +537,9 @@ void AudioSystem::update(Scene* scene, bool gameRunning, const CameraState& came
             s.pathing = found;
         }
     }
-    scene_.update(l.position, l);
+    const uint64_t step = physics_ ? physics_->stepIndex() : 0;
+    scene_.update(l.position, l, step != heardStep_);
+    heardStep_ = step;
     updateBake();
     for (const auto& [voice, s] : simulated_) {
         float occlusion = 1.0f, transmission[3] = {1.0f, 1.0f, 1.0f};
@@ -751,7 +756,45 @@ bool AudioSystem::pathingOf(uint64_t entity, float eq[3]) const
     return false;
 }
 
-AudioVoice AudioSystem::playSurface(const SurfaceSound& s, SurfaceKind kind, float3 position, float gain, float pitch, uint32_t seed)
+const Rubble* AudioSystem::rubble(const SurfaceSound& s)
+{
+    char key[160];
+    std::snprintf(key, sizeof key, "%.3f|%.1f|%.4f|%.3f|%d|", double(s.hardness), double(s.frequency), double(s.decay), double(s.noise), int(s.synth));
+    RubbleMade& r = rubble_[key + s.impact];
+    if (r.making.valid() && (synchronous_ || r.making.wait_for(std::chrono::seconds(0)) == std::future_status::ready)) {
+        r.rubble = r.making.get();
+        r.made = true;
+    }
+    if (r.made || r.making.valid())
+        return r.made ? &r.rubble : nullptr;
+    std::vector<const AudioClip*> hits;
+    float gain = 1.0f;
+    if (!s.impact.empty()) {
+        std::vector<std::string> paths = {s.impact};
+        if (isSoundAssetPath(s.impact)) {
+            const Sound& own = sound(s.impact);
+            paths = own.valid ? own.asset.clips : std::vector<std::string>{};
+            gain = own.valid ? dbToGain(own.asset.volume) : 1.0f;
+        }
+        for (const std::string& path : paths)
+            if (const AudioClip* clip = clips_.load(resolve(path)))
+                hits.push_back(clip);
+    }
+    // (some 10 ms of work. The clips live until shutdown, which waits for it)
+    r.making = std::async(std::launch::async, [s, hits, gain]() mutable {
+        FX_ZONE_CAT("AudioSystem::rubble", Other);
+        AudioClip made[4];
+        if (hits.empty() && s.synth)
+            for (uint32_t i = 0; i < 4; ++i) {
+                made[i] = synthImpact(s, i + 1);
+                hits.push_back(&made[i]);
+            }
+        return hits.empty() ? Rubble{} : synthRubble(hits, gain, 17u);
+    });
+    return synchronous_ ? rubble(s) : nullptr;
+}
+
+AudioVoice AudioSystem::playSurface(const SurfaceSound& s, SurfaceKind kind, float3 position, float gain, float pitch, uint32_t seed, float reach)
 {
     if (!active_)
         return 0;
@@ -760,12 +803,18 @@ AudioVoice AudioSystem::playSurface(const SurfaceSound& s, SurfaceKind kind, flo
     p.loop = loop;
     p.spatial = true;
     p.minDistance = 1.0f;
-    p.maxDistance = 60.0f;
+    p.maxDistance = 60.0f * reach;
     p.bus = 1;
     SoundPlay how;
     how.position = position;
     how.volume = gain;
     how.pitch = pitch;
+    if (loop)
+        how.start = float(seed & 0xffffu) / 65536.0f;
+    if (kind == SurfaceKind::Rubble) {
+        const Rubble* const r = rubble(s);
+        return r && r->power > 0.0f ? launch(&r->clip, p, how, gain, pitch, true) : 0;
+    }
     const std::string& path = kind == SurfaceKind::Impact ? s.impact : kind == SurfaceKind::Scrape ? s.scrape : s.roll;
     if (!path.empty()) {  // its sound: a .fsound as made (its own settings), a clip as a physics sound
         how.settings = isSoundAssetPath(path) ? nullptr : &p;
@@ -779,11 +828,12 @@ AudioVoice AudioSystem::playSurface(const SurfaceSound& s, SurfaceKind kind, flo
     std::snprintf(key, sizeof key, "%d|%.3f|%.3f|%.1f|%.4f|%.3f|%u", int(kind), double(s.hardness), double(s.roughness), double(s.frequency),
                   double(s.decay), double(s.noise), kind == SurfaceKind::Impact ? seed % 4u : 0u);
     std::unique_ptr<AudioClip>& clip = synth_[key];
+    FX_ZONE_CAT("AudioSystem::playSurface", Other);
     if (!clip)
         clip = std::make_unique<AudioClip>(kind == SurfaceKind::Impact  ? synthImpact(s, seed % 4u + 1u)
                                            : kind == SurfaceKind::Scrape ? synthScrape(s, 7u)
                                                                          : synthRoll(s, 11u));
-    return launch(clip.get(), p, how, gain, pitch);
+    return launch(clip.get(), p, how, gain, pitch, true);
 }
 
 void AudioSystem::setVoice(AudioVoice voice, float gain, float pitch, float3 position)
@@ -913,6 +963,32 @@ void AudioSystem::setScriptBusVolume(uint32_t bus, float volume)
         return;
     scriptBus_[bus] = std::max(volume, 0.0f);
     applyBusGains(listenerGain_);
+}
+
+uint64_t AudioSystem::surfaceKey(const ContactSide& side, float3 point) const
+{
+    enum : uint64_t { Material = 0, Own = 1ull << 62, Layer = 2ull << 62, Place = 3ull << 62 };
+    const auto material = [&](uint64_t slot) {
+        return pak_ && slot < pak_->instances().size() ? Material | (pak_->instances()[size_t(slot)].flags >> fpak::kInstanceMaterialShift) : Material;
+    };
+    if (side.kind == ContactOwner::Entity && ecs_) {
+        const flecs::entity e(ecs_->world(), flecs::entity_t(side.id));
+        if (!e.is_alive())
+            return Material;
+        if (const AcousticSurface* a = e.try_get<AcousticSurface>(); a && (a->flags & 8u))
+            return Own | (side.id & (Own - 1));
+        const MeshInstance* const mi = e.try_get<MeshInstance>();
+        return mi ? material(mi->gpuSlot) : Material;
+    }
+    if (side.kind == ContactOwner::Instance)
+        return material(side.id);
+    if (side.kind != ContactOwner::Ground)
+        return Material;
+    if (side.material)
+        return Layer | side.material;
+    // What the ground is there: by the metre.
+    const auto cell = [](float v) { return uint64_t(int64_t(std::floor(v))) & 0xfffff; };
+    return Place | cell(point.x) << 40 | cell(point.y) << 20 | cell(point.z);
 }
 
 SurfaceSound AudioSystem::surfaceOf(const ContactSide& side, float3 point, std::string* preset)

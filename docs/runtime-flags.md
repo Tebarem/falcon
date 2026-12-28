@@ -8,9 +8,12 @@
 | `--capture out.png [--capture-frame N]` | render with fixed time, save frame N, exit |
 | `--capture-phase P` | with TAA, capture on a frame of jitter phase P (0–7; default 7) |
 | `--capture-sequence N` | with `--capture`: frames N.. from the capture frame each saved as rendered (`out_NNNN.png`), nothing waited for (a moving view, frame by frame) |
+| `--capture-shadows` | with `--capture`: frame N three times: as it is (`out_now.png`), once its shadows have settled (`out_kept.png`), and with every shadow page rendered again (`out.png`); differences are shadows left behind |
 | `--size WxH` | window size (default 1600x900; the editor remembers its own) |
 | `--profile` | record CPU zones, GPU pass timings and counters; log averages every 2 s |
-| `--hidden` | never show the window (tests): frames render to an offscreen target instead of a swapchain image, paced by waiting for the GPU. The UI gets a browser profile of its own (removed at exit), so a test never collides with an editor that is open |
+| `--profile-hitch ms` | `--profile`, and each frame longer than this (default 25) is logged with what took it on the CPU and the GPU |
+| `--profile-frames FILE` | `--profile`, and every frame's length goes to this file at exit (CSV: ms, physics steps begun by then, whether one was under way) |
+| `--hidden` | never show the window (tests): frames render to an offscreen target instead of a swapchain image, paced by waiting for the GPU (with `--profile`, as many in flight as a window has, so that timings are a window's). The UI gets a browser profile of its own (removed at exit), so a test never collides with an editor that is open |
 | `--frames N` | exit after N frames |
 | `--scene file.fpak` | load a cooked scene; with `--project`, relative to the project (without either, a bring-up triangle runs) |
 | `--project dir` | open a project (its folder or `project.falcon`) on its startup scene, or on `--scene`; a missing scene file is cooked empty |
@@ -29,8 +32,9 @@
 | `--vt-pages N` | physical virtual-texture cache size in 136×136 pages (default 1024) |
 | `--test-lights N` | add N random point lights (many-light stress test) |
 | `--no-shadow-cache` | re-render every shadow page each frame (cache reference / worst case) |
-| `--gi-budget MS` | GPU time a frame for the probe GI's updates, learnt from what a probe costs (default 2; none in captures, test scripts and thumbnails unless given; 0: no cap). Above 0 the BVH's top level is also rebuilt on a job thread, the probes tracing the last one until it lands |
+| `--gi-budget MS` | GPU time a frame for the probe GI's updates, learnt from what a probe costs (default 2; none in captures, test scripts and thumbnails unless given; 0: no cap; given with a test script, that run is paced as when somebody plays, for timing). Above 0 the BVH's top level is also rebuilt on a job thread, the probes tracing the last one until it lands |
 | `--shadow-budget MS` | GPU time a frame for re-rendering moved lights' shadows (default 2, 0: no cap) |
+| `--shadow-movers N` | with thousands of physics bodies moving, how many of them cast shadows: the nearest to the camera (default 1024) |
 | `--moving-lights SPEED` | benchmark: the sun turns (30 degrees a second) and point and spot lights circle 1 m once a second, times SPEED |
 | `--no-reflections` | no reflection pass: specular sees the ambient |
 | `--shadowed-lights N` | local lights with virtual shadow maps (default 8, max 32) |
@@ -51,8 +55,13 @@
 | `--exposure EV` | exposure compensation on top of auto exposure |
 | `--manual-exposure X` | fixed exposure multiplier instead of auto exposure |
 | `--look base\|P,S` | AgX look: `base` (flat) or power,saturation (default 1.35,1.4) |
-| `--physics-drop N` | drop N mixed boxes and spheres in front of the start camera |
+| `--physics-drop N[,layers]` | drop N mixed boxes and spheres in front of the start camera, in so many layers (default 4) |
 | `--max-bodies N` | dynamic body pool size (default 4096) |
+| `--gpu-physics [N]` | (Windows) physics steps with at least N awake contacts run on the GPU. By itself from 25000 on, which it gets ready for in the background once a scene has half as many contacts or 5000 spawned bodies; with the flag from the first frame on, and with a fixed time step too. What runs there: finding contacts, colliding and solving them, moving the bodies, which stay there from step to step, and stopping fast ones at what they would pass through (contacts with meshes and terrain are found on the CPU and solved on the GPU; steps with awake joints stay on the CPU). A step is cut into a dozen parts that begin spread over the frames until the next one is due, unless there is no time to spare or something waits for it (a script's raycast). There bodies fall asleep only once nearly all are at rest and half of them or more can (what touches sleeps together); not with rollback or `--sim-*`, whose runs must be the same bit for bit; a project sets its own in `project.falcon`: `"physics": {"maxBodies", "maxSpheres", "gpuContacts"}` (maxSpheres: how many of the bodies, by default half; gpuContacts -1: never) |
+| `--no-gpu-physics` | every physics step on the CPU |
+| `--no-paced-physics` | a physics step on the GPU runs there at once, not spread over the frames until the next one (to compare) |
+| `--no-background-physics` | with GPU physics: steps on the main thread, which waits for them. By default they run in the background of the frames, and scripts and the render get a step's results when the next one is due (1/60 s later); reading or changing a body or casting a ray meanwhile waits for the step to end. Bodies a script enables go into the world on the step's thread too (or at once, when something asks for them before). A single long frame doesn't wait for a second step: that one comes with the next frame; when frames are long one after the other, several steps run in each |
+| `--pose-on-gpu` | the renderer poses every moving body on the GPU from a step's poses, however few and however the steps run (for tests; by default from about a thousand moving, with steps in the background) |
 | `--no-physics` | no physics world (and no dynamic pools) |
 | `--threads N` | job system threads (default: half the hardware threads) |
 | `--script game.dll` | run a C# game: managed assembly (JIT, hot reload) or NativeAOT DLL |

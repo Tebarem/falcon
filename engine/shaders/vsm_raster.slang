@@ -70,7 +70,8 @@ ShadowVsOut vs_clear(uint vertexId : SV_VertexID, uint dirtyIndex : SV_InstanceI
 {
     const uint d = state.Load((vsm.layout2.z + dirtyIndex) * 4);
     const uint e = state.Load((vsm.layout.x + d) * 4);  // the page's entry
-    const bool whole = (state.Load((vsm.layout2.w + (e >> 5)) * 4) & (1u << (e & 31))) != 0;
+    const bool whole = (state.Load((vsm.layout2.w + (e >> 5)) * 4) & (1u << (e & 31))) != 0 &&
+                       (state.Load(pageFlagsAddr(vsm, d)) & kPageFailed) == 0;
     const float2 corners[6] = { float2(0, 0), float2(1, 0), float2(0, 1), float2(1, 0), float2(1, 1), float2(0, 1) };
     ShadowVsOut o;
     o.position = atlasPosition(d, corners[vertexId], 0.0);
@@ -118,7 +119,8 @@ ShadowVsOut shadowVertex(uint index)
     const uint e = record.z;
     const uint st = state.Load(e * 4);
     ShadowVsOut o;
-    if ((st & kAllocated) == 0)  // page dropped after culling overflowed: clip the whole record
+    // Not all the page's casters fit: it is not rendered this frame. Clip the whole record.
+    if ((st & kAllocated) == 0 || (state.Load(pageFlagsAddr(vsm, st & 0xffff)) & kPageFailed) != 0)
     {
         o.position = float4(0.0, 0.0, 0.0, 1.0);
         o.clip0 = o.clip1 = o.clip2 = o.clip3 = -1.0;

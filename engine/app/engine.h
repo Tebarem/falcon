@@ -17,6 +17,7 @@ struct EngineConfig {
     uint32_t capturePhase = 7;          // with TAA: capture on this jitter phase (mod the cycle length)
     // --capture-sequence N: frames captureFrame.. captureFrame + N - 1 each written as rendered
     // (<capture>_<frame>.png), nothing waited for: what a moving view shows frame by frame.
+    bool captureShadows = false;  // the capture frame three times: shadows as they are, settled, and all rendered again
     uint32_t captureSequence = 0;
     uint32_t exitAfterFrames = 0;       // 0 = run until closed
     bool fixedTimestep = false;         // deterministic time (frame / 60) for captures
@@ -28,10 +29,12 @@ struct EngineConfig {
     bool alphaMask = true;              // off: alpha-masked materials are drawn opaque
     bool shadowCache = true;            // off: re-render every shadow page every frame
     float giBudgetMs = -1.0f;           // --gi-budget: GPU ms a frame for probe GI updates (0: no cap; -1: 2, none in captures and test scripts)
+    uint32_t shadowMovers = 1024;      // --shadow-movers: of a crowd posed on the GPU, how many cast shadows (the nearest)
     float shadowBudgetMs = 2.0f;        // --shadow-budget: GPU ms a frame for moved lights' shadows (0: no cap)
     bool reflections = true;            // off: specular sees the ambient only (--no-reflections)
     bool forceRetest = false;           // debug: exercise the occlusion re-test path for every cluster
     float lodPixels = 1.0f;
+    bool maxBodiesSet = false, gpuContactsSet = false;
     bool lodPixelsSet = false, cullPixelsSet = false;  // given on the command line (else a project's)
     bool terrainPixelsSet = false, detailDistanceSet = false;
     float detailDistance = 0.0f;        // --detail-distance: full detail, nothing culled for its size, nearer than this
@@ -52,6 +55,8 @@ struct EngineConfig {
     bool hidden = false;                // --hidden: never show the window (tests)
     bool gi = true;                     // probe GI for the ambient term (--no-gi: flat ambient)
     bool halfResAmbient = true;         // AO at half resolution (--full-res-ambient: off)
+    const char* profileFrames = nullptr;  // --profile-frames: every frame's length, to this file at exit
+    float profileHitchMs = 25.0f;       // --profile-hitch: a frame longer than this is logged with what took it
     bool profile = false;               // --profile: record zones, GPU marks and counters; log them
     uint32_t aoMode = 0;                // AoMode: 0 GTAO, 1 SSAO, 2 off
     float bloomIntensity = 0.12f;
@@ -61,6 +66,12 @@ struct EngineConfig {
     float lookSaturation = 1.4f;        // AgX look: saturation (1 = AgX base)
     bool physics = true;
     uint32_t maxBodies = 4096;          // dynamic body pool (boxes + spheres)
+    int maxSpheres = -1;                // of those, the spheres (-1: half)
+    int gpuContacts = 25000;            // physics steps with so many contacts run on the GPU (-1: never)
+    bool backgroundPhysics = true;      // with those: in the background of the frames
+    bool pacedPhysics = true;          // and spread over them
+    bool poseOnGpu = false;             // the renderer poses every moving body, however few (tests)
+    uint32_t physicsDropLayers = 4;
     uint32_t physicsDrop = 0;           // drop this many bodies in front of the camera at start
     uint32_t jobThreads = 0;            // 0 = one per performance core (estimate)
     const char* scriptPath = nullptr;   // game scripts: managed assembly (JIT) or NativeAOT DLL

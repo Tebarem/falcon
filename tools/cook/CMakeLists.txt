@@ -2,7 +2,7 @@
 # anim_core and json (falcon_engine has them) and owns the importers' implementations (cgltf,
 # stb_image, stb_image_resize, rgbcx, clusterlod, bc7enc).
 # clusterlod.h (meshoptimizer's demo) with a local patch, a simplifier override hook that
-# build_mesh.cpp uses to prune foliage. Like SDL, it is copied into the build tree and patched
+# build_mesh.cpp uses to prune foliage and to simplify everything else. Like SDL, it is copied into the build tree and patched
 # there; the submodule stays pristine.
 set(FX_CLOD_SOURCE "${CMAKE_SOURCE_DIR}/external/meshoptimizer/demo/clusterlod.h")
 set(FX_CLOD_PATCH "${CMAKE_SOURCE_DIR}/cmake/patches/meshoptimizer-clusterlod-override.patch")

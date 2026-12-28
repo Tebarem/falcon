@@ -11,7 +11,7 @@ namespace Falcon.Native;
 [StructLayout(LayoutKind.Sequential)]
 public unsafe struct FxNativeApi
 {
-    public const uint Version = 51;
+    public const uint Version = 54;
 
     public uint version;
     public uint size;
@@ -244,6 +244,16 @@ public unsafe struct FxNativeApi
     public delegate* unmanaged<nint, byte*, byte*, uint, uint> meshBatchCreate;
     public delegate* unmanaged<nint, uint, float*, uint*, uint, uint> meshBatchDraw;
     public delegate* unmanaged<nint, uint, void> meshBatchDestroy;
+    // (v52) The physics steps' cost, and where they run.
+    public delegate* unmanaged<nint, PhysicsStats*, void> physicsStats;
+    public delegate* unmanaged<nint, int, int> physicsGpu;
+    // (v53) Pieces of something that broke, many at once; a blast; a scene mesh's index.
+    public delegate* unmanaged<nint, Piece*, uint, ulong*, void> piecesSpawn;
+    public delegate* unmanaged<nint, uint, uint> piecesReserve;
+    public delegate* unmanaged<nint, float*, float, float, void> blast;
+    public delegate* unmanaged<nint, byte*, int> meshFind;
+    // (v54) A body's velocity and its turning.
+    public delegate* unmanaged<nint, ulong, float*, float*, int> bodyMotion;
 }
 
 /// <summary>(v49) What a generated world is at a point (script_api.h FxWorldPoint).</summary>

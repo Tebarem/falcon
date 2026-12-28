@@ -12,6 +12,7 @@
 // backwards).
 
 #include <cstdint>
+#include <utility>
 #include <vector>
 
 namespace fx::rt {
@@ -67,6 +68,16 @@ void links(const Bvh& bvh, uint32_t primitives, BvhLinks& out);
 // Refits only the given nodes (each with all its ancestors, highest index first: children before
 // parents), adjusting `raw` (sahRaw) by what they change. The same boxes as a whole refit.
 void refitNodes(const Aabb* boxes, Bvh& bvh, const uint32_t* nodes, size_t count, double& raw, uint32_t primitiveCost = 1);
+// A whole refit in pieces, for several threads: subtrees of up to `most` nodes (ranges of nodes, as
+// they are numbered depth first), and the nodes above them, last first. Refit every subtree, in any
+// order or at once, then the nodes above.
+struct RefitPieces {
+    std::vector<std::pair<uint32_t, uint32_t>> subtrees;  // [first, end)
+    std::vector<uint32_t> above;
+};
+void pieces(const Bvh& bvh, uint32_t most, RefitPieces& out);
+// Refits nodes [first, end), last first; returns their part of sahRaw.
+double refitRange(const Aabb* boxes, Bvh& bvh, uint32_t first, uint32_t end, uint32_t primitiveCost = 1);
 // sahCost before dividing by the root's area: a sum over the nodes, so a partial refit can keep it.
 double sahRaw(const Bvh& bvh, uint32_t primitiveCost = 1);
 float sahCostOf(const Bvh& bvh, double raw);

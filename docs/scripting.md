@@ -120,6 +120,19 @@ produces each game twice from the same source:
     (`vfx/runtime_meshes.h`): those of the project's prefabs and Model Renderers, and the built-in
     shapes in the editor. Otherwise it returns default and warns. The meshes are the game's entities:
     destroyed with them, hidden while disabled, deleted at Stop.
+  - **`Physics.SpawnPieces(pieces, entities)` (API v53):** what something breaks into, thousands at once: each a box
+    body drawn as one of the scene's meshes (`Scene.FindMesh`; at most 64 clusters; its origin the box's middle),
+    with its velocity and tint. They don't bounce. Some 0.3 us each on the calling thread; the bodies are made by the next step, on
+    its thread. When the project's boxes are out, the oldest are used again, entities and all.
+    `Physics.ReservePieces` makes the entities beforehand; `Physics.Blast` throws all spawned bodies around a point
+    with the next step. An entity a script disables takes its static body out in the same step, so pieces can
+    be put in its place at once. `samples/Demolition` is made of this.
+  - **A game's code is compiled when it is loaded,** on a thread of its own (`CodeWarmup`): .NET otherwise compiles a
+    method when it is first called, and the first explosion had a frame of 20 ms for it.
+  - **`Physics.Velocity` and `AngularVelocity` don't wait (API v54):** while a step runs in the background they
+    are a spawned body's as of the last one. Most else that asks for a body or casts a ray waits for the step.
+  - **`Physics.SetGpu` and `Physics.Stats` (API v52):** steps with at least so many contacts run on the GPU
+    (Windows; -1: none; by default those with 25,000 or more), and what steps cost. `samples/Propeller` compares the two.
   - **`MeshBatch` (API v51):** many copies of one of the scene's meshes with no entities: thousands
     of things that move each frame (a factory's belt items) or stand in rows.
     - `new MeshBatch(mesh, material, traced, shadows)` takes the mesh's reserved slots, as

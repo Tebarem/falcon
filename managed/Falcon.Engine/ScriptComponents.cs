@@ -18,6 +18,10 @@ public static unsafe class ScriptComponents
 {
     private static readonly List<Component> s_all = new();
     private static readonly Dictionary<ulong, List<Component>> s_byEntity = new();
+    // Whether a component made since the game began has its own OnCollisionEnter; by type (weak: a reload
+    // unloads them).
+    private static bool s_hitsHeard;
+    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<Type, object> s_hearsHits = new();
     private static byte[] s_buffer = new byte[16384];
 
     /// <summary>Adds a component of type T to an entity (not saved with the scene).</summary>
@@ -78,6 +82,8 @@ public static unsafe class ScriptComponents
         s_all.Add(c);
         if (!s_byEntity.TryGetValue(c.Entity.Id, out List<Component>? list))
             s_byEntity[c.Entity.Id] = list = new List<Component>(2);
+        s_hitsHeard = s_hitsHeard || (bool)s_hearsHits.GetValue(c.GetType(), static t =>
+            t.GetMethod(nameof(Component.OnCollisionEnter), [typeof(Collision)])?.DeclaringType != typeof(Component));
         list.Add(c);
     }
 
@@ -241,6 +247,8 @@ public static unsafe class ScriptComponents
     // components of the entities in them (Physics.Contacts / Triggers are the step's here).
     internal static void StepEvents()
     {
+        // (in a heap a step has thousands: not gathered while no component listens)
+        if (s_hitsHeard)
         foreach (Contact h in Physics.Contacts())
         {
             Deliver(h.A, new Collision(h.B, h.Point, h.Normal, h.Speed));
@@ -341,6 +349,7 @@ public static unsafe class ScriptComponents
                 Destroy(c);
         s_all.Clear();
         s_byEntity.Clear();
+        s_hitsHeard = false;
     }
 
     // ---- hot reload: the scene's components made again on the new code with their [Property] values

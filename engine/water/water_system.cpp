@@ -436,6 +436,8 @@ void WaterSystem::setSimTime(double seconds)
     simTime_ = std::fmod(seconds, kTimeWrap);
     if (simTime_ < 0.0)
         simTime_ += kTimeWrap;
+    if (oceanBody_ >= 0 && ocean_.valid())
+        ocean_.setTime(float(simTime_));
 }
 
 bool WaterSystem::inside(const Body& b, float x, float z) const
@@ -509,6 +511,20 @@ float3 WaterSystem::nearestSurface(const Body& b, float3 p) const
     return {w.x, y, w.y};
 }
 
+float WaterSystem::top() const
+{
+    float y = -1e30f;
+    for (const Body& b : bodies_) {
+        if (!b.alive || !b.visible)
+            continue;
+        float up = 0.0f;
+        for (const Body::PathPoint& p : b.path)
+            up = std::max(up, p.y);
+        y = std::max(y, b.position.y + up + 2.0f * std::max(b.waveAmplitude, usesOcean(b) ? ocean_.maxAmplitude : 0.0f));
+    }
+    return y;
+}
+
 WaterSample WaterSystem::sample(float3 p) const
 {
     WaterSample s;
@@ -526,23 +542,24 @@ WaterSample WaterSystem::sample(float3 p) const
     }
     if (!hit)
         return s;
-    // The still-surface point the waves move onto (x, z): two fixed-point steps.
     const float t = float(simTime_);
-    float3 offset, normal;
-    float sx = p.x, sz = p.z;
-    for (int it = 0; it < 2; ++it) {
-        gerstner(*hit, sx, sz, t, offset, normal);
-        sx = p.x - offset.x;
-        sz = p.z - offset.z;
-    }
-    gerstner(*hit, sx, sz, t, offset, normal);
     s.body = id;
-    s.height = hit->position.y + offset.y;
-    s.normal = normal;
     if (usesOcean(*hit) && ocean_.valid()) {
         float h;
         ocean_.sample(p.x, p.z, t, h, s.normal);
         s.height = hit->position.y + h;
+    } else {
+        // The still-surface point the waves move onto (x, z): two fixed-point steps.
+        float3 offset, normal;
+        float sx = p.x, sz = p.z;
+        for (int it = 0; it < 2; ++it) {
+            gerstner(*hit, sx, sz, t, offset, normal);
+            sx = p.x - offset.x;
+            sz = p.z - offset.z;
+        }
+        gerstner(*hit, sx, sz, t, offset, normal);
+        s.height = hit->position.y + offset.y;
+        s.normal = normal;
     }
     const float flowAngle = hit->material.windDirection * kPi / 180.0f;
     s.flow = {dmath::cos(flowAngle) * hit->material.flowSpeed, 0.0f, dmath::sin(flowAngle) * hit->material.flowSpeed};

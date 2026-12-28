@@ -1,0 +1,1119 @@
+diff --git a/src/body.c b/src/body.c
+index 811d2f6..94fc3c6 100644
+--- a/src/body.c
++++ b/src/body.c
+@@ -33,6 +33,7 @@ b3Body* b3GetBodyFullId( b3World* world, b3BodyId bodyId )
+ 
+ b3WorldTransform b3GetBodyTransformQuick( b3World* world, b3Body* body )
+ {
++	B3_GPU_SYNC_BODY( world, body->id );
+ 	b3SolverSet* set = b3GetSolverSet( world, body->setIndex );
+ 	b3BodySim* bodySim = b3Array_Get( set->bodySims, body->localIndex );
+ 	return bodySim->transform;
+@@ -53,6 +54,10 @@ b3BodyId b3MakeBodyId( b3World* world, int bodyId )
+ 
+ b3BodySim* b3GetBodySim( b3World* world, b3Body* body )
+ {
++	if ( body->setIndex == b3_awakeSet )
++	{
++		B3_GPU_USE_BODY( world, body->id );
++	}
+ 	b3SolverSet* set = b3GetSolverSet( world, body->setIndex );
+ 	b3BodySim* bodySim = b3Array_Get( set->bodySims, body->localIndex );
+ 	return bodySim;
+@@ -62,6 +67,7 @@ b3BodyState* b3GetBodyState( b3World* world, b3Body* body )
+ {
+ 	if ( body->setIndex == b3_awakeSet )
+ 	{
++		B3_GPU_USE_BODY( world, body->id );
+ 		b3SolverSet* set = b3GetSolverSet( world, b3_awakeSet );
+ 		return b3Array_Get( set->bodyStates, body->localIndex );
+ 	}
+@@ -312,6 +318,8 @@ b3BodyId b3CreateBody( b3WorldId worldId, const b3BodyDef* def )
+ 		b3CreateIslandForBody( world, setId, body );
+ 	}
+ 
++	B3_GPU_BODY_MADE( world, bodyId );
++
+ 	b3ValidateSolverSets( world );
+ 
+ 	b3BodyId id = { bodyId + 1, world->worldId, body->generation };
+@@ -441,6 +449,8 @@ void b3DestroyBody( b3BodyId bodyId )
+ 		b3DestroySolverSet( world, set->setIndex );
+ 	}
+ 
++	B3_GPU_TOUCH_BODY( world, body->id );
++
+ 	// Free body and id (preserve body revision)
+ 	b3FreeId( &world->bodyIdPool, body->id );
+ 
+@@ -461,6 +471,8 @@ int b3Body_GetContactCapacity( b3BodyId bodyId )
+ 		return 0;
+ 	}
+ 
++	b3GpuBringContacts( world );
++
+ 	b3Body* body = b3GetBodyFullId( world, bodyId );
+ 
+ 	// Conservative and fast
+@@ -475,6 +487,8 @@ int b3Body_GetContactData( b3BodyId bodyId, b3ContactData* contactData, int capa
+ 		return 0;
+ 	}
+ 
++	b3GpuBringContacts( world );
++
+ 	b3Body* body = b3GetBodyFullId( world, bodyId );
+ 
+ 	int contactKey = body->headContactKey;
+@@ -525,6 +539,7 @@ b3AABB b3Body_ComputeAABB( b3BodyId bodyId )
+ 		return (b3AABB){ p, p };
+ 	}
+ 
++	B3_GPU_SYNC_BODY( world, body->id );
+ 	b3Shape* shape = b3Array_Get( world->shapes, body->headShapeId );
+ 	b3AABB aabb = shape->aabb;
+ 	while ( shape->nextShapeId != B3_NULL_INDEX )
+@@ -943,6 +958,7 @@ static void b3UpdateInverseInertia( b3BodySim* bodySim )
+ void b3UpdateBodyMassData( b3World* world, b3Body* body )
+ {
+ 	b3BodySim* bodySim = b3GetBodySim( world, body );
++	B3_GPU_TOUCH_BODY( world, body->id );
+ 
+ 	// Mass is no longer dirty
+ 	body->flags &= ~b3_dirtyMass;
+@@ -1164,6 +1180,7 @@ void b3Body_SetTransform( b3BodyId bodyId, b3Pos position, b3Quat rotation )
+ 
+ 	bodySim->rotation0 = bodySim->transform.q;
+ 	bodySim->center0 = bodySim->center;
++	B3_GPU_TOUCH_BODY( world, body->id );
+ 
+ 	b3BroadPhase* broadPhase = &world->broadPhase;
+ 
+@@ -1182,6 +1199,7 @@ void b3Body_SetTransform( b3BodyId bodyId, b3Pos position, b3Quat rotation )
+ 		{
+ 			b3AABB fatAABB = b3AABB_Inflate( aabb, shape->aabbMargin );
+ 			*shapeFatAABB = fatAABB;
++			B3_GPU_TOUCH_SHAPE( world, shapeId, b3_gpuTouchBounds );
+ 
+ 			// The body could be disabled
+ 			if ( shape->proxyKey != B3_NULL_INDEX )
+@@ -1480,6 +1498,7 @@ void b3Body_ApplyLinearImpulse( b3BodyId bodyId, b3Vec3 impulse, b3Pos point, bo
+ 	{
+ 		int localIndex = body->localIndex;
+ 		b3SolverSet* set = b3GetSolverSet( world, b3_awakeSet );
++		B3_GPU_USE_BODY( world, body->id );
+ 		b3BodyState* state = b3Array_Get( set->bodyStates, localIndex );
+ 		b3BodySim* bodySim = b3Array_Get( set->bodySims, localIndex );
+ 
+@@ -1515,6 +1534,7 @@ void b3Body_ApplyLinearImpulseToCenter( b3BodyId bodyId, b3Vec3 impulse, bool wa
+ 	{
+ 		int localIndex = body->localIndex;
+ 		b3SolverSet* set = b3GetSolverSet( world, b3_awakeSet );
++		B3_GPU_USE_BODY( world, body->id );
+ 		b3BodyState* state = b3Array_Get( set->bodyStates, localIndex );
+ 		b3BodySim* bodySim = b3Array_Get( set->bodySims, localIndex );
+ 		state->linearVelocity = b3MulAdd( state->linearVelocity, bodySim->invMass, impulse );
+@@ -1550,6 +1570,7 @@ void b3Body_ApplyAngularImpulse( b3BodyId bodyId, b3Vec3 impulse, bool wake )
+ 	{
+ 		int localIndex = body->localIndex;
+ 		b3SolverSet* set = b3GetSolverSet( world, b3_awakeSet );
++		B3_GPU_USE_BODY( world, body->id );
+ 		b3BodyState* state = b3Array_Get( set->bodyStates, localIndex );
+ 		b3BodySim* bodySim = b3Array_Get( set->bodySims, localIndex );
+ 
+@@ -1906,6 +1927,7 @@ void b3Body_SetMassData( b3BodyId bodyId, b3MassData massData )
+ 
+ 	b3Body* body = b3GetBodyFullId( world, bodyId );
+ 	b3BodySim* bodySim = b3GetBodySim( world, body );
++	B3_GPU_TOUCH_BODY( world, body->id );
+ 
+ 	// Mass is no longer dirty
+ 	body->flags &= ~b3_dirtyMass;
+@@ -2086,6 +2108,8 @@ void b3Body_SetAwake( b3BodyId bodyId, bool awake )
+ 	}
+ 	else if ( awake == false && body->setIndex == b3_awakeSet )
+ 	{
++		// (a sleeping island has its contacts)
++		b3GpuLeave( world );
+ 		b3Island* island = b3Array_Get( world->islands, body->islandId );
+ 		if ( island->constraintRemoveCount > 0 )
+ 		{
+@@ -2122,6 +2146,7 @@ void b3Body_SetSleepThreshold( b3BodyId bodyId, float sleepThreshold )
+ 	B3_REC( world, BodySetSleepThreshold, bodyId, sleepThreshold );
+ 
+ 	b3Body* body = b3GetBodyFullId( world, bodyId );
++	B3_GPU_USE_BODY( world, body->id );
+ 	body->sleepThreshold = sleepThreshold;
+ }
+ 
+@@ -2145,6 +2170,7 @@ void b3Body_SetSafetyFactor( b3BodyId bodyId, float safetyFactor )
+ 	B3_REC( world, BodySetSafetyFactor, bodyId, safetyFactor );
+ 
+ 	b3Body* body = b3GetBodyFullId( world, bodyId );
++	B3_GPU_USE_BODY( world, body->id );
+ 	body->safetyFactor = safetyFactor;
+ }
+ 
+@@ -2509,6 +2535,7 @@ void b3Body_EnableHitEvents( b3BodyId bodyId, bool flag )
+ 	{
+ 		b3Shape* shape = b3Array_Get( world->shapes, shapeId );
+ 		shape->flags = flag ? shape->flags | b3_enableHitEvents : shape->flags & ~b3_enableHitEvents;
++		B3_GPU_TOUCH_SHAPE( world, shapeId, b3_gpuTouchShape );
+ 		shapeId = shape->nextShapeId;
+ 	}
+ }
+diff --git a/src/broad_phase.c b/src/broad_phase.c
+index 1f5ce16..64861b2 100644
+--- a/src/broad_phase.c
++++ b/src/broad_phase.c
+@@ -142,7 +142,7 @@ static inline void b3PrefetchHash( b3HashSet* set, uint32_t hash )
+ 
+ // The shape pair gauntlet. Everything here is a property of the pair, not of a compound child,
+ // so a compound runs it once for the whole pair.
+-static bool b3ShouldCreatePair( b3World* world, int shapeIdA, int shapeIdB )
++bool b3ShouldCreatePair( b3World* world, int shapeIdA, int shapeIdB )
+ {
+ 	b3Shape* shapeA = b3Array_Get( world->shapes, shapeIdA );
+ 	b3Shape* shapeB = b3Array_Get( world->shapes, shapeIdB );
+@@ -300,6 +300,12 @@ static void b3FlushCandidatePairs( b3PairContext* context )
+ 		plainCount = count1;
+ 	}
+ 
++	if ( b3GpuIsActive( world ) )
++	{
++		// The GPU finds those of convex shapes.
++		plainCount = b3GpuDropPairs( world, &plain[0].shapeIdA, plainCount );
++	}
++
+ 	// Prefetch hash set entries. Less than 1% gain in Box2D but the 3D shape is fatter.
+ 	uint64_t keys[B3_CANDIDATE_BATCH];
+ 	uint32_t hashes[B3_CANDIDATE_BATCH];
+@@ -664,16 +670,20 @@ bool b3BeginPairs( b3World* world )
+ 		const b3DynamicTree* dynamicTree = bp->trees + b3_dynamicBody;
+ 		int pairCapacity = b3MaxInt( dynamicTree->nodeEnd / 2, 1 );
+ 		bp->movedSiblings = b3StackAlloc( alloc, pairCapacity * sizeof( int ), "moved pairs" );
+-		int dynamicMoveCount = b3GatherMovedSiblings( dynamicTree, bp->movedSiblings );
++		bool gpuPairs = b3GpuIsActive( world );
++		int dynamicMoveCount = gpuPairs ? 0 : b3GatherMovedSiblings( dynamicTree, bp->movedSiblings );
+ 
+ 		b3CrossContext* crossContext = b3StackAlloc( alloc, sizeof( b3CrossContext ), "cross context" );
+ 		bp->crossContext = crossContext;
+ 
+ 		// Get seeds for colliding against the static and kinematic trees.
+-		int staticSeedCount = b3GatherCrossSeeds( dynamicTree, bp->trees + b3_staticBody, crossContext->seeds );
++		bool crossPairs = gpuPairs == false || b3GpuLeavesPairs( world );
++		int staticSeedCount =
++			crossPairs ? b3GatherCrossSeeds( dynamicTree, bp->trees + b3_staticBody, crossContext->seeds ) : 0;
+ 		B3_ASSERT( staticSeedCount <= B3_CROSS_SEED_COUNT );
+ 		int kinematicSeedCount =
+-			b3GatherCrossSeeds( dynamicTree, bp->trees + b3_kinematicBody, crossContext->seeds + staticSeedCount );
++			crossPairs ? b3GatherCrossSeeds( dynamicTree, bp->trees + b3_kinematicBody, crossContext->seeds + staticSeedCount )
++					   : 0;
+ 		B3_ASSERT( kinematicSeedCount <= B3_CROSS_SEED_COUNT );
+ 
+ 		crossContext->world = world;
+diff --git a/src/broad_phase.h b/src/broad_phase.h
+index ab981b9..98729a8 100644
+--- a/src/broad_phase.h
++++ b/src/broad_phase.h
+@@ -55,6 +55,9 @@ bool b3BroadPhase_TestOverlap( const b3BroadPhase* bp, int proxyKeyA, int proxyK
+ void b3ValidateBroadPhase( const b3BroadPhase* bp );
+ void b3ValidateNoMoved( const b3BroadPhase* bp );
+ 
++// Do the filters, the bodies' types and their joints let these collide?
++bool b3ShouldCreatePair( b3World* world, int shapeIdA, int shapeIdB );
++
+ static inline void b3BroadPhase_MarkProxyMovedSerial( b3BroadPhase* bp, int proxyKey )
+ {
+ 	b3BodyType proxyType = B3_PROXY_TYPE( proxyKey );
+diff --git a/src/gpu_hooks.h b/src/gpu_hooks.h
+new file mode 100644
+index 0000000..5ae67cc
+--- /dev/null
++++ b/src/gpu_hooks.h
+@@ -0,0 +1,149 @@
++// What Box3D tells a GPU step linked in with BOX3D_GPU (its gpu_world.c). Without it these do nothing.
++#pragma once
++
++#include "platform.h"
++
++#include <stdbool.h>
++#include <stdint.h>
++
++typedef struct b3World b3World;
++typedef struct b3StepContext b3StepContext;
++typedef struct b3GpuWorld b3GpuWorld;
++typedef struct b3Counters b3Counters;
++
++#if defined( BOX3D_GPU )
++
++// Which bodies and shapes changed since the GPU last had them: a byte each, by id.
++typedef struct b3GpuTouched
++{
++	uint8_t* bodies;
++	uint8_t* shapes;
++	// The other way round: bodies that the GPU has moved since the CPU had them, trees that don't have the
++	// boxes it made fatter, move events that aren't written. Who needs them gets them first (B3_GPU_SYNC_*).
++	b3AtomicInt* stale;
++	b3AtomicInt treesStale;
++	bool eventsDue;
++} b3GpuTouched;
++
++enum
++{
++	b3_gpuTouchShape = 1,
++	b3_gpuTouchBounds = 2,
++	// (its contacts of before are no longer good: another shape, or another type or filter)
++	b3_gpuNewShape = 4,
++};
++
++// Made or changed. (On the thread that has the world, except for bounds.)
++void b3GpuBodyMade( b3World* world, int bodyId );
++void b3GpuBodyWoke( b3World* world, int bodyId );
++void b3GpuShapeMade( b3World* world, int shapeId );
++
++#define B3_GPU_BODY_MADE( world, id )                                                                                            \
++	if ( ( world )->gpu != NULL )                                                                                                \
++	b3GpuBodyMade( world, id )
++#define B3_GPU_BODY_WOKE( world, id )                                                                                            \
++	if ( ( world )->gpu != NULL )                                                                                                \
++	b3GpuBodyWoke( world, id )
++#define B3_GPU_SHAPE_MADE( world, id )                                                                                           \
++	if ( ( world )->gpu != NULL )                                                                                                \
++	b3GpuShapeMade( world, id )
++#define B3_GPU_TOUCH_BODY( world, id )                                                                                           \
++	if ( ( world )->gpu != NULL )                                                                                                \
++	( world )->gpuTouched.bodies[id] = 1
++#define B3_GPU_TOUCH_SHAPE( world, id, what )                                                                                    \
++	if ( ( world )->gpu != NULL )                                                                                                \
++	( world )->gpuTouched.shapes[id] |= ( what )
++
++// What the CPU reads of an awake body has to be what the GPU made of it: its sim, its state, its rest and its
++// shapes' boxes. (From any thread.)
++void b3GpuSyncBody( b3World* world, int bodyId );
++#define B3_GPU_SYNC_BODY( world, id )                                                                                            \
++	if ( ( world )->gpuTouched.stale != NULL && b3AtomicLoadInt( ( world )->gpuTouched.stale + ( id ) ) != 0 )                   \
++	b3GpuSyncBody( world, id )
++// The same for one that may be changed: it goes up again, if it was.
++#define B3_GPU_USE_BODY( world, id )                                                                                             \
++	if ( ( world )->gpu != NULL )                                                                                                \
++	{                                                                                                                            \
++		B3_GPU_SYNC_BODY( world, id );                                                                                           \
++		( world )->gpuTouched.bodies[id] = 1;                                                                                    \
++	}
++// Before queries of the trees of what moves. (From any thread.)
++void b3GpuSyncTrees( b3World* world );
++#define B3_GPU_SYNC_TREES( world )                                                                                               \
++	if ( b3AtomicLoadInt( &( world )->gpuTouched.treesStale ) != 0 )                                                             \
++	b3GpuSyncTrees( world )
++// Before body move events are read.
++void b3GpuWriteMoveEvents( b3World* world );
++#define B3_GPU_WRITE_MOVE_EVENTS( world )                                                                                        \
++	if ( ( world )->gpuTouched.eventsDue )                                                                                       \
++	b3GpuWriteMoveEvents( world )
++// All bodies and the trees.
++void b3GpuSyncAll( b3World* world );
++
++// Brings the GPU's contacts back to the CPU: for snapshots, and for what needs them there. The next step may
++// take them again.
++void b3GpuLeave( b3World* world );
++// The program asks for contacts: the same, and the world stays on the CPU for some seconds.
++void b3GpuBringContacts( b3World* world );
++void b3GpuAddCounters( const b3World* world, b3Counters* counters );
++// The world is about to be replaced, or was (by a snapshot): what the GPU has is of no use.
++void b3GpuForget( b3World* world );
++void b3GpuDestroy( b3World* world );
++
++bool b3GpuIsActive( const b3World* world );    // the contacts of convex shapes are on the GPU, and only there
++bool b3GpuIsStepping( const b3World* world );  // this step is on the GPU
++
++// The step, in order. Each is called on the thread that advances the step.
++void b3GpuPlanStep( b3World* world, b3StepContext* context );       // before pairs: on the GPU or not
++bool b3GpuLeavesPairs( const b3World* world );                      // there are pairs left for the CPU to find
++int b3GpuDropPairs( const b3World* world, int* shapeIds, int pairCount );  // keeps those (from the pair tasks)
++bool b3GpuBeginStep( b3World* world, b3StepContext* context );      // whether it is; stages the packing
++void b3GpuSubmitCollide( b3World* world, b3StepContext* context );  // pairs and the narrow phase
++bool b3GpuBeginSolve( b3World* world, b3StepContext* context );     // the solver; stages a task that waits for it
++void b3GpuFinishSolve( b3World* world, b3StepContext* context );    // what came back
++// The bodies whose step the CPU finishes, as it does its own: how many, and (from the finalize tasks) the i-th
++// as its solver would have left it: its index among the awake ones.
++int b3GpuGetFinalizeCount( const b3World* world );
++int b3GpuPrepareFinalize( b3StepContext* context, int i );
++void b3GpuTakeFinalized( b3World* world, int simIndex );
++// A shape's fat box changed in one of those tasks. Whether that was all: the trees get it when they are asked.
++bool b3GpuKeepsBounds( b3World* world, int shapeId );
++void b3GpuEndFinalize( b3World* world );
++void b3GpuAddHits( b3World* world, b3StepContext* context );
++
++#else
++
++#define B3_GPU_BODY_MADE( world, id ) ( (void)0 )
++#define B3_GPU_BODY_WOKE( world, id ) ( (void)0 )
++#define B3_GPU_SHAPE_MADE( world, id ) ( (void)0 )
++#define B3_GPU_TOUCH_BODY( world, id ) ( (void)0 )
++#define B3_GPU_TOUCH_SHAPE( world, id, what ) ( (void)0 )
++
++#define B3_GPU_SYNC_BODY( world, id ) ( (void)0 )
++#define B3_GPU_USE_BODY( world, id ) ( (void)0 )
++#define B3_GPU_SYNC_TREES( world ) ( (void)0 )
++#define B3_GPU_WRITE_MOVE_EVENTS( world ) ( (void)0 )
++#define b3GpuSyncAll( world ) ( (void)0 )
++
++#define b3GpuLeave( world ) ( (void)0 )
++#define b3GpuBringContacts( world ) ( (void)0 )
++#define b3GpuAddCounters( world, counters ) ( (void)0 )
++#define b3GpuForget( world ) ( (void)0 )
++#define b3GpuDestroy( world ) ( (void)0 )
++#define b3GpuIsActive( world ) false
++#define b3GpuIsStepping( world ) false
++#define b3GpuPlanStep( world, context ) ( (void)0 )
++#define b3GpuLeavesPairs( world ) true
++#define b3GpuDropPairs( world, shapeIds, pairCount ) ( pairCount )
++#define b3GpuBeginStep( world, context ) false
++#define b3GpuSubmitCollide( world, context ) ( (void)0 )
++#define b3GpuBeginSolve( world, context ) false
++#define b3GpuFinishSolve( world, context ) ( (void)0 )
++#define b3GpuGetFinalizeCount( world ) 0
++#define b3GpuPrepareFinalize( context, i ) ( i )
++#define b3GpuTakeFinalized( world, simIndex ) ( (void)0 )
++#define b3GpuKeepsBounds( world, shapeId ) false
++#define b3GpuEndFinalize( world ) ( (void)0 )
++#define b3GpuAddHits( world, context ) ( (void)0 )
++
++#endif
+diff --git a/src/height_field.c b/src/height_field.c
+index 13ec97e..6cec477 100644
+--- a/src/height_field.c
++++ b/src/height_field.c
+@@ -104,6 +104,7 @@ static b3Vec3 b3GetGridPoint( const float* heights, int columnCount, b3Vec3 scal
+ 	return b3Mul( scale, (b3Vec3){ (float)column, heights[row * columnCount + column], (float)row } );
+ }
+ 
++// Not normalized
+ static b3Vec3 b3GetGridTriangleNormal( const float* heights, int columnCount, b3Vec3 scale, int row, int column, bool odd )
+ {
+ 	b3Vec3 point11 = b3GetGridPoint( heights, columnCount, scale, row, column );
+@@ -114,18 +115,47 @@ static b3Vec3 b3GetGridTriangleNormal( const float* heights, int columnCount, b3
+ 	b3Vec3 v1 = odd ? point22 : point11;
+ 	b3Vec3 v2 = odd ? point12 : point21;
+ 	b3Vec3 v3 = odd ? point21 : point12;
+-	return b3Normalize( b3Cross( b3Sub( v2, v1 ), b3Sub( v3, v1 ) ) );
++	return b3Cross( b3Sub( v2, v1 ), b3Sub( v3, v1 ) );
+ }
+ 
+ // Mark vertices as flat or concave.
+ static void b3MarkGridEdge( uint8_t* vertexFlags, int index1, int index2, b3Vec3 point1, b3Vec3 point2, b3Vec3 normal1,
+ 							b3Vec3 normal2, bool clockwise )
+ {
+-	b3Vec3 outward = b3Cross( b3Normalize( b3Sub( point2, point1 ) ), normal1 );
+-	float angle = b3Atan2( b3Dot( normal2, outward ), b3Dot( normal2, normal1 ) );
++	// Nothing more to learn about these
++	if ( ( vertexFlags[index1] & vertexFlags[index2] & b3_concaveVertex ) != 0 )
++	{
++		return;
++	}
++
++	// The angle is atan2( y, x ), with y still to be divided by the edge's length. The normals' lengths cancel out.
++	// It only matters whether the angle rounds to zero and which way it goes, so the quotient is enough to tell
++	// unless it is close to where the rounding changes.
++	b3Vec3 edge = b3Sub( point2, point1 );
++	float y = b3Dot( normal2, b3Cross( edge, normal1 ) );
++	float x = b3Dot( normal2, normal1 );
++	float flatTangent = 0.5f * B3_PI / B3_EDGE_ANGLE_STEPS;
++	float yy = y * y;
++	float limit = flatTangent * flatTangent * x * x * b3Dot( edge, edge );
++	int quantized;
++	if ( x > 0.0f && yy < 0.98f * limit )
++	{
++		quantized = 0;
++	}
++	else if ( x > 0.0f && yy > 1.02f * limit )
++	{
++		quantized = ( y > 0.0f ) == clockwise ? -1 : 1;
++	}
++	else
++	{
++		normal1 = b3Normalize( normal1 );
++		normal2 = b3Normalize( normal2 );
++		b3Vec3 outward = b3Cross( b3Normalize( edge ), normal1 );
++		float angle = b3Atan2( b3Dot( normal2, outward ), b3Dot( normal2, normal1 ) );
+ 
+-	// Quantize to match the mesh rule.
+-	int8_t quantized = b3QuantizeEdgeAngle( clockwise ? -angle : angle );
++		// Quantize to match the mesh rule.
++		quantized = b3QuantizeEdgeAngle( clockwise ? -angle : angle );
++	}
+ 
+ 	if ( quantized != 0 )
+ 	{
+@@ -524,6 +554,18 @@ b3HeightFieldData* b3CreateHeightField( const b3HeightFieldDef* data )
+ 	int cellColumnCount = columnCount - 1;
+ 	int cellRowCount = rowCount - 1;
+ 
++	// Each triangle has three edges, so get its normal once
++	b3Vec3* normals = (b3Vec3*)b3Alloc( triangleCount * sizeof( b3Vec3 ) );
++	for ( int row = 0; row < cellRowCount; ++row )
++	{
++		for ( int column = 0; column < cellColumnCount; ++column )
++		{
++			b3Vec3* pair = normals + 2 * ( row * cellColumnCount + column );
++			pair[0] = b3GetGridTriangleNormal( heights, columnCount, scale, row, column, false );
++			pair[1] = b3GetGridTriangleNormal( heights, columnCount, scale, row, column, true );
++		}
++	}
++
+ 	for ( int row = 0; row < rowCount; ++row )
+ 	{
+ 		for ( int column = 0; column < columnCount; ++column )
+@@ -539,8 +581,8 @@ b3HeightFieldData* b3CreateHeightField( const b3HeightFieldDef* data )
+ 				if ( below && above )
+ 				{
+ 					b3Vec3 next = b3GetGridPoint( heights, columnCount, scale, row, column + 1 );
+-					b3Vec3 normal1 = b3GetGridTriangleNormal( heights, columnCount, scale, row, column, false );
+-					b3Vec3 normal2 = b3GetGridTriangleNormal( heights, columnCount, scale, row - 1, column, true );
++					b3Vec3 normal1 = normals[2 * ( row * cellColumnCount + column )];
++					b3Vec3 normal2 = normals[2 * ( ( row - 1 ) * cellColumnCount + column ) + 1];
+ 					b3MarkGridEdge( vertexFlags, index + 1, index, next, point, normal1, normal2, clockwise );
+ 				}
+ 				else if ( below || above )
+@@ -557,8 +599,8 @@ b3HeightFieldData* b3CreateHeightField( const b3HeightFieldDef* data )
+ 				if ( right && left )
+ 				{
+ 					b3Vec3 next = b3GetGridPoint( heights, columnCount, scale, row + 1, column );
+-					b3Vec3 normal1 = b3GetGridTriangleNormal( heights, columnCount, scale, row, column, false );
+-					b3Vec3 normal2 = b3GetGridTriangleNormal( heights, columnCount, scale, row, column - 1, true );
++					b3Vec3 normal1 = normals[2 * ( row * cellColumnCount + column )];
++					b3Vec3 normal2 = normals[2 * ( row * cellColumnCount + column - 1 ) + 1];
+ 					b3MarkGridEdge( vertexFlags, index, index + columnCount, point, next, normal1, normal2, clockwise );
+ 				}
+ 				else if ( right || left )
+@@ -572,8 +614,8 @@ b3HeightFieldData* b3CreateHeightField( const b3HeightFieldDef* data )
+ 			{
+ 				b3Vec3 point21 = b3GetGridPoint( heights, columnCount, scale, row + 1, column );
+ 				b3Vec3 point12 = b3GetGridPoint( heights, columnCount, scale, row, column + 1 );
+-				b3Vec3 normal1 = b3GetGridTriangleNormal( heights, columnCount, scale, row, column, false );
+-				b3Vec3 normal2 = b3GetGridTriangleNormal( heights, columnCount, scale, row, column, true );
++				b3Vec3 normal1 = normals[2 * ( row * cellColumnCount + column )];
++				b3Vec3 normal2 = normals[2 * ( row * cellColumnCount + column ) + 1];
+ 				b3MarkGridEdge( vertexFlags, index + columnCount, index + 1, point21, point12, normal1, normal2, clockwise );
+ 			}
+ 		}
+@@ -588,6 +630,7 @@ b3HeightFieldData* b3CreateHeightField( const b3HeightFieldDef* data )
+ 		}
+ 	}
+ 
++	b3Free( normals, triangleCount * sizeof( b3Vec3 ) );
+ 	b3Free( vertexFlags, heightCount * sizeof( uint8_t ) );
+ 	b3Free( decompressedHeights, heightCount * sizeof( float ) );
+ 
+diff --git a/src/mesh.c b/src/mesh.c
+index 5b5d526..156ae20 100644
+--- a/src/mesh.c
++++ b/src/mesh.c
+@@ -1116,7 +1116,6 @@ typedef struct
+ 	uint8_t triangleEdgeIndex2;
+ } b3MeshEdge;
+ 
+-#define B3_EDGE_ANGLE_STEPS 127.0f
+ 
+ // Lookup table for 8-bit compressed triangle neighbor angles.
+ static const b3CosSin s_quantizedCosSin[255] = {
+diff --git a/src/physics_world.c b/src/physics_world.c
+index 9e696a3..98ec9e7 100644
+--- a/src/physics_world.c
++++ b/src/physics_world.c
+@@ -152,13 +152,13 @@ static void b3DefaultFinishTaskFcn( void* userTask, void* userContext )
+ 	B3_UNUSED( userContext );
+ }
+ 
+-static float b3DefaultFrictionCallback( float frictionA, uint64_t materialA, float frictionB, uint64_t materialB )
++float b3DefaultFrictionCallback( float frictionA, uint64_t materialA, float frictionB, uint64_t materialB )
+ {
+ 	B3_UNUSED( materialA, materialB );
+ 	return sqrtf( frictionA * frictionB );
+ }
+ 
+-static float b3DefaultRestitutionCallback( float restitutionA, uint64_t materialA, float restitutionB, uint64_t materialB )
++float b3DefaultRestitutionCallback( float restitutionA, uint64_t materialA, float restitutionB, uint64_t materialB )
+ {
+ 	B3_UNUSED( materialA, materialB );
+ 	return b3MaxFloat( restitutionA, restitutionB );
+@@ -437,6 +437,8 @@ void b3DestroyWorld( b3WorldId worldId )
+ 
+ 	world->locked = true;
+ 
++	b3GpuDestroy( world );
++
+ 	// Detach any recording before teardown. The user owns and frees the recording buffer.
+ 	b3StopRecordingInternal( world );
+ 
+@@ -865,7 +867,7 @@ static void b3AddNonTouchingContact( b3World* world, b3Contact* contact )
+ 	b3Array_Push( set->contactIndices, contact->contactId );
+ }
+ 
+-static void b3RemoveNonTouchingContact( b3World* world, int setIndex, int localIndex )
++void b3RemoveNonTouchingContact( b3World* world, int setIndex, int localIndex )
+ {
+ 	b3SolverSet* set = b3GetSolverSet( world, setIndex );
+ 	int movedIndex = b3Array_RemoveSwap( set->contactIndices, localIndex );
+@@ -1243,6 +1245,7 @@ static b3TaskBatch b3AdvanceStep( b3World* world )
+ 			case b3_stepBegin:
+ 				context->phase = b3_stepCrossPairs;
+ 				context->pairTicks = b3GetTicks();
++				b3GpuPlanStep( world, context );
+ 				context->pairsUpdated = b3BeginPairs( world );
+ 				break;
+ 
+@@ -1268,7 +1271,14 @@ static b3TaskBatch b3AdvanceStep( b3World* world )
+ 				context->solveSkipped =
+ 					( context->dt > 0.0f ) == false || b3GetSolverSet( world, b3_awakeSet )->bodySims.count == 0;
+ 
+-				b3BeginCollide( context );
++				if ( b3GpuBeginStep( world, context ) )
++				{
++					context->phase = b3_stepGpuCollide;
++				}
++				else
++				{
++					b3BeginCollide( context );
++				}
+ 
+ 				if ( context->treeStaged && ( context->batchTaskCount > 0 || context->solveSkipped ) )
+ 				{
+@@ -1276,6 +1286,13 @@ static b3TaskBatch b3AdvanceStep( b3World* world )
+ 				}
+ 				break;
+ 
++			case b3_stepGpuCollide:
++				// The bodies are packed for the GPU. What it can't collide is collided here meanwhile.
++				context->phase = b3_stepCollide;
++				b3GpuSubmitCollide( world, context );
++				b3BeginCollide( context );
++				break;
++
+ 			case b3_stepCollide:
+ 				b3EndCollide( context );
+ 				world->profile.collide = b3GetMilliseconds( context->collideTicks );
+@@ -1285,7 +1302,7 @@ static b3TaskBatch b3AdvanceStep( b3World* world )
+ 				{
+ 					context->phase = b3_stepSolve;
+ 					context->solveTicks = b3GetTicks();
+-					if ( b3BeginSolve( world, context ) )
++					if ( b3GpuIsStepping( world ) ? b3GpuBeginSolve( world, context ) : b3BeginSolve( world, context ) )
+ 					{
+ 						B3_ASSERT( context->solveSkipped == false );
+ 						if ( context->treeStaged )
+@@ -1313,6 +1330,10 @@ static b3TaskBatch b3AdvanceStep( b3World* world )
+ 			case b3_stepSolve:
+ 				b3JoinTreeTask( context );
+ 				context->phase = b3_stepFinalize;
++				if ( b3GpuIsStepping( world ) )
++				{
++					b3GpuFinishSolve( world, context );
++				}
+ 				b3BeginFinalize( world, context );
+ 				break;
+ 
+@@ -1539,6 +1560,7 @@ void b3World_Step( b3WorldId worldId, float timeStep, int subStepCount )
+ 			}
+ 			break;
+ 
++			case b3_stepGpuCollide:
+ 			case b3_stepCollide:
+ 			{
+ 				b3TracyCZoneNC( collide, "Narrow Phase", b3_colorDarkOrchid, true );
+@@ -1789,6 +1811,7 @@ void b3World_Draw( b3WorldId worldId, b3DebugDraw* draw, uint64_t maskBits )
+ 	{
+ 		return;
+ 	}
++	b3GpuSyncAll( world );
+ 
+ 	float lengthScale = b3GetLengthUnitsPerMeter();
+ 	float axisScale = 0.3f * lengthScale;
+@@ -2132,6 +2155,7 @@ b3AABB b3World_GetBounds( b3WorldId worldId )
+ 	{
+ 		return (b3AABB){ 0 };
+ 	}
++	B3_GPU_SYNC_TREES( world );
+ 
+ 	b3AABB worldBounds = { 0 };
+ 	bool haveBounds = false;
+@@ -2168,6 +2192,7 @@ b3BodyEvents b3World_GetBodyEvents( b3WorldId worldId )
+ 		return (b3BodyEvents){ 0 };
+ 	}
+ 
++	B3_GPU_WRITE_MOVE_EVENTS( world );
+ 	int count = world->bodyMoveEvents.count;
+ 	b3BodyEvents events = { world->bodyMoveEvents.data, count };
+ 	return events;
+@@ -2702,6 +2727,7 @@ void b3World_SetFrictionCallback( b3WorldId worldId, b3FrictionCallback* callbac
+ 		return;
+ 	}
+ 
++	b3GpuLeave( world );
+ 	world->frictionCallback = callback != NULL ? callback : b3DefaultFrictionCallback;
+ }
+ 
+@@ -2713,6 +2739,7 @@ void b3World_SetRestitutionCallback( b3WorldId worldId, b3RestitutionCallback* c
+ 		return;
+ 	}
+ 
++	b3GpuLeave( world );
+ 	world->restitutionCallback = callback != NULL ? callback : b3DefaultRestitutionCallback;
+ }
+ 
+@@ -3126,6 +3153,7 @@ b3Counters b3World_GetCounters( b3WorldId worldId )
+ 		}
+ 	}
+ 
++	b3GpuAddCounters( world, &s );
+ 	return s;
+ }
+ 
+@@ -3171,6 +3199,7 @@ b3TreeStats b3World_OverlapAABB( b3WorldId worldId, b3AABB aabb, b3QueryFilter f
+ 	{
+ 		return treeStats;
+ 	}
++	B3_GPU_SYNC_TREES( world );
+ 
+ 	b3RecQueryWriter recWriter = { 0 };
+ 	if ( world->recording != NULL )
+@@ -3273,6 +3302,7 @@ b3TreeStats b3World_OverlapShape( b3WorldId worldId, b3Pos origin, const b3Shape
+ 	{
+ 		return treeStats;
+ 	}
++	B3_GPU_SYNC_TREES( world );
+ 
+ 	b3RecQueryWriter recWriter = { 0 };
+ 	if ( world->recording != NULL )
+@@ -3386,6 +3416,7 @@ void b3World_CollideMover( b3WorldId worldId, b3Pos origin, const b3Capsule* mov
+ 	{
+ 		return;
+ 	}
++	B3_GPU_SYNC_TREES( world );
+ 
+ 	b3RecQueryWriter recWriter = { 0 };
+ 	if ( world->recording != NULL )
+@@ -3498,6 +3529,7 @@ b3TreeStats b3World_CastRay( b3WorldId worldId, b3Pos origin, b3Vec3 translation
+ 	{
+ 		return treeStats;
+ 	}
++	B3_GPU_SYNC_TREES( world );
+ 
+ 	b3RecQueryWriter recWriter = { 0 };
+ 	if ( world->recording != NULL )
+@@ -3593,6 +3625,7 @@ b3RayResult b3World_CastRayClosest( b3WorldId worldId, b3Pos origin, b3Vec3 tran
+ 	{
+ 		return result;
+ 	}
++	B3_GPU_SYNC_TREES( world );
+ 
+ 	// The tree traverses in float relative to the world origin. Each shape is then re-differenced at
+ 	// full precision against its body, so a hit stays accurate far from the origin.
+@@ -3713,6 +3746,7 @@ b3TreeStats b3World_CastShape( b3WorldId worldId, b3Pos origin, const b3ShapePro
+ 	{
+ 		return treeStats;
+ 	}
++	B3_GPU_SYNC_TREES( world );
+ 
+ 	b3RecQueryWriter recWriter = { 0 };
+ 	if ( world->recording != NULL )
+@@ -3868,6 +3902,7 @@ float b3World_CastMover( b3WorldId worldId, b3Pos origin, const b3Capsule* mover
+ 	{
+ 		return 1.0f;
+ 	}
++	B3_GPU_SYNC_TREES( world );
+ 
+ 	// The mover filter is a per-shape bool(shapeId, ctx) decision, the same shape as an overlap
+ 	// callback, so the overlap trampoline captures it. Installing it even when the user passed no
+@@ -4050,6 +4085,7 @@ static bool ExplosionCallback( int proxyId, uint64_t userData, void* context )
+ 	float magnitude = explosionContext->impulsePerArea * area * scale * shape->explosionScale;
+ 	b3Vec3 impulse = b3MulSV( magnitude, b3RotateVector( xf.q, direction ) );
+ 
++	B3_GPU_USE_BODY( world, body->id );
+ 	int localIndex = body->localIndex;
+ 	b3SolverSet* set = b3GetSolverSet( world, b3_awakeSet );
+ 	b3BodyState* state = b3Array_Get( set->bodyStates, localIndex );
+@@ -4081,6 +4117,7 @@ void b3World_Explode( b3WorldId worldId, const b3ExplosionDef* explosionDef )
+ 	{
+ 		return;
+ 	}
++	B3_GPU_SYNC_TREES( world );
+ 
+ 	B3_REC( world, WorldExplode, worldId, *explosionDef );
+ 
+diff --git a/src/physics_world.h b/src/physics_world.h
+index 9e46dcf..d8b3a43 100644
+--- a/src/physics_world.h
++++ b/src/physics_world.h
+@@ -122,10 +122,18 @@ typedef struct b3TaskContext
+ 
+ b3DeclareArray( b3TaskContext );
+ 
++#include "gpu_hooks.h"
++
+ // The world struct manages all physics entities, dynamic simulation,  and asynchronous queries.
+ // The world also contains efficient memory management facilities.
+ typedef struct b3World
+ {
++#if defined( BOX3D_GPU )
++	// NULL unless this world may step on the GPU
++	b3GpuWorld* gpu;
++	b3GpuTouched gpuTouched;
++#endif
++
+ 	b3Stack stack;
+ 	b3BroadPhase broadPhase;
+ 	b3ConstraintGraph constraintGraph;
+diff --git a/src/sensor.c b/src/sensor.c
+index 80c1aff..b357404 100644
+--- a/src/sensor.c
++++ b/src/sensor.c
+@@ -292,6 +292,7 @@ void b3BeginSensors( b3World* world )
+ 	}
+ 
+ 	B3_ASSERT( world->workerCount > 0 );
++	B3_GPU_SYNC_TREES( world );
+ 
+ 	for ( int i = 0; i < world->workerCount; ++i )
+ 	{
+diff --git a/src/shape.c b/src/shape.c
+index 36be48a..5b6aade 100644
+--- a/src/shape.c
++++ b/src/shape.c
+@@ -3,6 +3,8 @@
+ 
+ #include "shape.h"
+ 
++#include <stddef.h>
++
+ #include "body.h"
+ #include "broad_phase.h"
+ #include "contact.h"
+@@ -212,6 +214,8 @@ static b3Shape* b3CreateShapeInternal( b3World* world, b3Body* body, b3WorldTran
+ 		shape->materials = NULL;
+ 	}
+ 
++	B3_GPU_SHAPE_MADE( world, shapeId );
++
+ 	if ( body->setIndex != b3_disabledSet )
+ 	{
+ 		b3BodyType proxyType = body->type;
+@@ -1028,6 +1032,7 @@ void b3CreateShapeProxy( b3World* world, b3Shape* shape, b3BodyType type, b3Worl
+ 
+ 	b3AABB* fatAABB = world->fatAABBs.data + shape->id;
+ 	b3UpdateShapeAABBs( shape, fatAABB, transform, type );
++	B3_GPU_TOUCH_SHAPE( world, shape->id, b3_gpuTouchShape | b3_gpuTouchBounds );
+ 
+ 	// Create proxies in the broad-phase.
+ 	shape->proxyKey = b3BroadPhase_CreateProxy( &world->broadPhase, type, *fatAABB, shape->filter.categoryBits, shape->id,
+@@ -1039,6 +1044,9 @@ void b3DestroyShapeProxy( b3Shape* shape, b3BroadPhase* bp )
+ {
+ 	if ( shape->proxyKey != B3_NULL_INDEX )
+ 	{
++		b3World* world = (b3World*)( (char*)bp - offsetof( b3World, broadPhase ) );
++		B3_UNUSED( world );
++		B3_GPU_TOUCH_SHAPE( world, shape->id, b3_gpuTouchShape | b3_gpuTouchBounds | b3_gpuNewShape );
+ 		b3BroadPhase_DestroyProxy( bp, shape->proxyKey );
+ 		shape->proxyKey = B3_NULL_INDEX;
+ 	}
+@@ -1261,6 +1269,8 @@ float b3Shape_GetDensity( b3ShapeId shapeId )
+ 
+ static void b3InvalidateContactRecycling( b3World* world, b3Shape* shape )
+ {
++	B3_GPU_TOUCH_SHAPE( world, shape->id, b3_gpuTouchShape );
++
+ 	b3Body* body = b3Array_Get( world->bodies, shape->bodyId );
+ 	int edgeKey = body->headContactKey;
+ 	while ( edgeKey != B3_NULL_INDEX )
+@@ -1375,6 +1385,7 @@ static void b3ResetProxy( b3World* world, b3Shape* shape, bool wakeBodies, bool
+ 	b3Body* body = b3Array_Get( world->bodies, shape->bodyId );
+ 
+ 	int shapeId = shape->id;
++	B3_GPU_SHAPE_MADE( world, shapeId );
+ 
+ 	// destroy all contacts associated with this shape
+ 	int contactKey = body->headContactKey;
+@@ -1490,6 +1501,7 @@ void b3Shape_EnableContactEvents( b3ShapeId shapeId, bool flag )
+ 
+ 	b3Shape* shape = b3GetShape( world, shapeId );
+ 	shape->flags = flag ? shape->flags | b3_enableContactEvents : shape->flags & ~b3_enableContactEvents;
++	B3_GPU_TOUCH_SHAPE( world, shape->id, b3_gpuTouchShape );
+ }
+ 
+ bool b3Shape_AreContactEventsEnabled( b3ShapeId shapeId )
+@@ -1762,6 +1774,8 @@ int b3Shape_GetContactCapacity( b3ShapeId shapeId )
+ 		return 0;
+ 	}
+ 
++	b3GpuBringContacts( world );
++
+ 	b3Body* body = b3Array_Get( world->bodies, shape->bodyId );
+ 
+ 	// Conservative and fast
+@@ -1782,6 +1796,8 @@ int b3Shape_GetContactData( b3ShapeId shapeId, b3ContactData* contactData, int c
+ 		return 0;
+ 	}
+ 
++	b3GpuBringContacts( world );
++
+ 	b3Body* body = b3Array_Get( world->bodies, shape->bodyId );
+ 	int contactKey = body->headContactKey;
+ 	int index = 0;
+@@ -1874,6 +1890,7 @@ b3AABB b3Shape_GetAABB( b3ShapeId shapeId )
+ 	}
+ 
+ 	b3Shape* shape = b3GetShape( world, shapeId );
++	B3_GPU_SYNC_BODY( world, shape->bodyId );
+ 	return shape->aabb;
+ }
+ 
+diff --git a/src/shape.h b/src/shape.h
+index 96abb1f..98490ef 100644
+--- a/src/shape.h
++++ b/src/shape.h
+@@ -204,6 +204,7 @@ static inline bool b3GetNeighborNormal( const b3Shape* shape, int triangleIndex,
+ 
+ int b3GetMeshVertexFlag( const b3Mesh* mesh, int triangleIndex, int vertexIndex );
+ bool b3IsInMeshVertexRing( const b3Mesh* mesh, int triangleIndex, int vertexIndex, b3Vec3 normal, float tolerance );
++#define B3_EDGE_ANGLE_STEPS 127.0f
+ int8_t b3QuantizeEdgeAngle( float radians );
+ 
+ static inline bool b3IsConvexVertex( const b3Shape* shape, int triangleIndex, int vertexIndex )
+diff --git a/src/solver.c b/src/solver.c
+index 7f5306c..9118300 100644
+--- a/src/solver.c
++++ b/src/solver.c
+@@ -610,12 +610,16 @@ static void b3SolveContinuous( b3World* world, int bodySimIndex, b3TaskContext*
+ 			if ( b3AABB_Contains( *shapeFatAABB, aabb ) == false )
+ 			{
+ 				*shapeFatAABB = b3AABB_Inflate( aabb, shape->aabbMargin );
++				B3_GPU_TOUCH_SHAPE( world, shapeId, b3_gpuTouchBounds );
+ 
+ 				// Regular bodies mark the hierarchy as moved using atomic operations.
+ 				// Bullets are handled separately at a later stage.
+ 				if ( isBullet == false )
+ 				{
+-					b3BroadPhase_MarkProxyMoved( &world->broadPhase, shape->proxyKey, *shapeFatAABB );
++					if ( b3GpuKeepsBounds( world, shapeId ) == false )
++					{
++						b3BroadPhase_MarkProxyMoved( &world->broadPhase, shape->proxyKey, *shapeFatAABB );
++					}
+ 				}
+ 				else
+ 				{
+@@ -646,10 +650,14 @@ static void b3SolveContinuous( b3World* world, int bodySimIndex, b3TaskContext*
+ 			if ( b3AABB_Contains( *shapeFatAABB, shape->aabb ) == false )
+ 			{
+ 				*shapeFatAABB = b3AABB_Inflate( shape->aabb, shape->aabbMargin );
++				B3_GPU_TOUCH_SHAPE( world, shapeId, b3_gpuTouchBounds );
+ 
+ 				if ( isBullet == false )
+ 				{
+-					b3BroadPhase_MarkProxyMoved( &world->broadPhase, shape->proxyKey, *shapeFatAABB );
++					if ( b3GpuKeepsBounds( world, shapeId ) == false )
++					{
++						b3BroadPhase_MarkProxyMoved( &world->broadPhase, shape->proxyKey, *shapeFatAABB );
++					}
+ 				}
+ 				else
+ 				{
+@@ -857,9 +865,13 @@ static void b3FinalizeBodiesTask( int startIndex, int endIndex, int workerIndex,
+ 				if ( b3AABB_Contains( *shapeFatAABB, aabb ) == false )
+ 				{
+ 					*shapeFatAABB = b3AABB_Inflate( aabb, shape->aabbMargin );
++					B3_GPU_TOUCH_SHAPE( world, shapeId, b3_gpuTouchBounds );
+ 
+ 					// Mark the hierarchy as moved using atomic operations.
+-					b3BroadPhase_MarkProxyMoved( &world->broadPhase, shape->proxyKey, *shapeFatAABB );
++					if ( b3GpuKeepsBounds( world, shapeId ) == false )
++					{
++						b3BroadPhase_MarkProxyMoved( &world->broadPhase, shape->proxyKey, *shapeFatAABB );
++					}
+ 				}
+ 
+ 				shapeId = shape->nextShapeId;
+@@ -870,6 +882,17 @@ static void b3FinalizeBodiesTask( int startIndex, int endIndex, int workerIndex,
+ 	b3TracyCZoneEnd( finalize_bodies );
+ }
+ 
++// (the GPU has finished the others)
++static void b3FinalizeGpuBodiesTask( int startIndex, int endIndex, int workerIndex, void* context )
++{
++	for ( int i = startIndex; i < endIndex; ++i )
++	{
++		int simIndex = b3GpuPrepareFinalize( (b3StepContext*)context, i );
++		b3FinalizeBodiesTask( simIndex, simIndex + 1, workerIndex, context );
++		b3GpuTakeFinalized( ( (b3StepContext*)context )->world, simIndex );
++	}
++}
++
+ typedef struct b3BlockDim
+ {
+ 	// number of items per block (except last block)
+@@ -1920,6 +1943,11 @@ void b3BeginFinalize( b3World* world, b3StepContext* stepContext )
+ 	b3ValidateNoMoved( &world->broadPhase );
+ 
+ 	// Finalize bodies. Must happen after the constraint solver and after island splitting.
++	if ( b3GpuIsStepping( world ) )
++	{
++		b3StageParallelFor( world, b3_taskFinalize, &b3FinalizeGpuBodiesTask, b3GpuGetFinalizeCount( world ), 8, stepContext );
++		return;
++	}
+ 	b3StageParallelFor( world, b3_taskFinalize, &b3FinalizeBodiesTask, awakeBodyCount, 8, stepContext );
+ }
+ 
+@@ -1928,18 +1956,21 @@ void b3BeginBullets( b3World* world, b3StepContext* stepContext )
+ 	// Free in reverse order
+ 	b3GraphColor* overflow = world->constraintGraph.colors + B3_OVERFLOW_INDEX;
+ 
+-	b3StackFree( &world->stack, stepContext->graphBlocks );
+-	b3StackFree( &world->stack, stepContext->jointBlocks );
+-	b3StackFree( &world->stack, stepContext->meshBlocks );
+-	b3StackFree( &world->stack, stepContext->convexBlocks );
+-	b3StackFree( &world->stack, stepContext->bodyBlocks );
+-	b3StackFree( &world->stack, stepContext->stages );
+-	b3StackFree( &world->stack, overflow->manifoldConstraints );
+-	b3StackFree( &world->stack, overflow->contactConstraints );
+-	b3StackFree( &world->stack, stepContext->wideMeshConstraints );
+-	b3StackFree( &world->stack, stepContext->wideMeshManifoldStarts );
+-	b3StackFree( &world->stack, stepContext->meshLaneOrder );
+-	b3StackFree( &world->stack, stepContext->wideConstraints );
++	if ( stepContext->stages != NULL )
++	{
++		b3StackFree( &world->stack, stepContext->graphBlocks );
++		b3StackFree( &world->stack, stepContext->jointBlocks );
++		b3StackFree( &world->stack, stepContext->meshBlocks );
++		b3StackFree( &world->stack, stepContext->convexBlocks );
++		b3StackFree( &world->stack, stepContext->bodyBlocks );
++		b3StackFree( &world->stack, stepContext->stages );
++		b3StackFree( &world->stack, overflow->manifoldConstraints );
++		b3StackFree( &world->stack, overflow->contactConstraints );
++		b3StackFree( &world->stack, stepContext->wideMeshConstraints );
++		b3StackFree( &world->stack, stepContext->wideMeshManifoldStarts );
++		b3StackFree( &world->stack, stepContext->meshLaneOrder );
++		b3StackFree( &world->stack, stepContext->wideConstraints );
++	}
+ 
+ 	stepContext->graphBlocks = NULL;
+ 	stepContext->jointBlocks = NULL;
+@@ -2134,6 +2165,7 @@ void b3BeginBullets( b3World* world, b3StepContext* stepContext )
+ 			}
+ 		}
+ 
++		b3GpuAddHits( world, stepContext );
+ 		world->profile.hitEvents = b3GetMilliseconds( hitTicks );
+ 		b3TracyCZoneEnd( hit_events );
+ 
+@@ -2145,8 +2177,15 @@ void b3BeginBullets( b3World* world, b3StepContext* stepContext )
+ 		b3TracyCZoneNC( refit_bvh, "Refit BVH", b3_colorFireBrick, true );
+ 		uint64_t refitTicks = b3GetTicks();
+ 
+-		b3DynamicTree_Refit( world->broadPhase.trees + b3_kinematicBody );
+-		b3DynamicTree_Refit( world->broadPhase.trees + b3_dynamicBody );
++		if ( b3GpuIsStepping( world ) == false )
++		{
++			b3DynamicTree_Refit( world->broadPhase.trees + b3_kinematicBody );
++			b3DynamicTree_Refit( world->broadPhase.trees + b3_dynamicBody );
++		}
++		else if ( b3AtomicLoadInt( &stepContext->bulletBodyCount ) > 0 )
++		{
++			B3_GPU_SYNC_TREES( world );
++		}
+ 
+ 		b3ValidateBroadPhase( &world->broadPhase );
+ 
+@@ -2265,10 +2304,15 @@ void b3EndBullets( b3World* world, b3StepContext* stepContext )
+ 		b3TracyCZoneEnd( sensor_hits );
+ 	}
+ 
++	if ( b3GpuIsStepping( world ) )
++	{
++		b3GpuEndFinalize( world );
++	}
++
+ 	// Island sleeping
+ 	// This must be done last because putting islands to sleep invalidates the enlarged body bits.
+ 	// todo_erin figure out how to do this in parallel with tree refit
+-	if ( world->enableSleep == true )
++	if ( world->enableSleep == true && b3GpuIsStepping( world ) == false )
+ 	{
+ 		b3TracyCZoneNC( sleep_islands, "Island Sleep", b3_colorLightSlateGray, true );
+ 		uint64_t sleepTicks = b3GetTicks();
+diff --git a/src/solver.h b/src/solver.h
+index bc61563..02b1d57 100644
+--- a/src/solver.h
++++ b/src/solver.h
+@@ -74,6 +74,7 @@ typedef enum b3StepPhase
+ 	b3_stepBegin,
+ 	b3_stepCrossPairs,
+ 	b3_stepSelfPairs,
++	b3_stepGpuCollide,
+ 	b3_stepCollide,
+ 	b3_stepSolve,
+ 	b3_stepFinalize,
+diff --git a/src/solver_set.c b/src/solver_set.c
+index 442a6b9..615a53e 100644
+--- a/src/solver_set.c
++++ b/src/solver_set.c
+@@ -51,6 +51,7 @@ void b3WakeSolverSet( b3World* world, int setIndex )
+ 		B3_ASSERT( body->setIndex == setIndex );
+ 		body->setIndex = b3_awakeSet;
+ 		body->localIndex = awakeSet->bodySims.count;
++		B3_GPU_BODY_WOKE( world, body->id );
+ 
+ 		// Reset sleep timer
+ 		body->sleepTime = 0.0f;
+@@ -268,6 +269,7 @@ void b3TrySleepIsland( b3World* world, int islandId )
+ 
+ 			body->setIndex = sleepSetId;
+ 			body->localIndex = sleepBodyIndex;
++			B3_GPU_TOUCH_BODY( world, bodyId );
+ 
+ 			// Move non-touching contacts to the disabled set.
+ 			// Non-touching contacts may exist between sleeping islands and there is no clear ownership.
+@@ -576,6 +578,7 @@ void b3TransferBody( b3World* world, b3SolverSet* targetSet, b3SolverSet* source
+ 	{
+ 		return;
+ 	}
++	B3_GPU_SYNC_BODY( world, body->id );
+ 
+ 	int sourceIndex = body->localIndex;
+ 	b3BodySim* sourceSim = b3Array_Get( sourceSet->bodySims, sourceIndex );
+@@ -614,6 +617,7 @@ void b3TransferBody( b3World* world, b3SolverSet* targetSet, b3SolverSet* source
+ 
+ 	body->setIndex = targetSet->setIndex;
+ 	body->localIndex = targetIndex;
++	B3_GPU_TOUCH_BODY( world, body->id );
+ }
+ 
+ void b3TransferJoint( b3World* world, b3SolverSet* targetSet, b3SolverSet* sourceSet, b3Joint* joint )
+diff --git a/src/world_snapshot.c b/src/world_snapshot.c
+index 3afe155..74ff777 100644
+--- a/src/world_snapshot.c
++++ b/src/world_snapshot.c
+@@ -1040,6 +1040,8 @@ int b3SerializeWorld( b3World* world, b3RecBuffer* buf, b3Recording* rec )
+ {
+ 	int startSize = buf->size;
+ 
++	b3GpuLeave( world );
++
+ 	// Snapshot header
+ 	b3SnapHeader hdr;
+ 	hdr.magic = B3_SNAP_MAGIC;
+@@ -1193,6 +1195,7 @@ bool b3DeserializeIntoShell( const uint8_t* data, int size, b3World* world, b3Re
+ 	r->ok = true;
+ 
+ 	// Free existing per-object heap before overwriting
++	b3GpuForget( world );
+ 	b3FreeLiveSimElements( world );
+ 
+ 	// 1. World scalars
+@@ -1401,5 +1404,7 @@ bool b3DeserializeIntoShell( const uint8_t* data, int size, b3World* world, b3Re
+ 
+ 	b3DesNames( r, &world->names );
+ 
++	b3GpuForget( world );
++
+ 	return r->ok;
+ }

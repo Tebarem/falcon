@@ -807,8 +807,8 @@ public static unsafe partial class Physics
 
     public static Vector3 Velocity(Entity body)
     {
-        Vector3 v;
-        Api.Native->bodyVelocity(Api.Ctx, body.Id, (float*)&v);
+        Vector3 v, turning;
+        Api.Native->bodyMotion(Api.Ctx, body.Id, (float*)&v, (float*)&turning);
         return v;
     }
 

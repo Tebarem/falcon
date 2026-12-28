@@ -1,0 +1,12 @@
+{
+  "format": 1,
+  "name": "Wall",
+  "baseColor": [
+    0.32,
+    0.36,
+    0.42,
+    1
+  ],
+  "metallic": 0,
+  "roughness": 0.6
+}

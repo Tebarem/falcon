@@ -138,6 +138,7 @@ public static unsafe class Host
     [UnmanagedCallersOnly]
     private static void Stop()
     {
+        CodeWarmup.Stop();
         StopGame();
     }
 
@@ -519,6 +520,7 @@ public static unsafe class Host
     [MethodImpl(MethodImplOptions.NoInlining)]
     private static WeakReference UnloadGame()
     {
+        CodeWarmup.Stop();
         var weak = new WeakReference(s_context);
         s_context?.Unload();
         s_context = null;
@@ -548,6 +550,7 @@ public static unsafe class Host
         s_context = context;
         // Runs the game's [ModuleInitializer]s (compiled into the module constructor).
         RuntimeHelpers.RunModuleConstructor(assembly.ManifestModule.ModuleHandle);
+        CodeWarmup.Start(assembly);
         return true;
     }
 

@@ -48,10 +48,8 @@ add_subdirectory("${FX_EXT}/SPIRV-Cross" "${CMAKE_BINARY_DIR}/_deps/spirv-cross"
 add_library(cgltf INTERFACE)
 target_include_directories(cgltf INTERFACE "${FX_EXT}/cgltf")
 
-# Box3D (alpha, pinned): physics. Built as a static C17 library; asserts follow the config.
 set(FETCHCONTENT_BASE_DIR "${CMAKE_BINARY_DIR}/_deps/fetch" CACHE PATH "" FORCE)
-set(BOX3D_VALIDATE OFF CACHE BOOL "" FORCE)
-add_subdirectory("${FX_EXT}/box3d" "${CMAKE_BINARY_DIR}/_deps/box3d" EXCLUDE_FROM_ALL)
+include(FalconBox3D)
 
 # Level tools: Manifold (Apache-2.0) for booleans, MikkTSpace (zlib) for tangents, xatlas (MIT)
 # for mask UVs, Recast/Detour (zlib) for navigation. Manifold is built static, serial, without

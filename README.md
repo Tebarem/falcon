@@ -104,6 +104,8 @@ or with `falcon --editor --project samples/Dronefall` and press Play. How it is 
 - `ui/` – HTML bundles: `launcher` (project selector), `editor` (editor shell), `hud` (Sandbox HUD); copied to `bin/falcon-ui/`
 - `samples/graphs/` – animation graphs (JSON)
 - `samples/Dronefall/` – the sample game (a project: open it in the editor)
+- `samples/Propeller/` – a tub, a propeller and objects by the hundred: physics on the CPU and the GPU
+- `samples/Demolition/` – a city by the sea in which everything can be blown up
 - `managed/` – C# scripting API (`Falcon.Engine`) and the `Sandbox` sample game
 - `tools/schemagen/` – shared ECS component schema → C++ / C#
 - `tools/shaderc/` – build-time Slang compiler + SDL_GPU binding validator

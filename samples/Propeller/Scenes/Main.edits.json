@@ -1,0 +1,1126 @@
+{
+ "version": 2,
+ "nextUid": 33,
+ "instances": [],
+ "created": [
+  {
+   "uid": 1,
+   "kind": "light",
+   "name": "Sun",
+   "world": [
+    0.81915,
+    -0.46985,
+    0.32899,
+    0,
+    0,
+    0.57358,
+    0.81915,
+    30,
+    -0.57358,
+    -0.67101,
+    0.46985,
+    0
+   ],
+   "hidden": false,
+   "light": {
+    "type": "directional",
+    "color": [
+     1,
+     0.95,
+     0.88
+    ],
+    "intensity": 4,
+    "range": 0,
+    "shadows": true
+   }
+  },
+  {
+   "uid": 2,
+   "kind": "primitive",
+   "name": "Floor",
+   "world": [
+    80,
+    0,
+    0,
+    0,
+    0,
+    1,
+    0,
+    -0.5,
+    0,
+    0,
+    80,
+    0
+   ],
+   "hidden": false,
+   "mesh": "cube",
+   "material": "Assets/Materials/Floor.fmat",
+   "collider": {
+    "shape": "box",
+    "center": [
+     0,
+     0,
+     0
+    ],
+    "size": [
+     1,
+     1,
+     1
+    ],
+    "friction": 0.5,
+    "bounciness": 0
+   }
+  },
+  {
+   "uid": 3,
+   "kind": "primitive",
+   "name": "Wall 1",
+   "world": [
+    3.83792,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    8.0,
+    0.0,
+    4.0,
+    -0.0,
+    0.0,
+    0.5,
+    14.25
+   ],
+   "hidden": false,
+   "mesh": "cube",
+   "material": "Assets/Materials/Wall.fmat",
+   "collider": {
+    "shape": "box",
+    "center": [
+     0,
+     0,
+     0
+    ],
+    "size": [
+     1,
+     1,
+     1
+    ],
+    "friction": 0.5,
+    "bounciness": 0
+   }
+  },
+  {
+   "uid": 4,
+   "kind": "primitive",
+   "name": "Wall 2",
+   "world": [
+    3.70715,
+    0.0,
+    0.12941,
+    3.68817,
+    0.0,
+    8.0,
+    0.0,
+    4.0,
+    -0.99333,
+    0.0,
+    0.48296,
+    13.76444
+   ],
+   "hidden": false,
+   "mesh": "cube",
+   "material": "Assets/Materials/Wall.fmat",
+   "collider": {
+    "shape": "box",
+    "center": [
+     0,
+     0,
+     0
+    ],
+    "size": [
+     1,
+     1,
+     1
+    ],
+    "friction": 0.5,
+    "bounciness": 0
+   }
+  },
+  {
+   "uid": 5,
+   "kind": "primitive",
+   "name": "Wall 3",
+   "world": [
+    3.32374,
+    0.0,
+    0.25,
+    7.125,
+    0.0,
+    8.0,
+    0.0,
+    4.0,
+    -1.91896,
+    0.0,
+    0.43301,
+    12.34086
+   ],
+   "hidden": false,
+   "mesh": "cube",
+   "material": "Assets/Materials/Wall.fmat",
+   "collider": {
+    "shape": "box",
+    "center": [
+     0,
+     0,
+     0
+    ],
+    "size": [
+     1,
+     1,
+     1
+    ],
+    "friction": 0.5,
+    "bounciness": 0
+   }
+  },
+  {
+   "uid": 6,
+   "kind": "primitive",
+   "name": "Wall 4",
+   "world": [
+    2.71382,
+    0.0,
+    0.35355,
+    10.07627,
+    0.0,
+    8.0,
+    0.0,
+    4.0,
+    -2.71382,
+    0.0,
+    0.35355,
+    10.07627
+   ],
+   "hidden": false,
+   "mesh": "cube",
+   "material": "Assets/Materials/Wall.fmat",
+   "collider": {
+    "shape": "box",
+    "center": [
+     0,
+     0,
+     0
+    ],
+    "size": [
+     1,
+     1,
+     1
+    ],
+    "friction": 0.5,
+    "bounciness": 0
+   }
+  },
+  {
+   "uid": 7,
+   "kind": "primitive",
+   "name": "Wall 5",
+   "world": [
+    1.91896,
+    0.0,
+    0.43301,
+    12.34086,
+    0.0,
+    8.0,
+    0.0,
+    4.0,
+    -3.32374,
+    0.0,
+    0.25,
+    7.125
+   ],
+   "hidden": false,
+   "mesh": "cube",
+   "material": "Assets/Materials/Wall.fmat",
+   "collider": {
+    "shape": "box",
+    "center": [
+     0,
+     0,
+     0
+    ],
+    "size": [
+     1,
+     1,
+     1
+    ],
+    "friction": 0.5,
+    "bounciness": 0
+   }
+  },
+  {
+   "uid": 8,
+   "kind": "primitive",
+   "name": "Wall 6",
+   "world": [
+    0.99333,
+    0.0,
+    0.48296,
+    13.76444,
+    0.0,
+    8.0,
+    0.0,
+    4.0,
+    -3.70715,
+    0.0,
+    0.12941,
+    3.68817
+   ],
+   "hidden": false,
+   "mesh": "cube",
+   "material": "Assets/Materials/Wall.fmat",
+   "collider": {
+    "shape": "box",
+    "center": [
+     0,
+     0,
+     0
+    ],
+    "size": [
+     1,
+     1,
+     1
+    ],
+    "friction": 0.5,
+    "bounciness": 0
+   }
+  },
+  {
+   "uid": 9,
+   "kind": "primitive",
+   "name": "Wall 7",
+   "world": [
+    0.0,
+    0.0,
+    0.5,
+    14.25,
+    0.0,
+    8.0,
+    0.0,
+    4.0,
+    -3.83792,
+    0.0,
+    0.0,
+    0.0
+   ],
+   "hidden": false,
+   "mesh": "cube",
+   "material": "Assets/Materials/Wall.fmat",
+   "collider": {
+    "shape": "box",
+    "center": [
+     0,
+     0,
+     0
+    ],
+    "size": [
+     1,
+     1,
+     1
+    ],
+    "friction": 0.5,
+    "bounciness": 0
+   }
+  },
+  {
+   "uid": 10,
+   "kind": "primitive",
+   "name": "Wall 8",
+   "world": [
+    -0.99333,
+    0.0,
+    0.48296,
+    13.76444,
+    0.0,
+    8.0,
+    0.0,
+    4.0,
+    -3.70715,
+    0.0,
+    -0.12941,
+    -3.68817
+   ],
+   "hidden": false,
+   "mesh": "cube",
+   "material": "Assets/Materials/Wall.fmat",
+   "collider": {
+    "shape": "box",
+    "center": [
+     0,
+     0,
+     0
+    ],
+    "size": [
+     1,
+     1,
+     1
+    ],
+    "friction": 0.5,
+    "bounciness": 0
+   }
+  },
+  {
+   "uid": 11,
+   "kind": "primitive",
+   "name": "Wall 9",
+   "world": [
+    -1.91896,
+    0.0,
+    0.43301,
+    12.34086,
+    0.0,
+    8.0,
+    0.0,
+    4.0,
+    -3.32374,
+    0.0,
+    -0.25,
+    -7.125
+   ],
+   "hidden": false,
+   "mesh": "cube",
+   "material": "Assets/Materials/Wall.fmat",
+   "collider": {
+    "shape": "box",
+    "center": [
+     0,
+     0,
+     0
+    ],
+    "size": [
+     1,
+     1,
+     1
+    ],
+    "friction": 0.5,
+    "bounciness": 0
+   }
+  },
+  {
+   "uid": 12,
+   "kind": "primitive",
+   "name": "Wall 10",
+   "world": [
+    -2.71382,
+    0.0,
+    0.35355,
+    10.07627,
+    0.0,
+    8.0,
+    0.0,
+    4.0,
+    -2.71382,
+    0.0,
+    -0.35355,
+    -10.07627
+   ],
+   "hidden": false,
+   "mesh": "cube",
+   "material": "Assets/Materials/Wall.fmat",
+   "collider": {
+    "shape": "box",
+    "center": [
+     0,
+     0,
+     0
+    ],
+    "size": [
+     1,
+     1,
+     1
+    ],
+    "friction": 0.5,
+    "bounciness": 0
+   }
+  },
+  {
+   "uid": 13,
+   "kind": "primitive",
+   "name": "Wall 11",
+   "world": [
+    -3.32374,
+    0.0,
+    0.25,
+    7.125,
+    0.0,
+    8.0,
+    0.0,
+    4.0,
+    -1.91896,
+    0.0,
+    -0.43301,
+    -12.34086
+   ],
+   "hidden": false,
+   "mesh": "cube",
+   "material": "Assets/Materials/Wall.fmat",
+   "collider": {
+    "shape": "box",
+    "center": [
+     0,
+     0,
+     0
+    ],
+    "size": [
+     1,
+     1,
+     1
+    ],
+    "friction": 0.5,
+    "bounciness": 0
+   }
+  },
+  {
+   "uid": 14,
+   "kind": "primitive",
+   "name": "Wall 12",
+   "world": [
+    -3.70715,
+    0.0,
+    0.12941,
+    3.68817,
+    0.0,
+    8.0,
+    0.0,
+    4.0,
+    -0.99333,
+    0.0,
+    -0.48296,
+    -13.76444
+   ],
+   "hidden": false,
+   "mesh": "cube",
+   "material": "Assets/Materials/Wall.fmat",
+   "collider": {
+    "shape": "box",
+    "center": [
+     0,
+     0,
+     0
+    ],
+    "size": [
+     1,
+     1,
+     1
+    ],
+    "friction": 0.5,
+    "bounciness": 0
+   }
+  },
+  {
+   "uid": 15,
+   "kind": "primitive",
+   "name": "Wall 13",
+   "world": [
+    -3.83792,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    8.0,
+    0.0,
+    4.0,
+    -0.0,
+    0.0,
+    -0.5,
+    -14.25
+   ],
+   "hidden": false,
+   "mesh": "cube",
+   "material": "Assets/Materials/Wall.fmat",
+   "collider": {
+    "shape": "box",
+    "center": [
+     0,
+     0,
+     0
+    ],
+    "size": [
+     1,
+     1,
+     1
+    ],
+    "friction": 0.5,
+    "bounciness": 0
+   }
+  },
+  {
+   "uid": 16,
+   "kind": "primitive",
+   "name": "Wall 14",
+   "world": [
+    -3.70715,
+    0.0,
+    -0.12941,
+    -3.68817,
+    0.0,
+    8.0,
+    0.0,
+    4.0,
+    0.99333,
+    0.0,
+    -0.48296,
+    -13.76444
+   ],
+   "hidden": false,
+   "mesh": "cube",
+   "material": "Assets/Materials/Wall.fmat",
+   "collider": {
+    "shape": "box",
+    "center": [
+     0,
+     0,
+     0
+    ],
+    "size": [
+     1,
+     1,
+     1
+    ],
+    "friction": 0.5,
+    "bounciness": 0
+   }
+  },
+  {
+   "uid": 17,
+   "kind": "primitive",
+   "name": "Wall 15",
+   "world": [
+    -3.32374,
+    0.0,
+    -0.25,
+    -7.125,
+    0.0,
+    8.0,
+    0.0,
+    4.0,
+    1.91896,
+    0.0,
+    -0.43301,
+    -12.34086
+   ],
+   "hidden": false,
+   "mesh": "cube",
+   "material": "Assets/Materials/Wall.fmat",
+   "collider": {
+    "shape": "box",
+    "center": [
+     0,
+     0,
+     0
+    ],
+    "size": [
+     1,
+     1,
+     1
+    ],
+    "friction": 0.5,
+    "bounciness": 0
+   }
+  },
+  {
+   "uid": 18,
+   "kind": "primitive",
+   "name": "Wall 16",
+   "world": [
+    -2.71382,
+    0.0,
+    -0.35355,
+    -10.07627,
+    0.0,
+    8.0,
+    0.0,
+    4.0,
+    2.71382,
+    0.0,
+    -0.35355,
+    -10.07627
+   ],
+   "hidden": false,
+   "mesh": "cube",
+   "material": "Assets/Materials/Wall.fmat",
+   "collider": {
+    "shape": "box",
+    "center": [
+     0,
+     0,
+     0
+    ],
+    "size": [
+     1,
+     1,
+     1
+    ],
+    "friction": 0.5,
+    "bounciness": 0
+   }
+  },
+  {
+   "uid": 19,
+   "kind": "primitive",
+   "name": "Wall 17",
+   "world": [
+    -1.91896,
+    0.0,
+    -0.43301,
+    -12.34086,
+    0.0,
+    8.0,
+    0.0,
+    4.0,
+    3.32374,
+    0.0,
+    -0.25,
+    -7.125
+   ],
+   "hidden": false,
+   "mesh": "cube",
+   "material": "Assets/Materials/Wall.fmat",
+   "collider": {
+    "shape": "box",
+    "center": [
+     0,
+     0,
+     0
+    ],
+    "size": [
+     1,
+     1,
+     1
+    ],
+    "friction": 0.5,
+    "bounciness": 0
+   }
+  },
+  {
+   "uid": 20,
+   "kind": "primitive",
+   "name": "Wall 18",
+   "world": [
+    -0.99333,
+    0.0,
+    -0.48296,
+    -13.76444,
+    0.0,
+    8.0,
+    0.0,
+    4.0,
+    3.70715,
+    0.0,
+    -0.12941,
+    -3.68817
+   ],
+   "hidden": false,
+   "mesh": "cube",
+   "material": "Assets/Materials/Wall.fmat",
+   "collider": {
+    "shape": "box",
+    "center": [
+     0,
+     0,
+     0
+    ],
+    "size": [
+     1,
+     1,
+     1
+    ],
+    "friction": 0.5,
+    "bounciness": 0
+   }
+  },
+  {
+   "uid": 21,
+   "kind": "primitive",
+   "name": "Wall 19",
+   "world": [
+    -0.0,
+    0.0,
+    -0.5,
+    -14.25,
+    0.0,
+    8.0,
+    0.0,
+    4.0,
+    3.83792,
+    0.0,
+    -0.0,
+    -0.0
+   ],
+   "hidden": false,
+   "mesh": "cube",
+   "material": "Assets/Materials/Wall.fmat",
+   "collider": {
+    "shape": "box",
+    "center": [
+     0,
+     0,
+     0
+    ],
+    "size": [
+     1,
+     1,
+     1
+    ],
+    "friction": 0.5,
+    "bounciness": 0
+   }
+  },
+  {
+   "uid": 22,
+   "kind": "primitive",
+   "name": "Wall 20",
+   "world": [
+    0.99333,
+    0.0,
+    -0.48296,
+    -13.76444,
+    0.0,
+    8.0,
+    0.0,
+    4.0,
+    3.70715,
+    0.0,
+    0.12941,
+    3.68817
+   ],
+   "hidden": false,
+   "mesh": "cube",
+   "material": "Assets/Materials/Wall.fmat",
+   "collider": {
+    "shape": "box",
+    "center": [
+     0,
+     0,
+     0
+    ],
+    "size": [
+     1,
+     1,
+     1
+    ],
+    "friction": 0.5,
+    "bounciness": 0
+   }
+  },
+  {
+   "uid": 23,
+   "kind": "primitive",
+   "name": "Wall 21",
+   "world": [
+    1.91896,
+    0.0,
+    -0.43301,
+    -12.34086,
+    0.0,
+    8.0,
+    0.0,
+    4.0,
+    3.32374,
+    0.0,
+    0.25,
+    7.125
+   ],
+   "hidden": false,
+   "mesh": "cube",
+   "material": "Assets/Materials/Wall.fmat",
+   "collider": {
+    "shape": "box",
+    "center": [
+     0,
+     0,
+     0
+    ],
+    "size": [
+     1,
+     1,
+     1
+    ],
+    "friction": 0.5,
+    "bounciness": 0
+   }
+  },
+  {
+   "uid": 24,
+   "kind": "primitive",
+   "name": "Wall 22",
+   "world": [
+    2.71382,
+    0.0,
+    -0.35355,
+    -10.07627,
+    0.0,
+    8.0,
+    0.0,
+    4.0,
+    2.71382,
+    0.0,
+    0.35355,
+    10.07627
+   ],
+   "hidden": false,
+   "mesh": "cube",
+   "material": "Assets/Materials/Wall.fmat",
+   "collider": {
+    "shape": "box",
+    "center": [
+     0,
+     0,
+     0
+    ],
+    "size": [
+     1,
+     1,
+     1
+    ],
+    "friction": 0.5,
+    "bounciness": 0
+   }
+  },
+  {
+   "uid": 25,
+   "kind": "primitive",
+   "name": "Wall 23",
+   "world": [
+    3.32374,
+    0.0,
+    -0.25,
+    -7.125,
+    0.0,
+    8.0,
+    0.0,
+    4.0,
+    1.91896,
+    0.0,
+    0.43301,
+    12.34086
+   ],
+   "hidden": false,
+   "mesh": "cube",
+   "material": "Assets/Materials/Wall.fmat",
+   "collider": {
+    "shape": "box",
+    "center": [
+     0,
+     0,
+     0
+    ],
+    "size": [
+     1,
+     1,
+     1
+    ],
+    "friction": 0.5,
+    "bounciness": 0
+   }
+  },
+  {
+   "uid": 26,
+   "kind": "primitive",
+   "name": "Wall 24",
+   "world": [
+    3.70715,
+    0.0,
+    -0.12941,
+    -3.68817,
+    0.0,
+    8.0,
+    0.0,
+    4.0,
+    0.99333,
+    0.0,
+    0.48296,
+    13.76444
+   ],
+   "hidden": false,
+   "mesh": "cube",
+   "material": "Assets/Materials/Wall.fmat",
+   "collider": {
+    "shape": "box",
+    "center": [
+     0,
+     0,
+     0
+    ],
+    "size": [
+     1,
+     1,
+     1
+    ],
+    "friction": 0.5,
+    "bounciness": 0
+   }
+  },
+  {
+   "uid": 27,
+   "kind": "empty",
+   "name": "Propeller",
+   "world": [
+    1,
+    0,
+    0,
+    0,
+    0,
+    1,
+    0,
+    1.7,
+    0,
+    0,
+    1,
+    0
+   ],
+   "hidden": false,
+   "scripts": [
+    {
+     "class": "Propeller.Rotor",
+     "properties": {
+      "Speed": 1.5
+     }
+    }
+   ],
+   "body": {
+    "mass": 1,
+    "linearDamping": 0,
+    "angularDamping": 0,
+    "gravityScale": 0,
+    "kinematic": true
+   },
+   "collider": {
+    "shape": "sphere",
+    "center": [
+     0,
+     0,
+     0
+    ],
+    "size": [
+     1,
+     1,
+     1
+    ],
+    "friction": 0.5,
+    "bounciness": 0
+   }
+  },
+  {
+   "uid": 28,
+   "kind": "empty",
+   "name": "Blades",
+   "world": [
+    1,
+    0,
+    0,
+    0,
+    0,
+    1,
+    0,
+    1.7,
+    0,
+    0,
+    1,
+    0
+   ],
+   "hidden": false
+  },
+  {
+   "uid": 29,
+   "kind": "primitive",
+   "name": "Hub",
+   "local": [
+    1.6,
+    0.0,
+    0.0,
+    0,
+    0.0,
+    1.2,
+    0.0,
+    0,
+    0.0,
+    0.0,
+    1.6,
+    0
+   ],
+   "hidden": false,
+   "parent": "c28",
+   "mesh": "cube",
+   "material": "Assets/Materials/Hub.fmat"
+  },
+  {
+   "uid": 30,
+   "kind": "primitive",
+   "name": "Blade 1",
+   "local": [
+    10.6,
+    0.0,
+    0.0,
+    6.2,
+    0.0,
+    0.24575,
+    1.14715,
+    0,
+    0.0,
+    -0.17207,
+    1.6383,
+    -0.0
+   ],
+   "hidden": false,
+   "parent": "c28",
+   "mesh": "cube",
+   "material": "Assets/Materials/Blade.fmat"
+  },
+  {
+   "uid": 31,
+   "kind": "primitive",
+   "name": "Blade 2",
+   "local": [
+    -5.3,
+    -0.14902,
+    1.41881,
+    -3.1,
+    0.0,
+    0.24575,
+    1.14715,
+    0,
+    -9.17987,
+    0.08604,
+    -0.81915,
+    -5.36936
+   ],
+   "hidden": false,
+   "parent": "c28",
+   "mesh": "cube",
+   "material": "Assets/Materials/Blade.fmat"
+  },
+  {
+   "uid": 32,
+   "kind": "primitive",
+   "name": "Blade 3",
+   "local": [
+    -5.3,
+    0.14902,
+    -1.41881,
+    -3.1,
+    0.0,
+    0.24575,
+    1.14715,
+    0,
+    9.17987,
+    0.08604,
+    -0.81915,
+    5.36936
+   ],
+   "hidden": false,
+   "parent": "c28",
+   "mesh": "cube",
+   "material": "Assets/Materials/Blade.fmat"
+  }
+ ],
+ "lights": []
+}

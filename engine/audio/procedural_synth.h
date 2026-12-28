@@ -18,6 +18,7 @@
 #include "audio/audio_mixer.h"
 
 #include <cstdint>
+#include <vector>
 
 namespace fx {
 
@@ -25,6 +26,14 @@ AudioClip synthImpact(const SurfaceSound& surface, uint32_t seed);
 AudioClip synthScrape(const SurfaceSound& surface, uint32_t seed);
 AudioClip synthRoll(const SurfaceSound& surface, uint32_t seed);
 
+// Many hits: a loop of a surface's impacts (its clips, each at `gain`), of all loudnesses, one on top of
+// the other. power: that of its hits a second (the squares of how loud each is, against one played at
+// 1), so that a loop at gain g stands for g * g * power of them.
+struct Rubble {
+    AudioClip clip;
+    float power = 0.0f, rms = 0.0f;
+};
+Rubble synthRubble(const std::vector<const AudioClip*>& hits, float gain, uint32_t seed);
 AudioClip synthSplash(float size, uint32_t seed);
 AudioClip synthSlosh(uint32_t seed);
 AudioClip synthUnderwater(uint32_t seed);

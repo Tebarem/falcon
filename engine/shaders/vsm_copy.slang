@@ -13,6 +13,8 @@ import vsm;
 float4 vs_copy(uint vertexId : SV_VertexID, uint dirtyIndex : SV_InstanceID) : SV_Position
 {
     const uint phys = state.Load((vsm.layout2.z + dirtyIndex) * 4);
+    if ((state.Load(pageFlagsAddr(vsm, phys)) & kPageFailed) != 0)
+        return float4(0.0, 0.0, 0.0, 1.0);  // (keeps what it shows)
     const float2 corners[6] = { float2(0, 0), float2(1, 0), float2(0, 1), float2(1, 0), float2(1, 1), float2(0, 1) };
     const float2 uv = (physicalOrigin(phys) / float(kVsmPageTexels) + corners[vertexId]) / float(kAtlasPagesPerSide);
     return float4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 0.0, 1.0);

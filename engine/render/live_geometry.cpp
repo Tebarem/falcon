@@ -502,6 +502,11 @@ bool LiveGeometry::commit(uint32_t live, PreparedLiveMesh&& p, const float world
     std::memcpy(m.hi, p.hi, sizeof(m.hi));
     worldSphere(p.lo, p.hi, world, m.sphere);
     invalidate(m.sphere);
+    if (vsm_ && p.triangles > 0) {  // (the shadows reach it)
+        fpak::InstanceGpu at = {};
+        std::memcpy(at.world, world, sizeof(at.world));
+        vsm_->cover(at, row);
+    }
     stats_.triangles = stats_.triangles - m.triangles + p.triangles;
     m.triangles = p.triangles;
     m.clusters = blocks;
@@ -599,7 +604,7 @@ bool LiveGeometry::flush(SDL_GPUCommandBuffer* cmd)
             if (const Mesh& m = meshes_[live]; m.used)
                 for (uint32_t c = 0; c < m.clusters; c += 64) {
                     chunks.push_back(instanceOf(live));
-                    chunks.push_back(slots_.firstCluster + m.firstBlock + c);
+                    chunks.push_back(c);
                 }
         vsm_->setLiveChunks(copy, chunks);
     }

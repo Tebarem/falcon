@@ -7,9 +7,9 @@ index fd83f71..b2d2194 100644
  	bool optimize_bounds;
  
 +	// optional replacement for the simplifier (e.g. pruning whole disconnected parts of foliage): called for every merged group
-+	// with its index_count indices and the depth of the clusters being merged; writes at most index_count indices (which may refer
++	// with its index_count indices, the locks of all vertices (meshopt_SimplifyVertex_*) and the depth of the clusters being merged; writes at most index_count indices (which may refer
 +	// to any vertex of the mesh) into lod, sets lod_count and the absolute error; output above simplify_threshold is "stuck"
-+	void (*simplify_override)(void* context, const unsigned int* indices, size_t index_count, size_t target_count, int depth, unsigned int* lod, size_t* lod_count, float* error);
++	void (*simplify_override)(void* context, const unsigned int* indices, size_t index_count, const unsigned char* locks, size_t target_count, int depth, unsigned int* lod, size_t* lod_count, float* error);
 +	void* simplify_override_context;
 +
  	// should clodCluster::indices be optimized for locality; helps with rasterization performance and ray tracing performance in fast-build modes
@@ -24,7 +24,7 @@ index fd83f71..b2d2194 100644
 +			{
 +				size_t lod_count = 0;
 +				simplified.resize(merged.size());
-+				config.simplify_override(config.simplify_override_context, merged.data(), merged.size(), target_size, depth, simplified.data(), &lod_count, &error);
++				config.simplify_override(config.simplify_override_context, merged.data(), merged.size(), locks.data(), target_size, depth, simplified.data(), &lod_count, &error);
 +				simplified.resize(lod_count);
 +			}
 +			else

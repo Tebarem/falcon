@@ -1,12 +1,18 @@
 #include "physics/physics_world.h"
 
 #include "assets/scene_pak.h"
+#include "core/dmath.h"
 #include "core/jobs.h"
 #include "core/log.h"
+#include "core/platform.h"
 #include "core/profile.h"
 #include "scene/scene.h"
 #include "terrain/terrain.h"
 #include "water/water_system.h"
+
+#if defined(BOX3D_GPU)
+#include "physics/gpu/gpu_world.h"
+#endif
 
 #include <TaskScheduler.h>
 #include <box3d/collision.h>
@@ -17,10 +23,15 @@
 #include <atomic>
 #include <cmath>
 #include <cfloat>
+#include <climits>
+#include <condition_variable>
 #include <cstring>
 #include <mutex>
+#include <optional>
 #include <string>
+#include <thread>
 #include <unordered_set>
+#include <utility>
 
 // Box3D internals (box3d/src, compiled as C into its static library): the world behind an id and
 // the hash of its bodies' state that its recorder checks replays with.
@@ -47,6 +58,26 @@ b3Filter layerFilter(uint32_t layer, uint32_t ignore)
 
 // A shape's owner as its user data (ContactOwner in the top 2 bits).
 void* ownerData(ContactOwner kind, uint64_t id) { return reinterpret_cast<void*>((uint64_t(kind) << 62) | (id & ((uint64_t(1) << 62) - 1))); }
+// Few: on this thread alone.
+template <class F>
+void forEach(uint32_t count, uint32_t atOnce, const F& f)
+{
+    if (count <= atOnce) {
+        for (uint32_t i = 0; i < count; ++i)
+            f(i);
+        return;
+    }
+    enki::TaskSet task(count, [&f](enki::TaskSetPartition range, uint32_t) {
+        for (uint32_t i = range.start; i < range.end; ++i)
+            f(i);
+    });
+    task.m_MinRange = atOnce;
+    jobs::scheduler().AddTaskSetToPipe(&task);
+    jobs::scheduler().WaitforTask(&task, enki::TASK_PRIORITY_HIGH);  // (no long job meanwhile)
+}
+
+constexpr float kSlowestMotion = 0.1f;  // (collectMotions) m/s
+
 uint64_t contactKey(b3ContactId c) { return (uint64_t(uint32_t(c.index1)) << 32) | uint64_t(c.generation); }
 uint64_t bodyKey(b3BodyId b) { return (uint64_t(uint32_t(b.index1)) << 32) | uint64_t(b.generation); }
 uint64_t pairKey(b3ShapeId a, b3ShapeId b)
@@ -71,11 +102,13 @@ struct Box3dTask : enki::ITaskSet {
 struct TaskPool {
     Box3dTask tasks[B3_MAX_TASKS];
     std::atomic<int> count{0};
+    // A background step's come after a frame's own, before the long ones (builds).
+    enki::TaskPriority priority = enki::TASK_PRIORITY_HIGH;
 };
 
 TaskPool g_tasks;
 
-void* enqueueTask(b3TaskCallback* task, void* taskContext, void* userContext, const char* taskName)
+void* enqueueTask(b3TaskCallback* task, void* taskContext, void* userContext, b3TaskType taskType)
 {
     auto* pool = static_cast<TaskPool*>(userContext);
     const int i = pool->count.fetch_add(1);
@@ -86,14 +119,16 @@ void* enqueueTask(b3TaskCallback* task, void* taskContext, void* userContext, co
     Box3dTask& t = pool->tasks[i];
     t.fn = task;
     t.context = taskContext;
-    t.name = profiler::intern(taskName ? taskName : "box3d task", profiler::Category::Physics);
+    t.name = profiler::intern(b3GetTaskTypeName(taskType), profiler::Category::Physics);
+    t.m_Priority = pool->priority;
     jobs::scheduler().AddTaskSetToPipe(&t);
     return &t;
 }
 
 void finishTask(void* userTask, void*)
 {
-    jobs::scheduler().WaitforTask(static_cast<Box3dTask*>(userTask));
+    auto* task = static_cast<Box3dTask*>(userTask);
+    jobs::scheduler().WaitforTask(task, task->m_Priority);
 }
 
 // Box3D warnings (possibly from worker threads), each distinct message logged once.
@@ -139,6 +174,234 @@ uint32_t paletteTint(uint32_t i)
 
 }  // namespace
 
+// Runs steps in the background. A thread of its own, not a job: whoever waits for a job may run any other
+// one meanwhile, and the main thread would then do the whole step.
+struct PhysicsWorld::StepThread {
+    std::function<void()> step;
+    std::mutex mutex;
+    std::condition_variable wake;
+    bool begin = false, quit = false;
+    std::atomic<bool> busy{false};
+    std::atomic<int> ready{0};  // 1: a thread of the job system (it gives Box3D's tasks to it), -1: it has no room for one
+    std::thread thread;
+
+    explicit StepThread(std::function<void()> f) : step(std::move(f)), thread([this] { run(); })
+    {
+        ready.wait(0);
+    }
+    ~StepThread()
+    {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            quit = true;
+        }
+        wake.notify_one();
+        thread.join();
+    }
+    void launch()
+    {
+        busy.store(true);
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            begin = true;
+        }
+        wake.notify_one();
+    }
+    void run()
+    {
+        dmath::setupFloatingPoint();
+        profiler::nameThread("Physics step");
+        platform::setThreadName("Physics step");
+        const bool registered = jobs::scheduler().RegisterExternalTaskThread();
+        ready.store(registered ? 1 : -1);
+        ready.notify_all();
+        for (;;) {
+            {
+                std::unique_lock<std::mutex> lock(mutex);
+                wake.wait(lock, [this] { return begin || quit; });
+                if (!begin)
+                    break;
+                begin = false;
+            }
+            step();
+            busy.store(false);
+            busy.notify_all();
+        }
+        if (registered)
+            jobs::scheduler().DeRegisterExternalTaskThread();
+    }
+};
+
+// The GPU's device and pipelines, made meanwhile.
+struct PhysicsWorld::GpuMaking {
+    std::atomic<bool> done{false};
+    char error[256] = "";
+#if defined(BOX3D_GPU)
+    ::GpuDevice* device = nullptr;
+    std::thread thread{[this] {
+        platform::setThreadName("GPU physics start");
+        device = b3CreateGpuDevice(error, sizeof(error));
+        done.store(true);
+    }};
+    ::GpuDevice* take()  // (waits for it)
+    {
+        if (thread.joinable())
+            thread.join();
+        return std::exchange(device, nullptr);
+    }
+    ~GpuMaking() { b3DestroyGpuDevice(take()); }
+#endif
+};
+
+PhysicsWorld::PhysicsWorld() = default;
+PhysicsWorld::~PhysicsWorld() = default;
+
+// A spawned body's shape. With the rolling resistance and the turning's damping piles come to rest and sleep.
+static constexpr float kPieceDamping = 0.1f;
+static b3ShapeDef pieceShape()
+{
+    b3ShapeDef sd = b3DefaultShapeDef();
+    sd.density = 500.0f;  // kg/m^3, wood-like
+    sd.baseMaterial.friction = 0.6f;
+    sd.baseMaterial.restitution = 0.15f;
+    sd.baseMaterial.rollingResistance = 0.05f;
+    sd.enableHitEvents = true;
+    sd.enableSensorEvents = true;  // (triggers see it)
+    sd.filter.categoryBits = kLayer0;
+    return sd;
+}
+
+void PhysicsWorld::waitForStep() const
+{
+    if (!stepThread_)
+        return;
+    if (stepThread_->busy.load()) {
+        FX_ZONE_CAT("PhysicsWorld::settle", Physics);
+        const uint64_t t0 = SDL_GetTicksNS();
+#if defined(BOX3D_GPU)
+        if (gpuMade_)
+            b3World_HurryGpu(world_);
+#endif
+        stepThread_->busy.wait(true);
+        waitedMs_.fetch_add(double(SDL_GetTicksNS() - t0) * 1e-6);
+    }
+    takeWoken(wakingNow_);
+}
+
+void PhysicsWorld::settle() const
+{
+    waitForStep();
+    if (waking_.empty() && blasts_.empty())
+        return;
+    const std::vector<Kick> kicks = kicksOf(blasts_);
+    blasts_.clear();
+    wake(waking_, kicks);
+    for (const Waking& w : waking_)  // (lastMotion: no step moved them yet, and they don't lie still)
+        if (w.index != kNoBody)
+            bodies_[w.index].touched = launch_ + 1;
+    takeWoken(waking_);
+}
+
+// Bodies made since know their Box3D body from here on. (One whose place was taken since then: that one ends it.)
+void PhysicsWorld::takeWoken(std::vector<Waking>& bodies) const
+{
+    for (const Waking& w : bodies) {
+        if (!w.piece || w.index == kNoBody)
+            continue;
+        if (Body& b = bodies_[w.index]; b.live && b.serial == w.serial)
+            b.id = w.id;
+        const uint32_t at = bodies_[w.index].waking;
+        if (&bodies != &waking_ && at < waking_.size() && waking_[at].index == w.index && B3_IS_NULL(waking_[at].id))
+            waking_[at].id = w.id;
+    }
+    bodies.clear();
+}
+
+// Whom blasts reach, and how: each body its own way and speed, the same for the same blast, from where it is.
+std::vector<PhysicsWorld::Kick> PhysicsWorld::kicksOf(const std::vector<Blast>& blasts) const
+{
+    std::vector<Kick> kicks;
+    constexpr uint32_t kBlock = 2048;
+    std::vector<std::vector<Kick>> found((bodies_.size() + kBlock - 1) / kBlock);
+    for (const Blast& blast : blasts) {
+        forEach(uint32_t(found.size()), 1, [&](uint32_t block) {
+            found[block].clear();
+            for (uint32_t i = block * kBlock; i < std::min<size_t>(size_t(block + 1) * kBlock, bodies_.size()); ++i) {
+                const Body& b = bodies_[i];
+                if (!b.live || b.hidden)
+                    continue;
+                const float3 way = float3{float(b.curr.p.x), float(b.curr.p.y), float(b.curr.p.z)} - blast.center;
+                const float d2 = dot(way, way);
+                if (d2 > blast.radius * blast.radius)
+                    continue;
+                const float d = std::max(std::sqrt(d2), 0.3f);
+                const float3 any = {unit(i * 3 + 1) * 2.0f - 1.0f, unit(i * 3 + 2) * 2.0f - 1.0f, unit(i * 3 + 3) * 2.0f - 1.0f};
+                const float3 out = way * (1.0f / d) + float3{0.0f, 0.25f, 0.0f} + any * 0.22f;
+                const float speed = blast.speed * std::max(1.0f - d / (blast.radius * 1.1f), 0.05f) * (0.55f + 0.9f * unit(i * 7 + 5));
+                const bool waking = b.waking < waking_.size() && waking_[b.waking].index == i && waking_[b.waking].piece;
+                found[block].push_back({waking ? b.waking : kNoBody, b.id, v3(out * speed), v3(any * std::min(1.0f + speed * 0.5f, 9.0f))});
+            }
+        });
+        for (const std::vector<Kick>& some : found)
+            kicks.insert(kicks.end(), some.begin(), some.end());
+    }
+    return kicks;
+}
+
+// (On the step's thread while the frames go on: it reads and writes nothing of this world's but Box3D's.)
+void PhysicsWorld::wake(std::vector<Waking>& bodies, const std::vector<Kick>& kicks) const
+{
+    FX_ZONE_CAT("PhysicsWorld::wake", Physics);
+    for (Waking& w : bodies) {
+        if (w.piece) {
+            if (b3Body_IsValid(w.id))  // (what was in its place)
+                b3DestroyBody(w.id);
+            w.id = b3_nullBodyId;
+            if (w.index == kNoBody)
+                continue;
+            b3BodyDef bd = b3DefaultBodyDef();
+            bd.type = b3_dynamicBody;
+            bd.position = w.at.p;
+            bd.rotation = w.at.q;
+            bd.linearVelocity = w.v;
+            bd.angularVelocity = w.w;
+            bd.userData = reinterpret_cast<void*>(uintptr_t(w.index));
+            bd.angularDamping = kPieceDamping;
+            w.id = b3CreateBody(world_, &bd);
+            b3ShapeDef sd = pieceShape();
+            sd.baseMaterial.restitution = 0.0f;  // (rubble doesn't hop: it lies still sooner, and the solver has a round less)
+            const b3BoxHull box = b3MakeBoxHull(w.half.x, w.half.y, w.half.z);
+            b3Shape_SetUserData(b3CreateHullShape(w.id, &sd, &box.base), ownerData(ContactOwner::Entity, w.entity));
+            continue;
+        }
+        if (w.index == kNoBody || !b3Body_IsValid(w.id))  // (disabled again meanwhile, or gone)
+            continue;
+        if (w.off) {
+            b3Body_Disable(w.id);
+            continue;
+        }
+        b3Body_Enable(w.id);
+        if (w.linear)
+            b3Body_SetLinearVelocity(w.id, w.v);
+        if (w.angular)
+            b3Body_SetAngularVelocity(w.id, w.w);
+    }
+    for (const Kick& k : kicks) {
+        const b3BodyId id = k.made < bodies.size() ? bodies[k.made].id : k.id;
+        if (!b3Body_IsValid(id))
+            continue;
+        const b3Vec3 v = b3Body_GetLinearVelocity(id);
+        b3Body_SetLinearVelocity(id, {v.x + k.push.x, v.y + k.push.y, v.z + k.push.z});
+        b3Body_SetAngularVelocity(id, k.turn);
+    }
+}
+
+PhysicsWorld::Waking* PhysicsWorld::wakingOf(uint32_t index)
+{
+    const uint32_t at = bodies_[index].waking;
+    return at < waking_.size() && waking_[at].index == index ? &waking_[at] : nullptr;
+}
+
 bool PhysicsWorld::init(ScenePak& pak, Scene& scene, const PhysicsConfig& config)
 {
     FX_ZONE_CAT("PhysicsWorld::init", Physics);
@@ -158,6 +421,14 @@ bool PhysicsWorld::init(ScenePak& pak, Scene& scene, const PhysicsConfig& config
         FX_ERROR("physics: cannot create the Box3D world");
         return false;
     }
+    totalMs_ = 0.0;
+    gpuMade_ = gpuWanted_ = false;
+    background_ = config.background;
+    pace_ = config.paced;
+    gravity_ = {def.gravity.x, def.gravity.y, def.gravity.z};
+    gpuLater_ = config.gpuContacts;
+    if (config.gpuContacts >= 0 && config.gpuNow)
+        setGpuContacts(config.gpuContacts);
 
     // Static collision: one static body per cooked instance whose mesh has a collider. The
     // instance matrix is split into a rotation (body) and a signed scale (mesh shape).
@@ -192,17 +463,18 @@ bool PhysicsWorld::init(ScenePak& pak, Scene& scene, const PhysicsConfig& config
         [changed](flecs::entity e, const Collider&) { changed(e); });
 
     // Dynamic pools: half boxes, half spheres, on the built-in meshes.
-    const uint32_t perPool = std::max(config.maxBodies / 2, 1u);
+    const uint32_t spheres = config.maxSpheres < 0 ? config.maxBodies / 2 : std::min(uint32_t(config.maxSpheres), config.maxBodies);
+    const uint32_t sizes[2] = {std::max(config.maxBodies - spheres, 1u), std::max(spheres, 1u)};
     const uint32_t meshes[2] = {h.builtinMeshes[uint32_t(fpak::Builtin::Cube)], h.builtinMeshes[uint32_t(fpak::Builtin::Sphere)]};
     for (int p = 0; p < 2; ++p) {
         pools_[p].mesh = meshes[p];
-        pools_[p].capacity = perPool;
-        pools_[p].firstSlot = pak.addInstancePool(meshes[p], perPool);
-        pools_[p].bodyOfSlot.assign(perPool, -1);
+        pools_[p].capacity = sizes[p];
+        pools_[p].firstSlot = pak.addInstancePool(meshes[p], sizes[p]);
+        pools_[p].bodyOfSlot.assign(sizes[p], -1);
     }
-    bodies_.reserve(perPool * 2);
-    FX_INFO("physics: %u static shapes, pools of %u boxes + %u spheres, %u workers (%.1f ms)", staticShapes_, perPool,
-            perPool, def.workerCount, double(SDL_GetTicksNS() - t0) * 1e-6);
+    bodies_.reserve(size_t(sizes[0]) + sizes[1]);  // (all: the step's thread writes the ids of those it makes)
+    FX_INFO("physics: %u static shapes, pools of %u boxes + %u spheres, %u workers (%.1f ms)", staticShapes_, sizes[0],
+            sizes[1], def.workerCount, double(SDL_GetTicksNS() - t0) * 1e-6);
     return true;
 }
 
@@ -260,6 +532,7 @@ void PhysicsWorld::syncScatter(const std::vector<ScatterCellBodies>& added, cons
     FX_ZONE_CAT("PhysicsWorld::syncScatter", Physics);
     if (!valid() || (added.empty() && removed.empty()))
         return;
+    settle();
     auto drop = [&](uint64_t cell) {
         const auto it = scatterCells_.find(cell);
         if (it == scatterCells_.end())
@@ -309,6 +582,8 @@ bool PhysicsWorld::scatterBody(const ContactSide& side, ScatterBody& out) const
 
 void PhysicsWorld::dropTerrainTile(TerrainTile& t)
 {
+    if (t.data)
+        settle();
     if (b3Body_IsValid(t.body)) {
         ++staticRevision_;
         dropKept();  // (kept states point at its height field)
@@ -436,6 +711,8 @@ void PhysicsWorld::syncTerrain(const Terrain* terrain, std::span<const float3> f
         if (!later)
             now.push_back(index);
     }
+    if (!now.empty())
+        settle();
     for (const uint32_t index : now) {
         const uint32_t tx = index % T, tz = index / T;
         TerrainTile& t = terrainTiles_[index];
@@ -516,6 +793,7 @@ PhysicsWorld::TileBuild& PhysicsWorld::startTileBuild(uint32_t index)
 
 void PhysicsWorld::addEntityBody(flecs::entity e, const PhysicsBody* body, const Collider& collider, int32_t reuse)
 {
+    settle();
     const WorldTransform* t = e.try_get<WorldTransform>();
     if (!t)
         return;
@@ -527,6 +805,7 @@ void PhysicsWorld::addEntityBody(flecs::entity e, const PhysicsBody* body, const
     if (!splitWorld(world, bd.rotation, s))
         return;
     eb.scale = {s[0], s[1], s[2]};
+    moversStale_ = true;
     eb.dynamic = body && !(body->flags & 1u);
     eb.kinematic = body && (body->flags & 1u);
     bd.type = eb.dynamic ? b3_dynamicBody : eb.kinematic ? b3_kinematicBody : b3_staticBody;
@@ -546,7 +825,7 @@ void PhysicsWorld::addEntityBody(flecs::entity e, const PhysicsBody* body, const
     sd.baseMaterial.friction = std::max(collider.friction, 0.0f);
     sd.baseMaterial.restitution = std::clamp(collider.bounciness, 0.0f, 1.0f);
     sd.userData = ownerData(ContactOwner::Entity, e.id());
-    sd.enableHitEvents = sd.enableContactEvents = bd.type != b3_staticBody;  // (sounds: what moves reports)
+    sd.enableHitEvents = bd.type != b3_staticBody;  // (sounds: what moves reports)
     sd.filter = layerFilter(collider.layer, collider.ignore);
     sd.isSensor = (collider.flags & 1u) != 0;  // a trigger: reports, collides with nothing
     sd.enableSensorEvents = true;              // (triggers see it)
@@ -642,6 +921,7 @@ void PhysicsWorld::addEntityBody(flecs::entity e, const PhysicsBody* body, const
 
 void PhysicsWorld::buildEntityBodies()
 {
+    settle();
     FX_ZONE_CAT("PhysicsWorld::buildEntityBodies", Physics);
     if (!valid())
         return;
@@ -679,9 +959,15 @@ void PhysicsWorld::addEntityBodies(const std::vector<flecs::entity>& entities)
 
 void PhysicsWorld::clearEntityBodies()
 {
+    settle();
     entityBodiesBuilt_ = false;
+    ++motionsRevision_;
     motions_.clear();  // (the game stopped: nothing slides or rolls any more)
+    movingBlocks_.clear();
     impacts_.clear();
+    results_.impacts.clear();  // (a background step's, not given out yet; the spawned bodies' poses still are)
+    results_.triggers.clear();
+    results_.motions.clear();
     waterEntries_.clear();
     waterStirs_.clear();
     wetStep_.clear();
@@ -697,6 +983,7 @@ void PhysicsWorld::clearEntityBodies()
                 writingBodyId_ = false;
             }
     }
+    moversStale_ = true;
     entityBodies_.clear();
     entityBodyOf_.clear();
     dirtyBodies_.clear();
@@ -709,9 +996,24 @@ void PhysicsWorld::clearEntityBodies()
     setAside_.clear();
 }
 
+// The entity bodies that move, in their order: in a city of 21,000 parts that stand, to look at each took 0.8 ms a step.
+const std::vector<uint32_t>& PhysicsWorld::movers()
+{
+    if (moversStale_) {
+        moversStale_ = false;
+        movers_.clear();
+        for (uint32_t i = 0; i < uint32_t(entityBodies_.size()); ++i)
+            if (entityBodies_[i].dynamic || entityBodies_[i].kinematic)
+                movers_.push_back(i);
+    }
+    return movers_;
+}
+
 void PhysicsWorld::writeEntityBodies(float alpha)
 {
-    for (EntityBody& eb : entityBodies_) {
+    FX_ZONE_CAT("PhysicsWorld::writeEntityBodies", Physics);
+    for (const uint32_t k : movers()) {
+        EntityBody& eb = entityBodies_[k];
         if (!eb.dynamic || !eb.entity.is_alive())
             continue;
         b3WorldTransform t = eb.curr;
@@ -739,6 +1041,16 @@ void PhysicsWorld::writeEntityBodies(float alpha)
 
 void PhysicsWorld::shutdown()
 {
+    stepThread_.reset();  // (its step done)
+    gpuMaking_.reset();
+    gpuLater_ = -1;
+    pending_ = false;
+    results_ = {};
+    counts_ = {};
+    waking_.clear();
+    wakingNow_.clear();
+    blasts_.clear();
+    kicksNow_.clear();
     dropKept();
     kept_.clear();
     stepHashes_.clear();
@@ -749,6 +1061,7 @@ void PhysicsWorld::shutdown()
     scatterCells_.clear();  // (destroyed with the world)
     scatterBodies_.clear();
     scatterFree_.clear();
+    moversStale_ = true;
     entityBodies_.clear();  // (destroyed with the world)
     entityBodyOf_.clear();
     dirtyBodies_.clear();
@@ -763,13 +1076,20 @@ void PhysicsWorld::shutdown()
         b3DestroyWorld(world_);
     world_ = {};
     bodies_.clear();
+    liveBodies_ = 0;
     active_.clear();
+    posedBodies_.clear();
+    posedStep_.items.clear();
+    ++posedStep_.revision;
+    left_.clear();
     staticBodies_.clear();
+    lockedBodies_.clear();
 }
 
 uint64_t PhysicsWorld::spawn(Shape shape, float3 position, float3 size, float3 velocity, float3 angularVelocity,
                              uint32_t tint)
 {
+    settle();
     Pool& pool = pools_[shape == Shape::Box ? 0 : 1];
     const uint32_t local = pool.next;
     pool.next = (pool.next + 1) % pool.capacity;
@@ -779,8 +1099,10 @@ uint64_t PhysicsWorld::spawn(Shape shape, float3 position, float3 size, float3 v
     if (pool.bodyOfSlot[local] >= 0) {
         index = uint32_t(pool.bodyOfSlot[local]);
         Body& old = bodies_[index];
+        unpose(old);
         if (old.live) {
             old.live = false;
+            --liveBodies_;
             b3DestroyBody(old.id);
             if (old.entity.is_alive())
                 old.entity.destruct();
@@ -799,6 +1121,7 @@ uint64_t PhysicsWorld::spawn(Shape shape, float3 position, float3 size, float3 v
     b.shape = shape;
     b.tint = tint;
     b.live = true;
+    ++liveBodies_;
     b.serial = spawnCount_++;
 
     b3BodyDef bd = b3DefaultBodyDef();
@@ -807,27 +1130,23 @@ uint64_t PhysicsWorld::spawn(Shape shape, float3 position, float3 size, float3 v
     bd.linearVelocity = v3(velocity);
     bd.angularVelocity = v3(angularVelocity);
     bd.userData = reinterpret_cast<void*>(uintptr_t(index));
-    bd.angularDamping = 0.1f;  // with rolling resistance below: piles come to rest and sleep
+    bd.angularDamping = kPieceDamping;
     b.id = b3CreateBody(world_, &bd);
-    b3ShapeDef sd = b3DefaultShapeDef();
-    sd.density = 500.0f;  // kg/m^3, wood-like
-    sd.baseMaterial.friction = 0.6f;
-    sd.baseMaterial.restitution = 0.15f;
-    sd.baseMaterial.rollingResistance = 0.05f;
-    sd.enableHitEvents = sd.enableContactEvents = true;
-    sd.enableSensorEvents = true;  // (triggers see it)
-    sd.filter.categoryBits = kLayer0;
+    const b3ShapeDef sd = pieceShape();
     b3ShapeId shapeId;
     if (shape == Shape::Box) {
         const b3BoxHull box = b3MakeBoxHull(size.x, size.y, size.z);
         shapeId = b3CreateHullShape(b.id, &sd, &box.base);
         b.scale = size * 2.0f;
+        b.half = size;
     } else {
         const b3Sphere sphere = {{0.0f, 0.0f, 0.0f}, size.x};
         shapeId = b3CreateSphereShape(b.id, &sd, &sphere);
         b.scale = {size.x * 2.0f, size.x * 2.0f, size.x * 2.0f};
+        b.half = {size.x, size.x, size.x};
     }
     b.prev = b.curr = b3Body_GetTransform(b.id);
+    b.touched = launch_ + 1;  // (lastMotion: no step moved it yet, and it may be thrown)
 
     WorldTransform wt = {};
     const fpak::InstanceGpu r = row(b, b.curr);
@@ -843,16 +1162,126 @@ uint64_t PhysicsWorld::spawn(Shape shape, float3 position, float3 size, float3 v
     return b.entity.id();
 }
 
+uint32_t PhysicsWorld::nextOfPool(Pool& pool)
+{
+    const uint32_t local = pool.next;
+    pool.next = (pool.next + 1) % pool.capacity;
+    if (pool.bodyOfSlot[local] < 0) {
+        pool.bodyOfSlot[local] = int32_t(bodies_.size());
+        bodies_.emplace_back();
+        bodies_.back().slot = pool.firstSlot + local;
+    }
+    return uint32_t(pool.bodyOfSlot[local]);
+}
+
+uint32_t PhysicsWorld::reservePieces(uint32_t count, std::vector<uint64_t>& made)
+{
+    settle();
+    Pool& pool = pools_[0];
+    const uint32_t first = pool.next, n = std::min(count, pool.capacity);
+    WorldTransform wt = {};
+    wt.rows[0] = wt.rows[5] = wt.rows[10] = 1.0f;
+    for (uint32_t i = 0; i < n; ++i) {
+        const uint32_t index = nextOfPool(pool);
+        Body& b = bodies_[index];
+        if (b.live || b.entity.is_alive())
+            continue;
+        RigidBody rb = {};
+        rb.index = index;
+        b.entity = scene_->world().entity().set<WorldTransform>(wt).set<MeshInstance>({pool.mesh, b.slot}).set<RigidBody>(rb);
+        made.push_back(b.entity.id());
+    }
+    pool.next = first;
+    return n;
+}
+
+void PhysicsWorld::spawnPieces(const Piece* pieces, uint32_t count, uint64_t* entities)
+{
+    FX_ZONE_CAT("PhysicsWorld::spawnPieces", Physics);
+    Pool& pool = pools_[0];
+    const std::vector<fpak::MeshGpu>& meshes = pak_->meshes();
+    count = std::min(count, pool.capacity);
+    waking_.reserve(waking_.size() + count);
+    for (uint32_t i = 0; i < count; ++i) {
+        const Piece& p = pieces[i];
+        const uint32_t index = nextOfPool(pool);
+        Body& b = bodies_[index];
+        unpose(b);
+        Waking w = {index, b3_nullBodyId};
+        if (b.live) {
+            if (Waking* const before = wakingOf(index)) {  // (made or enabled since the last step)
+                before->index = kNoBody;
+                w.id = before->piece ? b3_nullBodyId : b.id;
+            } else {
+                w.id = b.id;
+            }
+        }
+        // (An instance's room in the renderer is that of its pool's mesh: one chunk.)
+        const bool own = p.mesh < meshes.size() && meshes[p.mesh].clusterCount <= 64;
+        const flecs::entity entity = b.entity;
+        const uint32_t slot = b.slot;
+        liveBodies_ += b.live ? 0 : 1;
+        const bool active = b.active;
+        b = Body{};
+        b.slot = slot;
+        b.active = active;
+        b.live = true;
+        b.serial = spawnCount_++;
+        b.half = {p.half[0], p.half[1], p.half[2]};
+        b.mesh = own ? p.mesh : ~0u;
+        b.material = p.material;
+        b.scale = own ? float3{1.0f, 1.0f, 1.0f} : b.half * 2.0f;
+        b.tint = p.tint;
+        b.placed = launch_;
+        w.piece = true;
+        w.serial = b.serial;
+        w.at.p = {p.position[0], p.position[1], p.position[2]};
+        w.at.q = {{p.rotation[0], p.rotation[1], p.rotation[2]}, p.rotation[3]};
+        w.half = {std::max(p.half[0], 0.01f), std::max(p.half[1], 0.01f), std::max(p.half[2], 0.01f)};
+        w.v = {p.velocity[0], p.velocity[1], p.velocity[2]};
+        w.w = {p.angular[0], p.angular[1], p.angular[2]};
+        b.prev = b.curr = w.at;
+
+        WorldTransform wt = {};
+        const fpak::InstanceGpu r = row(b, b.curr);
+        std::memcpy(wt.rows, r.world, sizeof(wt.rows));
+        if (entity.is_alive()) {
+            b.entity = entity;
+            b.entity.set<WorldTransform>(wt).set<MeshInstance>({r.mesh, slot});
+            if (!b.entity.enabled())
+                b.entity.enable();
+        } else {
+            RigidBody rb = {};
+            rb.index = index;
+            b.entity = scene_->world().entity().set<WorldTransform>(wt).set<MeshInstance>({r.mesh, slot}).set<RigidBody>(rb);
+        }
+        w.entity = b.entity.id();
+        b.waking = uint32_t(waking_.size());
+        waking_.push_back(w);
+        activate(index);
+        if (entities)
+            entities[i] = b.entity.id();
+    }
+}
+
+void PhysicsWorld::blast(float3 center, float radius, float speed)
+{
+    blasts_.push_back({center, radius, speed});
+}
+
 void PhysicsWorld::removeSpawnedSince(uint64_t count)
 {
+    settle();
     for (uint32_t index = 0; index < bodies_.size(); ++index) {
         Body& b = bodies_[index];
         if (!b.live || b.serial < count)
             continue;
+        unpose(b);
         b3DestroyBody(b.id);
         if (b.entity.is_alive())
             b.entity.destruct();
         b.live = false;
+        --liveBodies_;
         removed_.push_back(index);
     }
 }
@@ -870,6 +1299,7 @@ int32_t PhysicsWorld::poolBodyOf(uint64_t entity) const
 
 bool PhysicsWorld::removeBody(uint64_t entity)
 {
+    settle();
     const int32_t index = poolBodyOf(entity);
     if (index < 0) {
         // An entity's own body (its PhysicsBody or Collider) goes now, not at the next step: a query
@@ -885,7 +1315,9 @@ bool PhysicsWorld::removeBody(uint64_t entity)
         return true;
     }
     Body& b = bodies_[uint32_t(index)];
+    unpose(b);
     b.live = false;
+    --liveBodies_;
     b3DestroyBody(b.id);
     removed_.push_back(uint32_t(index));
     return true;
@@ -894,24 +1326,58 @@ bool PhysicsWorld::removeBody(uint64_t entity)
 bool PhysicsWorld::setBodyEnabled(uint64_t entity, bool enabled)
 {
     const int32_t index = poolBodyOf(entity);
-    if (index < 0)
+    if (index < 0) {
+        if (const auto it = entityBodyOf_.find(entity); it != entityBodyOf_.end())
+            toggled_.push_back(it->second);
         return false;
+    }
     Body& b = bodies_[uint32_t(index)];
     if (b.hidden == !enabled)
         return true;
+    Waking* const w = wakingOf(uint32_t(index));
+    if (stepThread_ && stepThread_->ready.load() > 0 && kept_.empty() && !(w && w->piece)) {
+        // Thousands may be at once (a building's pieces), some 2 us each: the next step's thread does it.
+        if (w) {
+            w->off = !enabled;
+            w->linear = w->angular = false;
+        } else {
+            b.waking = uint32_t(waking_.size());
+            waking_.push_back({uint32_t(index), b.id});
+            waking_.back().off = !enabled;
+        }
+    } else {
+        settle();
+        if (enabled)
+            b3Body_Enable(b.id);
+        else
+            b3Body_Disable(b.id);
+        b.touched = launch_ + 1;
+    }
+    unpose(b);
     b.hidden = !enabled;
-    if (enabled)
-        b3Body_Enable(b.id);
-    else
-        b3Body_Disable(b.id);
     b.fresh = true;  // (streamed once more: hidden, or shown again)
     activate(uint32_t(index));
     return true;
 }
 
-void PhysicsWorld::dropPile(float3 center, uint32_t count, uint32_t seed)
+bool PhysicsWorld::throwWaking(uint64_t entity, const float* linear, const float* angular)
 {
-    const uint32_t side = std::max(1u, uint32_t(std::ceil(std::sqrt(float(count) / 4.0f))));
+    if (waking_.empty())
+        return false;
+    const int32_t index = poolBodyOf(entity);
+    Waking* const w = index < 0 ? nullptr : wakingOf(uint32_t(index));
+    if (!w || w->off)
+        return false;
+    if (linear)
+        w->linear = true, w->v = {linear[0], linear[1], linear[2]};
+    if (angular)
+        w->angular = true, w->w = {angular[0], angular[1], angular[2]};
+    return true;
+}
+
+void PhysicsWorld::dropPile(float3 center, uint32_t count, uint32_t seed, uint32_t layers)
+{
+    const uint32_t side = std::max(1u, uint32_t(std::ceil(std::sqrt(float(count) / float(std::max(layers, 1u))))));
     const float spacing = 0.8f;
     for (uint32_t i = 0; i < count; ++i) {
         const uint32_t layer = i / (side * side), cell = i % (side * side);
@@ -935,6 +1401,18 @@ void PhysicsWorld::fire(float3 origin, float3 direction)
     static uint32_t shots = 0;
     ++shots;
     spawn(Shape::Sphere, origin + direction * 0.8f, {0.25f, 0, 0}, direction * 25.0f, {0, 0, 0}, paletteTint(shots));
+}
+
+void PhysicsWorld::unpose(Body& b)
+{
+    if (!b.posed)
+        return;
+    left_.push_back({b.slot, row(b, b.curr)});
+    if (b.posed <= posedStep_.items.size() && posedStep_.items[b.posed - 1].slot == b.slot) {
+        posedStep_.items[b.posed - 1].slot = PosedStep::kNoSlot;
+        ++posedStep_.revision;
+    }
+    b.posed = 0;
 }
 
 void PhysicsWorld::activate(uint32_t index)
@@ -963,32 +1441,96 @@ void PhysicsWorld::applyWater()
 {
     FX_ZONE_CAT("PhysicsWorld::applyWater", Physics);
     waterStirs_.clear();
-    for (const Body& b : bodies_)
-        if (b.live)
-            floatBody(b.id, b.shape == Shape::Sphere, b.scale * 0.5f, {0.0f, 0.0f, 0.0f});
+    waterTop_ = water_->top();
+    // (Its pose is at hand here: asking Box3D for 78,000 took 12 ms. Pieces spawned since the last step have no body
+    // yet. Most of what is low enough isn't in any water: that is found out by several threads.)
+    constexpr uint32_t kBlock = 1024;
+    constexpr uint64_t kDrySteps = 8;
+    const bool lowOnly = std::exchange(lowKnown_, false) && stepIndex_ % kDrySteps != 0;
+    std::vector<std::vector<uint32_t>> wet(lowOnly ? low_.size() : (bodies_.size() + kBlock - 1) / kBlock);
+    forEach(uint32_t(wet.size()), 1, [&](uint32_t block) {
+        const uint32_t first = lowOnly ? 0 : block * kBlock;
+        const uint32_t end = lowOnly ? uint32_t(low_[block].size()) : uint32_t(std::min(size_t(block + 1) * kBlock, bodies_.size()));
+        for (uint32_t k = first; k < end; ++k) {
+            const uint32_t i = lowOnly ? low_[block][k] : k;
+            if (i >= bodies_.size())
+                continue;
+            const Body& b = bodies_[i];
+            if (!b.live || b.id.index1 == 0 || float(b.curr.p.y) - length(b.half) > waterTop_)
+                continue;
+            const float3 p = {float(b.curr.p.x), float(b.curr.p.y), float(b.curr.p.z)};
+            if (const WaterSample s = water_->sample(p); s.body >= 0 && s.depth >= -2.0f * std::max(b.half.x, std::max(b.half.y, b.half.z)))
+                wet[block].push_back(i);
+        }
+    });
+    struct Floating {
+        b3BodyId id;
+        bool sphere;
+        float3 half, offset;
+    };
+    std::vector<Floating> floating;
+    for (const std::vector<uint32_t>& some : wet)
+        for (const uint32_t i : some)
+            if (b3Body_IsEnabled(bodies_[i].id))  // (not one that this step's thread enables)
+                floating.push_back({bodies_[i].id, bodies_[i].shape == Shape::Sphere, bodies_[i].half, {0.0f, 0.0f, 0.0f}});
     for (const EntityBody& eb : entityBodies_)
         if (eb.floats && b3Body_IsEnabled(eb.id))
-            floatBody(eb.id, eb.sphere, eb.half, eb.offset);
+            floating.push_back({eb.id, eb.sphere, eb.half, eb.offset});
+    // What the water does to each, by several threads (the height of the sea at a point is a sum of many waves);
+    // then it is done to them, one after the other.
+    std::vector<WaterPush> pushes(floating.size());
+    forEach(uint32_t(floating.size()), 1, [&](uint32_t i) {
+        const Floating& f = floating[i];
+        pushes[i] = floatBody(f.id, f.sphere, f.half, f.offset);
+    });
+    for (size_t i = 0; i < pushes.size(); ++i) {
+        const b3BodyId id = floating[i].id;
+        const WaterPush& w = pushes[i];
+        if (w.wakes)
+            b3Body_SetAwake(id, true);
+        for (const WaterPush::Force& f : w.forces)
+            b3Body_ApplyForce(id, f.force, f.at, false);
+        if (w.damped)
+            b3Body_ApplyForceToCenter(id, w.damping, false);
+        if (w.turned)
+            b3Body_ApplyTorque(id, w.torque, false);
+        if (!w.wet)
+            continue;
+        // Sounds: falling in (in the water this step and not the last, moving down), and stirring it while at the
+        // surface.
+        const uint64_t key = bodyKey(id);
+        const auto it = wetStep_.find(key);
+        if ((it == wetStep_.end() || it->second + 1 < stepIndex_) && w.entry.speed > 0.5f)
+            waterEntries_.push_back(w.entry);
+        wetStep_[key] = stepIndex_;
+        if (w.stirs)
+            waterStirs_.push_back(w.stir);
+        if (w.splash > 0.0f)
+            water_->splash(w.stir.point.x, w.stir.point.z, w.splashRadius, w.splash);
+    }
 }
 
-void PhysicsWorld::floatBody(b3BodyId id, bool sphere, float3 half, float3 offset)
+PhysicsWorld::WaterPush PhysicsWorld::floatBody(b3BodyId id, bool sphere, float3 half, float3 offset) const
 {
+    WaterPush push;
     constexpr float kG = 9.81f;
     const b3WorldTransform t = b3Body_GetTransform(id);
     const b3Vec3 o0 = b3RotateVector(t.q, {offset.x, offset.y, offset.z});
     const float3 c = {float(t.p.x) + o0.x, float(t.p.y) + o0.y, float(t.p.z) + o0.z};  // the shape's centre
     const float reach = 2.0f * std::max(half.x, std::max(half.y, half.z));  // (full extent)
+    if (c.y - length(half) > waterTop_)
+        return push;  // (above any wave: most of what lies about in a scene that has the sea beside it)
     const WaterSample centre = water_->sample(c);
     if (centre.body < 0 || centre.depth < -reach)
-        return;  // not in water (or well above it)
+        return push;  // not in water (or well above it)
     const WaterSystem::Body& wb = *water_->body(uint32_t(centre.body));
     if (!wb.desc.buoyancy)
-        return;
+        return push;
     const WaterMaterial& m = wb.material;
     const float mass = b3Body_GetMass(id);
     const bool moving = wb.waveCount > 0 || m.flowSpeed != 0.0f;
     if (moving && !b3Body_IsAwake(id))
-        b3Body_SetAwake(id, true);
+        push.wakes = true;
     float own = 1.0f;  // the share of the water's push the body itself takes (see below)
     auto dragAt = [&](float3 p, float share, float volume) {
         const b3Vec3 v = b3Body_GetWorldPointVelocity(id, toPos(p));
@@ -1001,7 +1543,7 @@ void PhysicsWorld::floatBody(b3BodyId id, bool sphere, float3 half, float3 offse
         float f = m.drag * share * m.density * (0.5f * area * speed + 2.0f * volume) * speed;
         f = std::min(f, mass * share * speed / kStep) * own;  // (no reversal in one step)
         const float3 force = rel * (-f / speed);
-        b3Body_ApplyForce(id, {force.x, force.y, force.z}, toPos(p), false);
+        push.forces.push_back({{force.x, force.y, force.z}, toPos(p)});
     };
     // The lift at points (the ball's centre, or each cell's), and how stiff it is: newtons per
     // metre the body sinks at the waterline. Each point's depth is taken where it will be at the
@@ -1022,7 +1564,7 @@ void PhysicsWorld::floatBody(b3BodyId id, bool sphere, float3 half, float3 offse
         const float submerged = kPi * h * h * (3.0f * r - h) / 3.0f;
         volume = 4.0f / 3.0f * kPi * r * r * r;
         if (submerged <= 0.0f)
-            return;
+            return push;
         at[0] = c;
         up[0] = m.density * kG * submerged;
         shares[0] = submerged / volume;
@@ -1057,7 +1599,7 @@ void PhysicsWorld::floatBody(b3BodyId id, bool sphere, float3 half, float3 offse
             shares[count++] = share / float(n * n * n);
         }
         if (count == 0)
-            return;
+            return push;
         stiffness = m.density * kG * volume * float(n * n) / (2.0f * cellHalfY);  // (one cell per column)
     }
     // Added mass: what the body pushes also moves the water around it (half its displaced volume
@@ -1067,6 +1609,7 @@ void PhysicsWorld::floatBody(b3BodyId id, bool sphere, float3 half, float3 offse
     // water's push (lift, drag, damping) is scaled to the body's own share of that mass, about
     // its weight: the depth it floats at is kept.
     float lift = 0.0f;
+    push.forces.reserve(2 * count);
     for (uint32_t i = 0; i < count; ++i)
         lift += up[i];
     const float added = 0.5f * lift / kG;
@@ -1075,32 +1618,24 @@ void PhysicsWorld::floatBody(b3BodyId id, bool sphere, float3 half, float3 offse
     const float weight = mass * kG * b3Body_GetGravityScale(id);
     const float k = own + (1.0f - own) * std::max(weight, 0.0f) / lift;
     for (uint32_t i = 0; i < count; ++i) {
-        b3Body_ApplyForce(id, {0.0f, up[i] * k, 0.0f}, toPos(at[i]), false);
+        push.forces.push_back({{0.0f, up[i] * k, 0.0f}, toPos(at[i])});
         dragAt(at[i], shares[i], volume);
     }
     // Heave: moving up or down through the surface makes waves that carry energy off: damped by
     // how much the waterline cuts, at 0.15 of critical (drag 1), so a drop bobs two or three
     // times, each smaller.
     const b3Vec3 v = b3Body_GetLinearVelocity(id);
-    // Sounds: falling in (in the water this step and not the last, moving down), and stirring it
-    // while at the surface.
-    {
-        const uint64_t key = bodyKey(id);
-        const auto it = wetStep_.find(key);
-        const bool was = it != wetStep_.end() && it->second + 1 >= stepIndex_;
-        const float size = sphere ? half.x : std::cbrt(half.x * half.y * half.z);
-        const float3 surface = {c.x, centre.height, c.z};
-        if (!was && v.y < -0.5f)
-            waterEntries_.push_back({surface, -v.y, size, mass, centre.body});
-        wetStep_[key] = stepIndex_;
-        if (waterline > 0.0f) {
-            const float3 rel = {v.x - centre.flow.x * m.current, v.y, v.z - centre.flow.z * m.current};
-            waterStirs_.push_back({key, surface, length(rel), std::sqrt(waterline / kPi), centre.body});
-        }
-    }
+    const float size = sphere ? half.x : std::cbrt(half.x * half.y * half.z);
+    const float3 surface = {c.x, centre.height, c.z};
+    push.wet = true;
+    push.entry = {surface, -v.y, size, mass, centre.body};
+    push.stirs = waterline > 0.0f;
+    const float3 rel = {v.x - centre.flow.x * m.current, v.y, v.z - centre.flow.z * m.current};
+    push.stir = {bodyKey(id), surface, length(rel), std::sqrt(waterline / kPi), centre.body};
     if (waterline > 0.0f) {
         const float c = std::min(0.3f * m.drag * std::sqrt(m.density * kG * waterline * inertia), inertia / kStep);
-        b3Body_ApplyForceToCenter(id, {0.0f, -v.y * c * own, 0.0f}, false);
+        push.damped = true;
+        push.damping = {0.0f, -v.y * c * own, 0.0f};
     }
     // Its wake (ripples): the water it pushes through the surface in a step (waterline area x
     // vertical speed) raised around it, over twice its width (a whole plunge: a few cm to a few
@@ -1110,13 +1645,15 @@ void PhysicsWorld::floatBody(b3BodyId id, bool sphere, float3 half, float3 offse
         const float pushed = waterline * std::min(std::fabs(v.y), 8.0f) * kStep / (kPi * radius * radius);
         const float slide = std::min(std::sqrt(v.x * v.x + v.z * v.z), 8.0f) * 0.004f * reach;
         if (pushed + slide > 2e-4f)
-            water_->splash(c.x, c.z, radius, std::min(pushed + slide, 0.05f) * m.rippleStrength);
+            push.splash = std::min(pushed + slide, 0.05f) * m.rippleStrength, push.splashRadius = radius;
     }
     if (sphere) {
         const b3Vec3 w = b3Body_GetAngularVelocity(id);
         const float r = half.x, damp = 0.5f * m.drag * shares[0] * mass * r * r;
-        b3Body_ApplyTorque(id, {-w.x * damp, -w.y * damp, -w.z * damp}, false);
+        push.turned = true;
+        push.torque = {-w.x * damp, -w.y * damp, -w.z * damp};
     }
+    return push;
 }
 
 void PhysicsWorld::step()
@@ -1128,6 +1665,7 @@ void PhysicsWorld::step()
 
 void PhysicsWorld::stepBegin()
 {
+    FX_ZONE_CAT("PhysicsWorld::stepBegin", Physics);
     if (renderPosed_) {  // (the tick sees the simulation's poses, not the render's in-between ones)
         writeEntityBodies(1.0f);
         renderPosed_ = false;
@@ -1157,11 +1695,9 @@ void PhysicsWorld::stepBegin()
     const size_t sliceFrom = count > kStaticSlice ? staticTurn_ % count : 0;
     const size_t sliceTo = count > kStaticSlice ? sliceFrom + kStaticSlice : count;
     staticTurn_ = count > kStaticSlice ? sliceTo % count : 0;
-    for (size_t k = 0; k < count; ++k) {
+    const auto ready = [&](size_t k) {
         EntityBody& eb = entityBodies_[k];
         eb.prev = eb.curr;
-        if (!eb.dynamic && !eb.kinematic && !(k >= sliceFrom && k < sliceTo) && !(sliceTo > count && k < sliceTo - count))
-            continue;
         // (its entity went: a script's, a spawned prefab's. Its body may be gone already: a collider's
         // removal made it dirty, and rebuild above destroyed it. A dead entity is never asked more.)
         if (!eb.entity.is_alive()) {
@@ -1169,82 +1705,330 @@ void PhysicsWorld::stepBegin()
                 b3DestroyBody(eb.id);
             eb.id = b3_nullBodyId;
             eb.dynamic = eb.kinematic = eb.floats = false;
-            continue;
+            return;
         }
-        // A disabled entity's body stops with it (a script's Enabled; a scene's entity destroyed while
-        // the editor plays), and carries on when it is enabled again.
-        if (const bool disabled = !eb.entity.enabled(); disabled != eb.disabled && b3Body_IsValid(eb.id)) {
-            eb.disabled = disabled;
-            if (disabled)
-                b3Body_Disable(eb.id);
-            else
-                b3Body_Enable(eb.id);
-        }
+        follow(eb);
         // Kinematic bodies follow their entity (scripts, animation): reaching it over the step.
         if (eb.kinematic && eb.entity.is_alive())
             if (const WorldTransform* t = eb.entity.try_get<WorldTransform>()) {
                 b3WorldTransform target;
                 float s[3];
                 if (!splitWorld(rows3x4(t->rows), target.q, s))
-                    continue;
+                    return;
                 target.p = toPos({t->rows[3], t->rows[7], t->rows[11]});
                 b3Body_SetTargetTransform(eb.id, target, kStep, true);
             }
+    };
+    if (count <= kStaticSlice) {
+        for (size_t k = 0; k < count; ++k)
+            ready(k);
+    } else {
+        for (const uint32_t k : movers())
+            ready(k);
+        for (size_t n = sliceFrom; n < sliceTo; ++n)
+            if (const EntityBody& eb = entityBodies_[n % count]; !eb.dynamic && !eb.kinematic)
+                ready(n % count);
     }
     if (onStep_)
         onStep_(kStep);  // (scripts' OnFixedUpdate: forces for this step)
+    // (Those the scripts disabled go now: what breaks leaves room for its pieces in the same step.)
+    for (const uint32_t k : toggled_)
+        if (k < entityBodies_.size() && entityBodies_[k].entity.is_alive())
+            follow(entityBodies_[k]);
+    toggled_.clear();
+    holdLocks();
+}
+
+// A disabled entity's body stops with it (a script's Enabled; a scene's entity destroyed while the editor plays),
+// and carries on when it is enabled again.
+void PhysicsWorld::follow(EntityBody& eb)
+{
+    const bool disabled = !eb.entity.enabled();
+    if (disabled == eb.disabled || !b3Body_IsValid(eb.id))
+        return;
+    eb.disabled = disabled;
+    if (disabled)
+        b3Body_Disable(eb.id);
+    else
+        b3Body_Enable(eb.id);
+}
+
+PhysicsWorld::Counts PhysicsWorld::countsNow() const
+{
+    Counts c;
+    if (!b3World_IsValid(world_))
+        return c;
+    c.awake = uint32_t(b3World_GetAwakeBodyCount(world_));
+    c.contacts = uint32_t(fxAwakeContacts(world_));
+    c.profile = b3World_GetProfile(world_);
+#if defined(BOX3D_GPU)
+    if (const b3GpuStats g = b3World_GetGpuStats(world_); g.active) {
+        c.gpuContacts = uint32_t(g.gpuContacts);
+        c.contacts += c.gpuContacts;
+        for (int i = 0; i < g.markCount; ++i)
+            c.gpuMs += g.markMs[i];
+        c.gpuWaitMs = std::max(g.wait - g.idle, 0.0f);  // (not what a paced one left to the renderer)
+    }
+#endif
+    return c;
+}
+
+// When the last wait for the GPU was over.
+[[maybe_unused]] static std::atomic<uint64_t> s_gpuDone{0};
+
+void PhysicsWorld::runStep(StepResults& r, bool motions)
+{
+    FX_ZONE_CAT("PhysicsWorld::runStep", Physics);
+    const uint64_t t0 = SDL_GetTicksNS();
+    r.impacts.clear();
+    r.triggers.clear();
+    r.motions.clear();
+    wake(wakingNow_, kicksNow_);
+    g_tasks.count = 0;
+    g_tasks.priority = pending_ ? enki::TASK_PRIORITY_MED : enki::TASK_PRIORITY_HIGH;
+    b3World_Step(world_, kStep, kSubSteps);
+    collectContacts(r.impacts);
+    collectTriggers(r.triggers);
+    if (motions) {
+        collectMotions(r.motions);
+        r.counts = countsNow();
+    }
+    collectMoves(r);
+    const uint64_t t1 = SDL_GetTicksNS();
+    r.ms = double(t1 - t0) * 1e-6;
+#if defined(BOX3D_GPU)
+    // (What it took: not the time a paced one left to the renderer.)
+    if (const b3GpuStats g = gpuMade_ ? b3World_GetGpuStats(world_) : b3GpuStats{}; g.active) {
+        r.ms = std::max(r.ms - double(g.idle), 0.0);
+        if (const uint64_t done = s_gpuDone.load(); done > t0)
+            r.afterGpuMs = float(double(t1 - done) * 1e-6);
+    }
+#endif
 }
 
 void PhysicsWorld::stepEnd()
 {
+    settle();
     const uint64_t t0 = SDL_GetTicksNS();
     if (water_ && water_->count())
         applyWater();
-    g_tasks.count = 0;
+    movers();
+    runStep(results_, false);
+    publish(results_, double(SDL_GetTicksNS() - t0) * 1e-6);
+}
+
+// A step's results given out: its events, the bodies' poses, the after-step callback. (A background step's
+// bodies may have been removed or put elsewhere since it began.)
+void PhysicsWorld::publish(StepResults& r, double mainMs)
+{
+    FX_ZONE_CAT("PhysicsWorld::publish", Physics);
+    const uint64_t t0 = SDL_GetTicksNS();
+    const uint64_t launched = pending_ ? launch_ : ~0ull;
     stepImpactsBegin_ = impacts_.size();
     stepTriggersBegin_ = triggers_.size();
-    b3World_Step(world_, kStep, kSubSteps);
+    impacts_.insert(impacts_.end(), r.impacts.begin(), r.impacts.end());
+    triggers_.insert(triggers_.end(), r.triggers.begin(), r.triggers.end());
+    if (pending_) {
+        motions_.swap(r.motions);
+        ++motionsRevision_;
+        counts_ = r.counts;
+    }
     ++stepIndex_;
-    collectContacts();
-    collectTriggers();
     if ((stepIndex_ & 63) == 0)  // (forget bodies out of the water a while: gone, or dry)
         std::erase_if(wetStep_, [&](const auto& kv) { return kv.second + 2 < stepIndex_; });
-    const b3BodyEvents events = b3World_GetBodyEvents(world_);
-    for (int e = 0; e < events.moveCount; ++e) {
-        const b3BodyMoveEvent& m = events.moveEvents[e];
-        if (const uintptr_t tag = uintptr_t(m.userData); tag & kEntityBodyTag) {
-            EntityBody& eb = entityBodies_[tag & ~kEntityBodyTag];
-            eb.curr = m.transform;
-            if (eb.dynamic && float(m.transform.p.y) < killY_)
-                b3Body_Disable(eb.id);  // fell out of the world: it stays there until Stop
-            continue;
+    static const uint32_t kPoses = profiler::intern("PhysicsWorld::publish poses", profiler::Category::Physics);
+    static const uint32_t kRest = profiler::intern("PhysicsWorld::publish rest", profiler::Category::Physics);
+    std::optional<profiler::ScopedZone> zone(std::in_place, kPoses);
+    // Many moving in the background: the renderer poses them (those it has a row of already). A move's item
+    // is the one of the same number.
+#if defined(BOX3D_GPU)
+    const b3GpuPoses poses = r.onGpu && gpuMade_ ? b3World_GetGpuPoses(world_) : b3GpuPoses{};
+    const uint32_t onGpu = poses.last ? std::min(r.onGpu, uint32_t(bodies_.size())) : 0;
+#else
+    const uint32_t onGpu = 0;
+#endif
+    const auto moveOf = [&](uint32_t i) -> BodyMove {
+#if defined(BOX3D_GPU)
+        if (i < onGpu) {
+            const Body& b = bodies_[i];
+            const int at = b.id.index1 - 1;
+            if (!b.live || at < 0 || at >= poses.count || poses.last[at].step != poses.step)
+                return {kNoBody, {}, {}};
+            return {i, b.id, {poses.last[at].p, poses.last[at].q}};
         }
-        const uint32_t index = uint32_t(uintptr_t(m.userData));
-        Body& b = bodies_[index];
-        if (!b.live)
+#endif
+        return r.moves[i - onGpu];
+    };
+    const uint32_t moves = onGpu + uint32_t(r.moves.size());
+    const bool posing = poseAllowed_ && (poseAlways_ || (pending_ && r.moveCount >= (posedBodies_.empty() ? 1024u : 512u)));
+    posedBefore_.swap(posedBodies_);
+    posedBodies_.assign(posing ? moves : 0, kNoBody);
+    if (posing || !posedBefore_.empty()) {
+        posedStep_.items.resize(posedBodies_.size());
+        ++posedStep_.revision;
+    }
+    // The ECS mirror (per step, not interpolated) is written in place. Nearly all are in one table; each table
+    // is told once, by its first.
+    ecs_world_t* const world = scene_->world().c_ptr();
+    const ecs_entity_t transformId = scene_->world().id<WorldTransform>();
+    ecs_table_t* common = nullptr;
+    int32_t commonColumn = -1;
+    for (uint32_t i = 0; i < moves && !common; ++i)
+        if (const uint32_t what = moveOf(i).what; what < bodies_.size() && bodies_[what].live) {
+            common = ecs_get_table(world, bodies_[what].entity);
+            commonColumn = common ? ecs_table_get_column_index(world, common, transformId) : -1;
+        }
+    std::mutex mutex;  // (of the rare: tables, and a block's part of the bounds)
+    std::vector<std::pair<ecs_table_t*, uint32_t>> tables;
+    std::atomic<uint32_t> commonFirst{~0u};
+    const auto place = [&](uint32_t i, Body& b, const b3WorldTransform& to) {
+        b.was = b.prev = b.curr;  // also for bodies that were inactive before this step
+        b.curr = to;
+        const fpak::InstanceGpu row = this->row(b, b.curr);
+        const ecs_record_t* const record = ecs_record_find(world, b.entity);
+        if (!record || !record->table)
+            return;
+        if (record->table == common && commonColumn >= 0) {
+            void* const wt = ecs_record_get_by_column(record, commonColumn, sizeof(WorldTransform));
+            std::memcpy(static_cast<WorldTransform*>(wt)->rows, row.world, sizeof(WorldTransform::rows));
+            uint32_t first = commonFirst.load(std::memory_order_relaxed);
+            while (i < first && !commonFirst.compare_exchange_weak(first, i)) {}
+            return;
+        }
+        WorldTransform* const wt = b.entity.try_get_mut<WorldTransform>();
+        if (!wt)
+            return;
+        std::memcpy(wt->rows, row.world, sizeof(wt->rows));
+        std::lock_guard<std::mutex> lock(mutex);
+        const auto at = std::find_if(tables.begin(), tables.end(), [&](const auto& t) { return t.first == record->table; });
+        if (at == tables.end())
+            tables.push_back({record->table, i});
+        else
+            at->second = std::min(at->second, i);
+    };
+    constexpr uint32_t kBlock = 1024;
+    float lo[3] = {1e30f, 1e30f, 1e30f}, hi[3] = {-1e30f, -1e30f, -1e30f};
+    moveKinds_.assign(moves, Move::None);
+    lowKnown_ = onGpu && water_ && water_->count();
+    low_.resize(lowKnown_ ? (moves + kBlock - 1) / kBlock : 0);
+    forEach((moves + kBlock - 1) / kBlock, 1, [&](uint32_t block) {
+        if (lowKnown_)
+            low_[block].clear();
+        float from[3] = {1e30f, 1e30f, 1e30f}, to[3] = {-1e30f, -1e30f, -1e30f};
+        for (uint32_t i = block * kBlock; i < std::min((block + 1) * kBlock, moves); ++i) {
+            const BodyMove m = moveOf(i);
+            if (posing)
+                posedStep_.items[i].slot = PosedStep::kNoSlot;
+            if (m.what >= bodies_.size())  // (none, or an entity's)
+                continue;
+            Body& b = bodies_[m.what];
+            if (!b.live || !B3_ID_EQUALS(b.id, m.id) || b.placed == launched)
+                continue;
+            if (float(m.to.p.y) < killY_) {
+                moveKinds_[i] = Move::Fell;
+                continue;
+            }
+            b.movedAt = stepIndex_;
+            if (lowKnown_ && float(m.to.p.y) - length(b.half) <= waterTop_ + 1.0f)  // (the sea may rise until it is asked)
+                low_[block].push_back(m.what);
+            const bool pose = posing && !b.fresh && !b.hidden;
+            if (!pose && (b.posed || !b.active)) {
+                moveKinds_[i] = Move::Stream;
+                continue;
+            }
+            moveKinds_[i] = Move::Done;
+            place(i, b, m.to);
+            if (!pose)
+                continue;
+            b.posed = i + 1;
+            posedBodies_[i] = m.what;
+            PosedInstance& p = posedStep_.items[i];
+            p.slot = b.slot;
+            const float at[3] = {float(b.curr.p.x), float(b.curr.p.y), float(b.curr.p.z)};
+            const float reach = length(b.half);  // (its corner)
+            for (int a = 0; a < 3; ++a) {
+                p.from[a] = float((&b.prev.p.x)[a]);
+                p.to[a] = at[a];
+                from[a] = std::min(from[a], at[a] - reach);
+                to[a] = std::max(to[a], at[a] + reach);
+            }
+            const float q0[4] = {b.prev.q.v.x, b.prev.q.v.y, b.prev.q.v.z, b.prev.q.s};
+            const float q1[4] = {b.curr.q.v.x, b.curr.q.v.y, b.curr.q.v.z, b.curr.q.s};
+            packTurn(q0, p.fromTurn);
+            packTurn(q1, p.toTurn);
+            p.scale[0] = b.scale.x, p.scale[1] = b.scale.y, p.scale[2] = b.scale.z;
+        }
+        std::lock_guard<std::mutex> lock(mutex);
+        for (int a = 0; a < 3; ++a) {
+            lo[a] = std::min(lo[a], from[a]);
+            hi[a] = std::max(hi[a], to[a]);
+        }
+    });
+    if (lo[0] <= hi[0]) {
+        std::copy(lo, lo + 3, posedStep_.bounds);
+        std::copy(hi, hi + 3, posedStep_.bounds + 3);
+    }
+    zone.emplace(kRest);
+    for (uint32_t i = 0; i < moves; ++i) {
+        if (moveKinds_[i] == Move::Done || (moveKinds_[i] == Move::None && i < onGpu))
             continue;
-        if (m.transform.p.y < killY_) {
+        const BodyMove m = moveOf(i);
+        if (moveKinds_[i] == Move::Stream) {
+            Body& b = bodies_[m.what];
+            unpose(b);
+            activate(m.what);
+            place(i, b, m.to);
+        } else if (moveKinds_[i] == Move::Fell) {
             // Fell out of the world: remove it; extract() hides the slot.
+            Body& b = bodies_[m.what];
+            unpose(b);
             b.live = false;
+            --liveBodies_;
             b3DestroyBody(b.id);
             if (b.entity.is_alive())
                 b.entity.destruct();
-            removed_.push_back(index);
-            continue;
+            removed_.push_back(m.what);
+        } else if (m.what != kNoBody && (m.what & kEntityBodyTag)) {
+            const size_t index = size_t(m.what & ~kEntityBodyTag);
+            if (index >= entityBodies_.size() || !B3_ID_EQUALS(entityBodies_[index].id, m.id) || entityBodies_[index].placed == launched)
+                continue;
+            EntityBody& eb = entityBodies_[index];
+            eb.curr = m.to;
+            if (eb.dynamic && float(m.to.p.y) < killY_)
+                b3Body_Disable(eb.id);  // fell out of the world: it stays there until Stop
         }
-        b.prev = b.curr;  // also for bodies that were inactive before this step
-        b.curr = m.transform;
-        activate(index);
-        // ECS mirror (per step, not interpolated).
-        WorldTransform wt = {};
-        const fpak::InstanceGpu r = row(b, b.curr);
-        std::memcpy(wt.rows, r.world, sizeof(wt.rows));
-        b.entity.set<WorldTransform>(wt);
     }
+    // (those posed until now and at rest now)
+    std::vector<uint32_t> atRest;
+    forEach((uint32_t(posedBefore_.size()) + kBlock - 1) / kBlock, 1, [&](uint32_t block) {
+        for (size_t i = size_t(block) * kBlock; i < std::min((size_t(block) + 1) * kBlock, posedBefore_.size()); ++i)
+            if (const uint32_t index = posedBefore_[i]; index != kNoBody && bodies_[index].posed && bodies_[index].movedAt != stepIndex_) {
+                std::lock_guard<std::mutex> lock(mutex);
+                atRest.push_back(index);
+            }
+    });
+    std::sort(atRest.begin(), atRest.end());
+    for (const uint32_t index : atRest) {
+        bodies_[index].prev = bodies_[index].curr;
+        unpose(bodies_[index]);
+    }
+    if (const uint32_t first = commonFirst.load(); first != ~0u)
+        tables.push_back({common, first});
+    std::sort(tables.begin(), tables.end(), [](const auto& a, const auto& b) { return a.second < b.second; });
+    for (const auto& [table, i] : tables)
+        if (const Body& b = bodies_[moveOf(i).what]; b.live)
+            b.entity.modified<WorldTransform>();
+    zone.reset();
     writeEntityBodies(1.0f);  // (this step's poses, for what runs after it and the next step's scripts)
-    stepMs_ = float(double(SDL_GetTicksNS() - t0) * 1e-6);
-    if (afterStep_)
+    const double ms = double(SDL_GetTicksNS() - t0) * 1e-6;
+    mainMs_ = float(mainMs + ms);
+    stepMs_ = pending_ ? float(r.ms + ms) : mainMs_;
+    totalMs_ += double(stepMs_);
+    pending_ = false;
+    if (afterStep_) {
+        FX_ZONE_CAT("PhysicsWorld::afterStep", Physics);
         afterStep_();
+    }
     if (!kept_.empty()) {  // (rollback: each step's hash, and a step simulated again compared)
         const uint64_t hash = stateHash();
         auto& slot = stepHashes_[stepIndex_ % stepHashes_.size()];
@@ -1260,6 +2044,13 @@ void PhysicsWorld::stepEnd()
 
 void PhysicsWorld::setRollbackWindow(uint32_t steps)
 {
+    settle();
+#if defined(BOX3D_GPU)
+    if (steps && valid())  // (a tick simulated again must come out the same)
+        b3World_DisableGpu(world_), gpuMade_ = gpuWanted_ = false;
+#endif
+    if (steps)
+        gpuMaking_.reset(), gpuLater_ = -1;
     dropKept();
     kept_.resize(steps);
     stepHashes_.assign(steps ? steps + 2 : 0, {~0ull, 0});
@@ -1291,7 +2082,6 @@ void PhysicsWorld::keep()
     k.active = active_;
     k.removed = removed_;
     k.spawnCount = spawnCount_;
-    k.touching = touching_;
     k.wetStep = wetStep_;
     k.joints = joints_;
     keepNs_ += SDL_GetTicksNS() - t0;
@@ -1300,6 +2090,7 @@ void PhysicsWorld::keep()
 
 bool PhysicsWorld::rollbackTo(uint64_t step)
 {
+    settle();
     if (kept_.empty() || !valid())
         return false;
     const Kept& k = kept_[step % kept_.size()];
@@ -1311,12 +2102,13 @@ bool PhysicsWorld::rollbackTo(uint64_t step)
     entityBodies_ = k.entityBodies;
     entityBodyOf_ = k.entityBodyOf;
     bodies_ = k.bodies;
+    liveBodies_ = uint32_t(std::count_if(bodies_.begin(), bodies_.end(), [](const Body& b) { return b.live; }));
+    moversStale_ = true;
     pools_[0] = k.pools[0];
     pools_[1] = k.pools[1];
     active_ = k.active;
     removed_ = k.removed;
     spawnCount_ = k.spawnCount;
-    touching_ = k.touching;
     wetStep_ = k.wetStep;
     joints_ = k.joints;
     dirtyBodies_.clear();
@@ -1339,6 +2131,7 @@ void PhysicsWorld::rollbackDone()
 // A step simulated again: its events were heard the first time.
 void PhysicsWorld::stepOnce()
 {
+    settle();
     const size_t impacts = impacts_.size(), triggers = triggers_.size(), entries = waterEntries_.size();
     resimulating_ = true;
     stepBegin();
@@ -1351,6 +2144,7 @@ void PhysicsWorld::stepOnce()
 
 bool PhysicsWorld::castRay(float3 from, float3 translation, ContactSide& side, float3& point, float3& normal, float& fraction) const
 {
+    settle();
     if (!b3World_IsValid(world_))
         return false;
     const b3RayResult r = b3World_CastRayClosest(world_, toPos(from), {translation.x, translation.y, translation.z}, b3DefaultQueryFilter());
@@ -1366,6 +2160,7 @@ bool PhysicsWorld::castRay(float3 from, float3 translation, ContactSide& side, f
 bool PhysicsWorld::castSphere(float3 from, float radius, float3 translation, ContactSide& side, float3& point, float3& normal,
                               float& fraction, uint64_t* body) const
 {
+    settle();
     if (!b3World_IsValid(world_))
         return false;
     if (radius <= 0.0f) {
@@ -1405,7 +2200,7 @@ bool PhysicsWorld::castSphere(float3 from, float radius, float3 translation, Con
     return true;
 }
 
-void PhysicsWorld::collectTriggers()
+void PhysicsWorld::collectTriggers(std::vector<TriggerEvent>& triggers) const
 {
     const b3SensorEvents se = b3World_GetSensorEvents(world_);
     const auto add = [&](b3ShapeId sensor, b3ShapeId visitor, bool begin) {
@@ -1416,7 +2211,7 @@ void PhysicsWorld::collectTriggers()
         if (b3Shape_IsValid(visitor))
             other = sideOf(visitor, 0);
         if (trigger.kind == ContactOwner::Entity)
-            triggers_.push_back({trigger.id, other, begin});
+            triggers.push_back({trigger.id, other, begin});
     };
     for (int i = 0; i < se.beginCount; ++i)
         add(se.beginEvents[i].sensorShapeId, se.beginEvents[i].visitorShapeId, true);
@@ -1426,11 +2221,50 @@ void PhysicsWorld::collectTriggers()
 
 b3BodyId PhysicsWorld::bodyOfEntity(uint64_t entity) const
 {
+    settle();
     if (const int32_t index = poolBodyOf(entity); index >= 0)
         return bodies_[uint32_t(index)].id;
     if (const auto it = entityBodyOf_.find(entity); it != entityBodyOf_.end() && b3Body_IsValid(entityBodies_[it->second].id))
         return entityBodies_[it->second].id;
     return b3_nullBodyId;
+}
+
+bool PhysicsWorld::lastMotion(uint64_t entity, float3& linear, float3& angular) const
+{
+    // (Between two steps as well, while there is something the next one begins with: asking Box3D would do all of
+    // that here first, thousands of pieces woken for one's speed.)
+    if (!stepThread_ || (!stepThread_->busy.load() && waking_.empty() && blasts_.empty()))
+        return false;
+    const int32_t index = poolBodyOf(entity);
+    if (index < 0)
+        return false;
+    const Body& b = bodies_[uint32_t(index)];
+    // (Made or enabled since the last step began, or by the one that runs: how it starts.)
+    for (const std::vector<Waking>* some : {&waking_, &wakingNow_})
+        if (b.waking < some->size())
+            if (const Waking& w = (*some)[b.waking]; w.index == uint32_t(index) && (!w.piece || w.serial == b.serial)) {
+                linear = w.piece || w.linear ? float3{w.v.x, w.v.y, w.v.z} : float3{};
+                angular = w.piece || w.angular ? float3{w.w.x, w.w.y, w.w.z} : float3{};
+                return true;
+            }
+    if (!b.live || b.placed == launch_ || b.touched >= launch_)
+        return false;
+    if (b.movedAt != stepIndex_) {  // (at rest)
+        linear = angular = {0.0f, 0.0f, 0.0f};
+        return true;
+    }
+    constexpr float kRate = 1.0f / kStep;
+    linear = {float(b.curr.p.x - b.was.p.x) * kRate, float(b.curr.p.y - b.was.p.y) * kRate, float(b.curr.p.z - b.was.p.z) * kRate};
+    const b3Quat turn = b3MulQuat(b.curr.q, b3Conjugate(b.was.q));
+    const float twice = (turn.s < 0.0f ? -2.0f : 2.0f) * kRate;
+    angular = {turn.v.x * twice, turn.v.y * twice, turn.v.z * twice};
+    return true;
+}
+
+void PhysicsWorld::touched(uint64_t entity)
+{
+    if (const int32_t index = poolBodyOf(entity); index >= 0)
+        bodies_[uint32_t(index)].touched = launch_ + 1;
 }
 
 bool PhysicsWorld::teleport(uint64_t entity, float3 position, const float* rotation)
@@ -1447,7 +2281,9 @@ bool PhysicsWorld::teleport(uint64_t entity, float3 position, const float* rotat
     const flecs::entity e(scene_->world(), entity);
     if (const int32_t index = poolBodyOf(entity); index >= 0) {
         Body& b = bodies_[uint32_t(index)];
+        unpose(b);
         b.prev = b.curr = t;
+        b.placed = launch_;
         b.fresh = true;
         activate(uint32_t(index));
         WorldTransform wt = {};
@@ -1458,6 +2294,7 @@ bool PhysicsWorld::teleport(uint64_t entity, float3 position, const float* rotat
     }
     EntityBody& eb = entityBodies_[entityBodyOf_.at(entity)];
     eb.prev = eb.curr = eb.written = b3Body_GetTransform(id);
+    eb.placed = launch_;
     // The entity there too (its scale kept; a child's transform under its parent follows), so a
     // kinematic body's target is where it now is.
     const b3Matrix3 m = b3MakeMatrixFromQuat(t.q);
@@ -1481,11 +2318,169 @@ bool PhysicsWorld::setBodyType(uint64_t entity, uint32_t type)
     b3Body_SetType(id, type == 2 ? b3_dynamicBody : type == 1 ? b3_kinematicBody : b3_staticBody);
     if (const auto it = entityBodyOf_.find(entity); it != entityBodyOf_.end()) {
         EntityBody& eb = entityBodies_[it->second];
+        moversStale_ = true;
         eb.dynamic = type == 2;
         eb.kinematic = type == 1;
         eb.prev = eb.curr = eb.written = b3Body_GetTransform(id);
     }
     return true;
+}
+
+bool PhysicsWorld::setGpuContacts(int contacts)
+{
+    settle();
+    gpuLater_ = -1;  // (as told from here on)
+    if (contacts < 0)
+        gpuMaking_.reset();
+    if (!valid() || (contacts < 0 && !gpuMade_))
+        return contacts < 0;
+#if defined(BOX3D_GPU)
+    if (!kept_.empty())  // (setRollbackWindow)
+        return contacts < 0;
+    char error[256] = "";
+    if (gpuMaking_) {
+        if (::GpuDevice* const device = gpuMaking_->take())
+            b3World_EnableGpuWith(world_, contacts, device);
+        gpuMaking_.reset();
+    }
+    if (!b3World_EnableGpu(world_, contacts < 0 ? INT_MAX : contacts, error, sizeof(error))) {
+        FX_WARN("physics: not on the GPU (%s)", error);
+        return false;
+    }
+    if (!gpuMade_)
+        FX_INFO("physics: steps with %d contacts or more run on %s", contacts, b3World_GetGpuStats(world_).device);
+    gpuMade_ = true;
+    gpuWanted_ = contacts >= 0;
+    b3World_SetGpuMotionSpeed(world_, kSlowestMotion);
+    b3World_KeepGpuHits(world_, true);
+    b3SetGpuWaitCallback([](bool begin) {
+        static const uint32_t kName = profiler::intern("Physics on the GPU (waiting)", profiler::Category::Wait);
+        thread_local std::optional<profiler::ScopedZone> zone;
+        begin ? (void)zone.emplace(kName) : zone.reset();
+        if (!begin)
+            s_gpuDone.store(SDL_GetTicksNS());
+    });
+    return true;
+#else
+    FX_WARN("physics: the GPU step is for Windows only");
+    return false;
+#endif
+}
+
+// Most worlds stay small, where the CPU is faster: they never pay for the GPU's side.
+void PhysicsWorld::useGpuWhenBig()
+{
+#if defined(BOX3D_GPU)
+    if (gpuLater_ < 0 || !kept_.empty())
+        return;
+    if (!gpuMaking_) {
+        if (int64_t(bodies_.size()) * 5 >= gpuLater_ || int64_t(fxAwakeContacts(world_)) * 2 >= gpuLater_)
+            gpuMaking_ = std::make_unique<GpuMaking>();
+        return;
+    }
+    if (!gpuMaking_->done.load())
+        return;
+    if (gpuMaking_->device)
+        setGpuContacts(gpuLater_);
+    else
+        FX_INFO("physics: not on the GPU (%s)", gpuMaking_->error);
+    gpuMaking_.reset();
+    gpuLater_ = -1;
+#endif
+}
+
+// Locks are kept in Box3D itself (a snapshot has them): all three turns as its fixed rotation, anything
+// else in a motion lock joint to the world, the locks in its user data.
+namespace {
+constexpr uintptr_t kLockTag = uintptr_t(0x4c4f434b) << 16;  // "LOCK"
+constexpr uint32_t kTurns = 0b111000;
+
+b3JointId lockJointOf(b3BodyId body, uint32_t* locks)
+{
+    b3JointId joints[64];
+    const int n = b3Body_GetJoints(body, joints, 64);
+    for (int i = 0; i < n; ++i) {
+        const uintptr_t tag = reinterpret_cast<uintptr_t>(b3Joint_GetUserData(joints[i]));
+        if (b3Joint_GetType(joints[i]) != b3_motionLockJoint || (tag & ~uintptr_t(63)) != kLockTag)
+            continue;
+        if (locks)
+            *locks = uint32_t(tag & 63);
+        return joints[i];
+    }
+    return b3_nullJointId;
+}
+
+// (the joint frees the turn about its z: -1 when it doesn't hold the turns)
+int freeTurn(uint32_t locks)
+{
+    const uint32_t turns = (locks & kTurns) >> 3;
+    return turns == 0b110 ? 0 : turns == 0b101 ? 1 : turns == 0b011 ? 2 : -1;
+}
+
+// The joint's frame in the world: its z along `axis`, x and y the next two.
+b3Quat lockFrame(int axis)
+{
+    return axis == 0 ? b3Quat{{0.5f, 0.5f, 0.5f}, 0.5f} : axis == 1 ? b3Quat{{-0.5f, -0.5f, -0.5f}, 0.5f} : b3Quat_identity;
+}
+}  // namespace
+
+uint32_t PhysicsWorld::bodyLocks(b3BodyId body) const
+{
+    settle();
+    uint32_t locks = 0;
+    lockJointOf(body, &locks);
+    return locks | (b3Body_IsFixedRotation(body) ? kTurns : 0);
+}
+
+void PhysicsWorld::setBodyLocks(b3BodyId body, uint32_t locks)
+{
+    settle();
+    locks &= 63;
+    if (bodyLocks(body) == locks)
+        return;
+    if (const b3JointId joint = lockJointOf(body, nullptr); B3_IS_NON_NULL(joint))
+        b3DestroyJoint(joint, true);
+    const bool noTurns = (locks & kTurns) == kTurns;
+    b3Body_SetFixedRotation(body, noTurns);
+    const uint32_t held = noTurns ? locks & ~kTurns : locks;
+    if (!held)
+        return;
+    const int axis = freeTurn(held), z = axis < 0 ? 2 : axis;
+    b3MotionLockJointDef d = b3DefaultMotionLockJointDef();
+    d.base.bodyIdA = worldAnchor_;
+    d.base.bodyIdB = body;
+    d.base.collideConnected = true;
+    d.base.userData = reinterpret_cast<void*>(kLockTag | held);
+    d.lockLinearX = (held >> ((z + 1) % 3)) & 1;
+    d.lockLinearY = (held >> ((z + 2) % 3)) & 1;
+    d.lockLinearZ = (held >> z) & 1;
+    d.lockAngularXY = axis >= 0;
+    b3CreateMotionLockJoint(world_, &d);
+    if (std::none_of(lockedBodies_.begin(), lockedBodies_.end(), [&](b3BodyId b) { return B3_ID_EQUALS(b, body); }))
+        lockedBodies_.push_back(body);
+}
+
+// The joints hold bodies where they are now: a lock stops movement, it doesn't pull back a body that was moved.
+void PhysicsWorld::holdLocks()
+{
+    for (const b3BodyId body : lockedBodies_) {
+        uint32_t locks = 0;
+        if (!b3Body_IsValid(body))
+            continue;
+        const b3JointId joint = lockJointOf(body, &locks);
+        if (B3_IS_NULL(joint))
+            continue;
+        const int axis = freeTurn(locks);
+        const b3Quat frame = lockFrame(axis < 0 ? 2 : axis);
+        const b3Pos center = b3Body_GetWorldCenter(body);
+        b3Joint_SetLocalFrameA(joint, {{float(center.x), float(center.y), float(center.z)}, frame});
+        b3Joint_SetLocalFrameB(joint, {b3Body_GetLocalCenter(body), b3InvMulQuat(b3Body_GetRotation(body), frame)});
+        if (axis < 0 && (locks & kTurns) && b3Body_IsAwake(body)) {  // (one axis: no joint does that, so the turn is stopped each step)
+            b3Vec3 w = b3Body_GetAngularVelocity(body);
+            w.x = locks & 8 ? 0.0f : w.x, w.y = locks & 16 ? 0.0f : w.y, w.z = locks & 32 ? 0.0f : w.z;
+            b3Body_SetAngularVelocity(body, w);
+        }
+    }
 }
 
 bool PhysicsWorld::addScriptShape(uint64_t entity, ScriptShape shape)
@@ -1567,6 +2562,7 @@ bool PhysicsWorld::addScriptShapes(b3BodyId body, const b3ShapeDef& sd, const st
 
 bool PhysicsWorld::rebuild(uint64_t entity)
 {
+    settle();
     if (!valid() || !entityBodiesBuilt_ || poolBodyOf(entity) >= 0)
         return false;
     const flecs::entity e(scene_->world(), entity);
@@ -1649,6 +2645,7 @@ float nearestHit(b3ShapeId shape, b3Pos p, b3Vec3 n, float f, uint64_t material,
 bool PhysicsWorld::castRayFiltered(float3 from, float3 translation, const QueryFilter& filter, ContactSide& side, float3& point,
                                    float3& normal, float& fraction) const
 {
+    settle();
     if (!b3World_IsValid(world_))
         return false;
     Nearest nearest;
@@ -1666,6 +2663,7 @@ bool PhysicsWorld::castRayFiltered(float3 from, float3 translation, const QueryF
 bool PhysicsWorld::castShape(const QueryShape& shape, float3 translation, const QueryFilter& filter, ContactSide& side, float3& point,
                              float3& normal, float& fraction) const
 {
+    settle();
     if (!b3World_IsValid(world_))
         return false;
     const Proxy p = proxyOf(shape);
@@ -1684,6 +2682,7 @@ bool PhysicsWorld::castShape(const QueryShape& shape, float3 translation, const 
 
 int PhysicsWorld::overlap(const QueryShape& shape, const QueryFilter& filter, uint64_t* out, int capacity) const
 {
+    settle();
     if (!b3World_IsValid(world_))
         return 0;
     struct Found {
@@ -1710,6 +2709,7 @@ int PhysicsWorld::overlap(const QueryShape& shape, const QueryFilter& filter, ui
 CharacterMove PhysicsWorld::moveCharacter(float3 position, float radius, float height, float stepHeight, float maxSlopeCos, float3 delta,
                                           const QueryFilter& filter) const
 {
+    settle();
     CharacterMove result = {position, false, {0, 1, 0}, {}, false};
     if (!b3World_IsValid(world_) || radius <= 0.0f)
         return result;
@@ -1916,6 +2916,7 @@ uint64_t PhysicsWorld::createJoint(JointType type, uint64_t a, uint64_t b, const
 
 bool PhysicsWorld::destroyJoint(uint64_t joint)
 {
+    settle();
     const b3JointId id = b3LoadJointId(joint);
     if (!joint || !b3Joint_IsValid(id))
         return false;
@@ -1925,6 +2926,7 @@ bool PhysicsWorld::destroyJoint(uint64_t joint)
 
 void PhysicsWorld::setJointMotor(uint64_t joint, float speed, float maxForce)
 {
+    settle();
     const b3JointId id = b3LoadJointId(joint);
     if (!joint || !b3Joint_IsValid(id))
         return;
@@ -1948,6 +2950,7 @@ void PhysicsWorld::setJointMotor(uint64_t joint, float speed, float maxForce)
 
 void PhysicsWorld::clearJoints()
 {
+    settle();
     for (const b3JointId id : joints_)
         if (b3Joint_IsValid(id))
             b3DestroyJoint(id, false);
@@ -1956,20 +2959,20 @@ void PhysicsWorld::clearJoints()
 
 float3 PhysicsWorld::gravity() const
 {
-    if (!valid())
-        return {};
-    const b3Vec3 g = b3World_GetGravity(world_);
-    return {g.x, g.y, g.z};
+    return valid() ? gravity_ : float3{};
 }
 
 void PhysicsWorld::setGravity(float3 g)
 {
+    settle();
+    gravity_ = g;
     if (valid())
         b3World_SetGravity(world_, {g.x, g.y, g.z});
 }
 
 void PhysicsWorld::applyImpulse(uint64_t body, float3 impulse, float3 point)
 {
+    settle();
     if (!body || !b3World_IsValid(world_))
         return;
     const b3BodyId b = b3LoadBodyId(body);
@@ -1989,78 +2992,276 @@ ContactSide PhysicsWorld::sideOf(b3ShapeId shape, uint64_t userMaterial) const
     return side;
 }
 
-void PhysicsWorld::collectContacts()
+// After a step on the GPU the bodies' poses are there side by side, by Box3D's number of the body: publish reads
+// them there. Else Box3D lists those that moved.
+void PhysicsWorld::collectMoves(StepResults& r) const
 {
-    FX_ZONE_CAT("PhysicsWorld::collectContacts", Physics);
-    const b3ContactEvents ce = b3World_GetContactEvents(world_);
-    for (int i = 0; i < ce.hitCount; ++i) {
-        const b3ContactHitEvent& h = ce.hitEvents[i];
-        if (!b3Shape_IsValid(h.shapeIdA) || !b3Shape_IsValid(h.shapeIdB))
-            continue;
-        impacts_.push_back({{float(h.point.x), float(h.point.y), float(h.point.z)}, {h.normal.x, h.normal.y, h.normal.z}, h.approachSpeed,
-                            sideOf(h.shapeIdA, h.userMaterialIdA), sideOf(h.shapeIdB, h.userMaterialIdB), pairKey(h.shapeIdA, h.shapeIdB)});
+    FX_ZONE_CAT("PhysicsWorld::collectMoves", Physics);
+    r.moves.clear();
+    r.moveCount = r.onGpu = 0;
+#if defined(BOX3D_GPU)
+    if (const b3GpuPoses poses = gpuMade_ ? b3World_GetGpuPoses(world_) : b3GpuPoses{}; poses.last) {
+        const auto find = [&](b3BodyId id) {
+            const int i = id.index1 - 1;
+            return i >= 0 && i < poses.count && poses.last[i].step == poses.step ? poses.last + i : nullptr;
+        };
+        r.onGpu = uint32_t(bodies_.size());
+        r.moveCount = uint32_t(b3World_GetAwakeBodyCount(world_));
+        for (const uint32_t i : movers_)  // (as they were when the step began: nothing changes them meanwhile)
+            if (const EntityBody& eb = entityBodies_[i]; eb.dynamic || eb.kinematic)
+                if (const b3GpuPose* const p = find(eb.id)) {
+                    r.moves.push_back({uint32_t(kEntityBodyTag | i), eb.id, {p->p, p->q}});
+                }
+        return;
     }
-    for (int i = 0; i < ce.beginCount; ++i)
-        touching_[contactKey(ce.beginEvents[i].contactId)] = ce.beginEvents[i].contactId;
-    for (int i = 0; i < ce.endCount; ++i)
-        touching_.erase(contactKey(ce.endEvents[i].contactId));
-    // Touching contacts: how fast they slide along each other, or roll.
-    motions_.clear();
-    for (auto it = touching_.begin(); it != touching_.end();) {
-        const b3ContactId id = it->second;
-        if (!b3Contact_IsValid(id)) {
-            it = touching_.erase(it);
-            continue;
-        }
-        ++it;
-        const b3ContactData d = b3Contact_GetData(id);
-        if (d.manifoldCount <= 0 || !b3Shape_IsValid(d.shapeIdA) || !b3Shape_IsValid(d.shapeIdB))
-            continue;
-        const b3Manifold& m = d.manifolds[0];
-        if (m.pointCount <= 0)
-            continue;
-        const b3BodyId ba = b3Shape_GetBody(d.shapeIdA), bb = b3Shape_GetBody(d.shapeIdB);
-        float impulse = 0.0f;
-        float3 anchor = {0, 0, 0};
-        for (int p = 0; p < m.pointCount; ++p) {
-            impulse += m.points[p].normalImpulse;
-            anchor = anchor + float3{m.points[p].anchorA.x, m.points[p].anchorA.y, m.points[p].anchorA.z} * (1.0f / float(m.pointCount));
-        }
-        const b3Pos origin = b3Body_GetPosition(ba);
-        const float3 point = float3{float(origin.x), float(origin.y), float(origin.z)} + anchor;
-        const float3 n = {m.normal.x, m.normal.y, m.normal.z};
-        const b3Vec3 va = b3Body_GetWorldPointVelocity(ba, toPos(point)), vb = b3Body_GetWorldPointVelocity(bb, toPos(point));
-        float3 rel = {va.x - vb.x, va.y - vb.y, va.z - vb.z};
-        rel = rel - n * dot(rel, n);
-        PhysicsContactMotion motion;
-        motion.contact = contactKey(id);
-        motion.point = point;
-        motion.slip = length(rel);
-        motion.roll = 0.0f;
-        motion.force = std::max(impulse, 0.0f) / kStep;
-        motion.a = sideOf(d.shapeIdA, 0);
-        motion.b = sideOf(d.shapeIdB, 0);
-        // A ball rolls when its surface keeps pace with the ground (little slip at the contact).
-        for (const b3ShapeId shape : {d.shapeIdA, d.shapeIdB}) {
-            if (b3Shape_GetType(shape) != b3_sphereShape)
-                continue;
-            const b3BodyId body = b3Shape_GetBody(shape);
-            if (b3Body_GetType(body) != b3_dynamicBody)
-                continue;
-            const b3Vec3 w = b3Body_GetAngularVelocity(body);
-            const float rolling = std::sqrt(w.x * w.x + w.y * w.y + w.z * w.z) * b3Shape_GetSphere(shape).radius;
-            if (rolling > 0.05f && motion.slip < 0.25f * rolling + 0.05f) {
-                motion.roll = rolling;
-                motion.slip = 0.0f;
-            }
-        }
-        motions_.push_back(motion);
+#endif
+    const b3BodyEvents events = b3World_GetBodyEvents(world_);
+    r.moves.resize(size_t(events.moveCount));
+    r.moveCount = uint32_t(events.moveCount);
+    for (int i = 0; i < events.moveCount; ++i) {
+        const b3BodyMoveEvent& m = events.moveEvents[i];
+        r.moves[size_t(i)] = {uint32_t(uintptr_t(m.userData)), m.bodyId, m.transform};
     }
 }
 
+void PhysicsWorld::collectContacts(std::vector<PhysicsImpact>& impacts) const
+{
+    FX_ZONE_CAT("PhysicsWorld::collectContacts", Physics);
+    const b3ContactEvents ce = b3World_GetContactEvents(world_);
+    int onGpu = 0;
+#if defined(BOX3D_GPU)
+    onGpu = gpuMade_ ? b3World_GetGpuHitCount(world_) : 0;
+#endif
+    const size_t first = impacts.size(), count = size_t(ce.hitCount + onGpu);
+    impacts.resize(first + count);
+    std::vector<uint8_t> valid(count);
+    forEach(uint32_t(count), 128, [&](uint32_t i) {
+        b3ContactHitEvent h;
+        if (int(i) < ce.hitCount)
+            h = ce.hitEvents[i];
+#if defined(BOX3D_GPU)
+        else if (!b3World_GetGpuHit(world_, int(i) - ce.hitCount, &h))
+            return;
+#endif
+        if (!b3Shape_IsValid(h.shapeIdA) || !b3Shape_IsValid(h.shapeIdB))
+            return;
+        valid[i] = 1;
+        impacts[first + i] = {{float(h.point.x), float(h.point.y), float(h.point.z)}, {h.normal.x, h.normal.y, h.normal.z}, h.approachSpeed,
+                              sideOf(h.shapeIdA, h.userMaterialIdA), sideOf(h.shapeIdB, h.userMaterialIdB), pairKey(h.shapeIdA, h.shapeIdB)};
+    });
+    size_t to = first;
+    for (size_t i = 0; i < valid.size(); ++i)
+        if (valid[i])
+            impacts[to++] = impacts[first + i];
+    impacts.resize(to);
+}
+
+// Touching contacts: how fast they slide along each other, or roll. They are for sounds, which come of few of
+// the fastest: none of slower ones, and in a heap falling apart only so many are looked at.
+void PhysicsWorld::collectMotions(std::vector<PhysicsContactMotion>& motions)
+{
+    FX_ZONE_CAT("PhysicsWorld::collectMotions", Physics);
+    constexpr size_t kMost = 512;
+    constexpr int kBlock = 2048;
+    constexpr size_t kBlocksAtOnce = 8;  // (a big heap's others wait for their turn)
+    const int slots = fxAwakeContacts(world_) > 0 ? fxContactSlots(world_) : 0;  // (on the GPU there are none here)
+    std::vector<std::vector<fxMovingContact>>& blocks = movingBlocks_;
+    blocks.resize(size_t((slots + kBlock - 1) / kBlock));
+    const size_t most = std::max(kMost * 2 / std::max(blocks.size(), size_t(1)), size_t(64));  // of one block
+    const size_t now = std::min(blocks.size(), std::max(kBlocksAtOnce, blocks.size() / 4));
+    const auto faster = [](const fxMovingContact& a, const fxMovingContact& b) {
+        return a.speed != b.speed ? a.speed > b.speed : a.id.index1 < b.id.index1;
+    };
+    const auto keepFastest = [&](std::vector<fxMovingContact>& v, size_t count) {
+        if (v.size() > count) {
+            std::nth_element(v.begin(), v.begin() + ptrdiff_t(count), v.end(), faster);
+            v.resize(count);
+        }
+    };
+    forEach(uint32_t(now), 1, [&](uint32_t i) {
+        const size_t block = (movingTurn_ + i) % blocks.size();
+        const int begin = int(block) * kBlock, end = std::min(begin + kBlock, slots);
+        fxMovingContact found[kBlock];
+        blocks[block].assign(found, found + fxMovingContacts(world_, kSlowestMotion, begin, end, found));
+        keepFastest(blocks[block], most);
+    });
+    movingTurn_ = blocks.empty() ? 0 : (movingTurn_ + now) % blocks.size();
+    std::vector<fxMovingContact> fastest;
+    for (const std::vector<fxMovingContact>& f : blocks)
+        fastest.insert(fastest.end(), f.begin(), f.end());
+    keepFastest(fastest, kMost);
+    std::sort(fastest.begin(), fastest.end(), [](const auto& a, const auto& b) { return a.id.index1 < b.id.index1; });
+    std::vector<PhysicsContactMotion> moving(fastest.size());
+    std::vector<uint8_t> valid(fastest.size());
+    // (those looked at some steps ago may be gone)
+    forEach(uint32_t(moving.size()), 256,
+            [&](uint32_t i) { valid[i] = b3Contact_IsValid(fastest[i].id) && contactMotion(fastest[i].id, moving[i]); });
+    motions.clear();
+    for (size_t i = 0; i < moving.size(); ++i)
+        if (valid[i])
+            motions.push_back(moving[i]);
+
+#if defined(BOX3D_GPU)
+    // The contacts that are on the GPU: it sends the moving ones back with the step.
+    if (gpuMade_) {
+        std::vector<b3GpuMotion> found(1024);
+        found.resize(size_t(b3World_GetGpuMotions(world_, found.data(), int(found.size()))));
+        std::sort(found.begin(), found.end(),
+                  [](const b3GpuMotion& a, const b3GpuMotion& b) { return pairKey(a.shapeIdA, a.shapeIdB) < pairKey(b.shapeIdA, b.shapeIdB); });
+        const size_t first = motions.size();
+        motions.resize(first + found.size());
+        forEach(uint32_t(found.size()), 64, [&](uint32_t i) {
+            const b3GpuMotion& f = found[i];
+            PhysicsContactMotion& motion = motions[first + i];
+            motion = {};
+            motion.contact = pairKey(f.shapeIdA, f.shapeIdB) | (uint64_t(1) << 63);  // (not one of contactKey's)
+            motion.point = {f.point.x, f.point.y, f.point.z};
+            motion.slip = f.slip;
+            motion.force = std::max(f.impulse, 0.0f) / kStep;
+            motion.a = sideOf(f.shapeIdA, 0);
+            motion.b = sideOf(f.shapeIdB, 0);
+            findRoll(f.shapeIdA, f.shapeIdB, motion);
+        });
+    }
+#endif
+}
+
+bool PhysicsWorld::contactMotion(b3ContactId id, PhysicsContactMotion& motion) const
+{
+    const b3ContactData d = b3Contact_GetData(id);
+    if (d.manifoldCount <= 0 || !b3Shape_IsValid(d.shapeIdA) || !b3Shape_IsValid(d.shapeIdB))
+        return false;
+    const b3Manifold& m = d.manifolds[0];
+    if (m.pointCount <= 0)
+        return false;
+    const b3BodyId ba = b3Shape_GetBody(d.shapeIdA), bb = b3Shape_GetBody(d.shapeIdB);
+    float impulse = 0.0f;
+    float3 anchor = {0, 0, 0};
+    for (int p = 0; p < m.pointCount; ++p) {
+        impulse += m.points[p].normalImpulse;
+        anchor = anchor + float3{m.points[p].anchorA.x, m.points[p].anchorA.y, m.points[p].anchorA.z} * (1.0f / float(m.pointCount));
+    }
+    const b3Pos origin = b3Body_GetPosition(ba);
+    const float3 point = float3{float(origin.x), float(origin.y), float(origin.z)} + anchor;
+    const float3 n = {m.normal.x, m.normal.y, m.normal.z};
+    const b3Vec3 va = b3Body_GetWorldPointVelocity(ba, toPos(point)), vb = b3Body_GetWorldPointVelocity(bb, toPos(point));
+    float3 rel = {va.x - vb.x, va.y - vb.y, va.z - vb.z};
+    rel = rel - n * dot(rel, n);
+    motion.contact = contactKey(id);
+    motion.point = point;
+    motion.slip = length(rel);
+    motion.roll = 0.0f;
+    motion.force = std::max(impulse, 0.0f) / kStep;
+    motion.a = sideOf(d.shapeIdA, 0);
+    motion.b = sideOf(d.shapeIdB, 0);
+    findRoll(d.shapeIdA, d.shapeIdB, motion);
+    return true;
+}
+
+// A ball rolls when its surface keeps pace with the ground (little slip at the contact).
+void PhysicsWorld::findRoll(b3ShapeId a, b3ShapeId b, PhysicsContactMotion& motion) const
+{
+    for (const b3ShapeId shape : {a, b}) {
+        if (b3Shape_GetType(shape) != b3_sphereShape)
+            continue;
+        const b3BodyId body = b3Shape_GetBody(shape);
+        if (b3Body_GetType(body) != b3_dynamicBody)
+            continue;
+        const b3Vec3 w = b3Body_GetAngularVelocity(body);
+        const float rolling = std::sqrt(w.x * w.x + w.y * w.y + w.z * w.z) * b3Shape_GetSphere(shape).radius;
+        if (rolling > 0.05f && motion.slip < 0.25f * rolling + 0.05f) {
+            motion.roll = rolling;
+            motion.slip = 0.0f;
+        }
+    }
+}
+
+bool PhysicsWorld::stepUnderWay() const { return stepThread_ && stepThread_->busy.load(); }
+
 uint64_t PhysicsWorld::stateHash() const
 {
+    settle();
     return b3World_IsValid(world_) ? b3HashWorldState(b3GetWorldFromId(world_)) : 0;
+}
+
+// A step's results are for the next one's beginning. The GPU has that long for it: run at once, it took most of
+// the GPU from the one or two frames it fell on, which took twice as long as those after them.
+void PhysicsWorld::pace(float frame)
+{
+#if defined(BOX3D_GPU)
+    if (!gpuMade_)
+        return;
+    paceMargin_ = std::max(paceMargin_ - 0.03f, 0.5f);  // (one in some fifteen may be late: its poses hold still for a frame)
+    // (The frame that needs them is the first one a step's time from where this one should have begun.)
+    const float frames = std::ceil(std::max(kStep - accumulator_, 0.0f) / std::max(frame, 1e-4f) - 0.05f);
+    const float ms = frames * frame * realTime_ * 1000.0f - results_.afterGpuMs - paceMargin_;
+    paced_ = pace_ && frame < 0.6f * kStep && ms > 3.0f;
+    b3World_SetGpuPace(world_, paced_ ? ms : 0.0f);
+#else
+    (void)frame;
+#endif
+}
+
+void PhysicsWorld::updateInBackground(float dt, uint32_t maxSteps)
+{
+    if (!stepThread_) {
+        stepThread_ = std::make_unique<StepThread>([this] { runStep(results_, true); });
+        if (stepThread_->ready.load() < 0) {
+            FX_WARN("physics: no thread for steps in the background");
+            return;
+        }
+        // (A step gives every core work: the frame's thread would lose its own for 5 to 10 ms at a time.)
+        platform::raiseThreadPriority();
+    }
+    // (Steps that can't keep up slow time down. What they owe is dropped but for one: it could not be
+    // caught up on, and would be run through in a hurry once they can.)
+    accumulator_ = std::min({accumulator_ + dt, std::max(dt, kStep) + kStep, 0.25f});
+    const uint64_t now = SDL_GetTicksNS(), before = std::exchange(updatedAt_, now);
+    if (dt > 0.0f && before && now - before < 100'000'000) {  // (not over a pause)
+        const float real = float(double(now - before) * 1e-9);
+        realTime_ += (std::clamp(real / dt, 0.1f, 4.0f) - realTime_) * 0.2f;
+    }
+    sinceResults_ += dt;
+    const float usual = std::min({dt, before_[0], before_[1]});  // a frame's length
+    before_[1] = std::exchange(before_[0], dt);
+    for (uint32_t steps = 0; accumulator_ >= kStep && steps < maxSteps; ++steps) {
+        // Not done: the frames go on, and time stands still until it is. Unless frames are long and steps
+        // short (half of one): then several to a frame. One long frame is none of those: to wait for a
+        // step in the next would make that one long as well, and so on.
+        if (stepThread_->busy.load() && (steps == 0 || usual < kStep || stepMs_ > 500.0f * kStep)) {
+            if (steps == 0 && std::exchange(paced_, false))  // (spread too far)
+                paceMargin_ = std::min(paceMargin_ + 0.5f, 4.0f);
+            break;
+        }
+        waitForStep();
+        const double waited = waitedMs_.exchange(0.0);
+        if (pending_)
+            publish(results_, waited);
+        accumulator_ -= kStep;
+        // (On time, what is left over is how far the render is past this step; else a frame has passed
+        // since about when it was done.)
+        const bool late = accumulator_ >= kStep;
+        const float apart = std::clamp(sinceResults_ - resultsLead_, kStep, 0.1f);
+        resultsApart_ = late ? resultsApart_ + (apart - resultsApart_) * 0.125f : kStep;
+        sinceResults_ = resultsLead_ = std::min(accumulator_, dt);
+        stepBegin();
+        if (water_ && water_->count())
+            applyWater();
+        // (What the scripts made, enabled or blew up since the last one: this step's thread sees to it first.)
+        movers();
+        kicksNow_ = kicksOf(blasts_);
+        blasts_.clear();
+        wakingNow_.swap(waking_);  // (empty: waitForStep)
+        ++launch_;
+        pending_ = true;
+        pace(usual);
+        stepThread_->launch();
+    }
+    alpha_ = std::min(sinceResults_ / resultsApart_, 1.0f);
+    if (alpha_ < 1.0f) {
+        writeEntityBodies(alpha_);
+        renderPosed_ = true;
+    }
 }
 
 void PhysicsWorld::update(float dt, bool fixedStep, uint32_t maxSteps)
@@ -2070,6 +3271,16 @@ void PhysicsWorld::update(float dt, bool fixedStep, uint32_t maxSteps)
     impacts_.clear();  // (this update's steps': motions and stirs stay as of the last step)
     triggers_.clear();
     waterEntries_.clear();
+    if (!fixedStep && gpuLater_ >= 0)
+        useGpuWhenBig();
+    if (!fixedStep && background_ && gpuWanted_ && kept_.empty() && (!stepThread_ || stepThread_->ready.load() > 0)) {
+        updateInBackground(dt, maxSteps);
+        return;
+    }
+    settle();
+    if (pending_)  // (the last one in the background)
+        publish(results_, 0.0);
+    const uint64_t stepsBefore = stepIndex_;
     if (fixedStep) {
         if (maxSteps > 0)
             step();
@@ -2081,6 +3292,16 @@ void PhysicsWorld::update(float dt, bool fixedStep, uint32_t maxSteps)
             accumulator_ -= kStep;
         }
         alpha_ = accumulator_ / kStep;
+    }
+    if (stepIndex_ != stepsBefore) {
+        const uint64_t t0 = SDL_GetTicksNS();
+        motions_.clear();
+        ++motionsRevision_;
+        collectMotions(motions_);
+        const double ms = double(SDL_GetTicksNS() - t0) * 1e-6;
+        stepMs_ += float(ms);
+        mainMs_ += float(ms);
+        totalMs_ += ms;
     }
     if (alpha_ < 1.0f) {  // (the render's pose between the last two steps, until the next step)
         writeEntityBodies(alpha_);
@@ -2101,15 +3322,17 @@ fpak::InstanceGpu PhysicsWorld::row(const Body& b, const b3Transform& t) const
     r.world[0][3] = t.p.x;
     r.world[1][3] = t.p.y;
     r.world[2][3] = t.p.z;
-    r.mesh = pools_[b.shape == Shape::Box ? 0 : 1].mesh;
+    r.mesh = b.mesh != ~0u ? b.mesh : pools_[b.shape == Shape::Box ? 0 : 1].mesh;
     r.tint = b.tint;
-    r.flags = b.hidden ? fpak::kInstanceHidden : 0u;
+    r.flags = (b.hidden ? fpak::kInstanceHidden : 0u) | b.material << fpak::kInstanceMaterialShift;
     return r;
 }
 
 void PhysicsWorld::extract(std::vector<InstanceUpdate>& rows)
 {
     FX_ZONE_CAT("PhysicsWorld::extract", Physics);
+    rows.insert(rows.end(), left_.begin(), left_.end());  // (first: where they were, then anything since)
+    left_.clear();
     for (uint32_t index : removed_) {
         const Body& b = bodies_[index];
         fpak::InstanceGpu hidden = row(b, b.curr);
@@ -2120,7 +3343,7 @@ void PhysicsWorld::extract(std::vector<InstanceUpdate>& rows)
     size_t keep = 0;
     for (uint32_t index : active_) {
         Body& b = bodies_[index];
-        if (!b.live) {
+        if (!b.live || b.posed) {
             b.active = false;
             continue;
         }
@@ -2145,16 +3368,28 @@ void PhysicsWorld::extract(std::vector<InstanceUpdate>& rows)
 PhysicsStats PhysicsWorld::stats() const
 {
     PhysicsStats s = {};
-    for (const Body& b : bodies_)
-        s.bodies += b.live ? 1 : 0;
-    s.awake = b3World_IsValid(world_) ? uint32_t(b3World_GetAwakeBodyCount(world_)) : 0;
+    // (of the step before, while one runs)
+    const Counts c = stepThread_ && stepThread_->busy.load() ? counts_ : countsNow();
+    s.bodies = liveBodies_;
+    s.awake = c.awake;
     s.staticShapes = staticShapes_;
     for (const auto& [cell, bodies] : scatterCells_)
         s.staticShapes += uint32_t(bodies.size());
     s.steps = uint32_t(stepIndex_);
     s.entityBodies = uint32_t(entityBodies_.size());
     s.stepMs = stepMs_;
+    s.totalMs = totalMs_;
+    s.mainMs = mainMs_;
+    s.contacts = c.contacts;
+    s.gpuContacts = c.gpuContacts;
+    s.gpuMs = c.gpuMs;
+    s.gpuWaitMs = c.gpuWaitMs;
     return s;
+}
+
+b3Profile PhysicsWorld::profile() const
+{
+    return stepThread_ && stepThread_->busy.load() ? counts_.profile : valid() ? b3World_GetProfile(world_) : b3Profile{};
 }
 
 }  // namespace fx

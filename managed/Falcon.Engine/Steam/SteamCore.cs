@@ -255,7 +255,10 @@ public static unsafe class SteamCallbacks
     {
         foreach (Action clear in s_clear)
             clear();
-        foreach (Action<nint, bool> done in s_waiting.Values)
+        // (Told that it failed, a handler may ask for something else: that is dropped too.)
+        Action<nint, bool>[] waiting = [.. s_waiting.Values];
+        s_waiting.Clear();
+        foreach (Action<nint, bool> done in waiting)
             done(0, true);
         s_waiting.Clear();
         SteamLibrary.Forget();

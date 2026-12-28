@@ -6,6 +6,7 @@
 #include <flecs.h>
 
 #include <cstdint>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -60,6 +61,9 @@ public:
     // Without one the scene gets a default sun, as cooked light index `count` (one past the
     // pak's), so it is edited and saved like a cooked light.
     void spawnLights(const ScenePak& pak, uint32_t shadowBudget);
+    // The default sun's entity (0 when the pak has a sun of its own): it lights the scene only
+    // while no other directional light is there (LightSystem).
+    flecs::entity_t defaultSun() const { return defaultSun_; }
     // The entity of cooked light `index` (0 for directional lights).
     flecs::entity lightEntity(uint32_t index) const
     {
@@ -105,6 +109,9 @@ private:
     flecs::world world_;
     flecs::query<const WorldTransform, const MeshInstance> extract_;
     flecs::query<const Parent> children_;
+    // Parent to children, for descendantsOf: made again once a parent was set or removed.
+    mutable std::unordered_multimap<flecs::entity_t, flecs::entity_t> below_;
+    mutable bool belowKnown_ = false;
     // propagate's children (child, parent) as found, and in parent-first order (made again only
     // when what is found changes).
     std::vector<std::pair<flecs::entity_t, flecs::entity_t>> found_, order_;
@@ -129,6 +136,7 @@ private:
     uint32_t instanceCount_ = 0;
     std::vector<flecs::entity_t> slots_;
     std::vector<flecs::entity_t> lights_;  // cooked light index -> entity
+    flecs::entity_t defaultSun_ = 0;
     struct SpawnedLight {
         Light light;
         float world[3][4];

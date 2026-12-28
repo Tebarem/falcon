@@ -1,0 +1,123 @@
+{
+ "format": 1,
+ "name": "Fire",
+ "entities": [
+  {
+   "id": "0",
+   "name": "Fire",
+   "kind": "empty",
+   "particleEffect": {
+    "maxParticles": 700,
+    "lifetime": {
+     "mode": "range",
+     "a": 0.45,
+     "b": 1.1
+    },
+    "damping": 2.2,
+    "rotation": true,
+    "initialRoll": {
+     "mode": "range",
+     "a": 0,
+     "b": 360
+    },
+    "roll": {
+     "mode": "range",
+     "a": -90,
+     "b": 90
+    },
+    "color": true,
+    "brightness": 6,
+    "gradient": {
+     "mode": "gradient",
+     "gradientA": {
+      "colors": [
+       [
+        0,
+        1,
+        0.8,
+        0.4
+       ],
+       [
+        0.35,
+        1,
+        0.38,
+        0.07
+       ],
+       [
+        0.7,
+        0.45,
+        0.09,
+        0.02
+       ],
+       [
+        1,
+        0.05,
+        0.03,
+        0.03
+       ]
+      ],
+      "alphas": [
+       [
+        0,
+        0.9
+       ],
+       [
+        0.5,
+        0.75
+       ],
+       [
+        1,
+        0
+       ]
+      ]
+     }
+    },
+    "size": true,
+    "initialScale": {
+     "mode": "range",
+     "a": 0.8,
+     "b": 1.7
+    },
+    "scale": {
+     "mode": "curve",
+     "curveA": [
+      [
+       0,
+       0.5
+      ],
+      [
+       0.4,
+       1.2
+      ],
+      [
+       1,
+       1.9
+      ]
+     ]
+    },
+    "force": true,
+    "forceDirection": [
+     0,
+     4,
+     0
+    ]
+   },
+   "particleSphereEmitter": {
+    "loop": true,
+    "burst": 0,
+    "rate": 0,
+    "radius": 0.6,
+    "velocity": {
+     "mode": "range",
+     "a": 1,
+     "b": 6
+    }
+   },
+   "particleSprite": {
+    "material": "Assets/Effects/Puff.fmat",
+    "blend": "additive",
+    "depthFeather": 0.8
+   }
+  }
+ ]
+}

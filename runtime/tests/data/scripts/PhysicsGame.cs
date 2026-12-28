@@ -12,7 +12,7 @@ public sealed class PhysicsGame : Game
     [ModuleInitializer]
     internal static void Register() => Register<PhysicsGame>();
 
-    private Entity _ball, _floor, _zone, _ghost, _door, _grow, _hero, _runner, _dropped;
+    private Entity _ball, _floor, _zone, _ghost, _door, _grow, _hero, _runner, _dropped, _rail, _top, _stiff, _roll;
     private Joint _hinge;
     private readonly CharacterController _controller = new();
     private int _frame, _entered;
@@ -54,8 +54,33 @@ public sealed class PhysicsGame : Game
         _doorStart = _door.Rotation;
         _dropped = Physics.Spawn(BodyShape.Sphere, new Vector3(0, 4, 6), new Vector3(0.3f, 0, 0), Vector3.Zero, Vector3.One);
 
+        // Locks: high up, thrown and spun; two seconds later only what isn't locked has moved.
+        _rail = Locked(100f, BodyLocks.MoveY | BodyLocks.MoveZ);
+        _top = Locked(110f, BodyLocks.TurnX | BodyLocks.TurnZ);
+        _stiff = Locked(120f, BodyLocks.Turning | BodyLocks.MoveX);
+        _roll = Locked(130f, BodyLocks.TurnX);
+
         _start = $"gravity {Ok(gravity)} body {Ok(body)} velocity {Ok(velocity)} teleport {Ok(teleport)} ray {Ok(ray)} layers {Ok(layers)} " +
                  $"ignoring {Ok(ignoring)} sphereCast {Ok(sphereCast)} overlap {Ok(overlap)} joint {Ok(_hinge.IsValid)}";
+    }
+
+    private static Entity Locked(float x, BodyLocks locks)
+    {
+        Entity e = Physics.Spawn(BodyShape.Box, new Vector3(x, 60, 0), new Vector3(0.3f, 0.3f, 0.3f), new Vector3(1, 0, 1), Vector3.One);
+        Physics.SetAngularVelocity(e, new Vector3(2, 2, 2));
+        Physics.SetLocks(e, locks);
+        return e;
+    }
+
+    private static bool Holds(Entity e, float x, BodyLocks locks)
+    {
+        if (!Physics.Body(e, out BodyInfo b) || b.Locks != locks)
+            return false;
+        Vector3 p = e.Position, w = b.AngularVelocity;
+        bool moved(float now, float then, BodyLocks axis) => locks.HasFlag(axis) ? MathF.Abs(now - then) < 0.01f : MathF.Abs(now - then) > 1f;
+        bool turns(float v, BodyLocks axis) => locks.HasFlag(axis) ? MathF.Abs(v) < 0.01f : MathF.Abs(v) > 0.5f;
+        return moved(p.X, x, BodyLocks.MoveX) && moved(p.Y, 60f, BodyLocks.MoveY) && moved(p.Z, 0f, BodyLocks.MoveZ) &&
+               turns(w.X, BodyLocks.TurnX) && turns(w.Y, BodyLocks.TurnY) && turns(w.Z, BodyLocks.TurnZ);
     }
 
     public override void OnUpdate(float dt)
@@ -92,7 +117,12 @@ public sealed class PhysicsGame : Game
             Span<Entity> found = stackalloc Entity[8];
             int n = Physics.OverlapSphere(new Vector3(-8, 1, 7.2f), 0.1f, found);
             bool grown = n >= 1 && found[..Math.Min(n, 8)].Contains(_grow);
-            _later = $"teleported {Ok(teleported)} climbed {Ok(climbed)} walled {Ok(walled)} ghost {Ok(ghost)} hinge {Ok(hinge)} " +
+            bool rail = Holds(_rail, 100f, BodyLocks.MoveY | BodyLocks.MoveZ);
+            bool top = Holds(_top, 110f, BodyLocks.TurnX | BodyLocks.TurnZ) &&
+                       Vector3.Transform(Vector3.UnitY, _top.Rotation).Y > 0.999f;
+            bool stiff = Holds(_stiff, 120f, BodyLocks.Turning | BodyLocks.MoveX) && MathF.Abs(_stiff.Rotation.W) > 0.999f;
+            bool roll = Holds(_roll, 130f, BodyLocks.TurnX);
+            _later = $"rail {Ok(rail)} top {Ok(top)} stiff {Ok(stiff)} roll {Ok(roll)} teleported {Ok(teleported)} climbed {Ok(climbed)} walled {Ok(walled)} ghost {Ok(ghost)} hinge {Ok(hinge)} " +
                      $"grown {Ok(grown)} trigger {Ok(_entered == 1)}";
         }
         Hud.Show(_later.Length > 0 ? $"{_start} {_later}" : _start);

@@ -1,0 +1,22 @@
+{
+ "format": 1,
+ "name": "Boom",
+ "clips": [
+  "Assets/Audio/Clips/lowFrequency_explosion_000.ogg",
+  "Assets/Audio/Clips/lowFrequency_explosion_001.ogg"
+ ],
+ "volume": 2,
+ "volumeRandom": 2,
+ "pitch": -5,
+ "pitchRandom": 2,
+ "selection": "shuffle",
+ "spatial": true,
+ "minDistance": 30,
+ "maxDistance": 400,
+ "occlusion": false,
+ "transmission": false,
+ "reflections": false,
+ "bus": "sfx",
+ "maxInstances": 4,
+ "cooldown": 60
+}

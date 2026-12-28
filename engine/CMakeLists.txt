@@ -38,6 +38,8 @@ falcon_add_shaders(falcon_shaders
     probe_view.slang
     terrain_surface.slang
     terrain_scatter.slang
+    pose_instances.slang
+    bvh_refit.slang
     terrain_generate.slang
     water_surface.slang
     water_composite.slang
@@ -102,7 +104,8 @@ endif()
 
 # Rollback's physics snapshots: a fork of Box3D's world snapshot, built into Box3D's library (its
 # compile flags decide its structs' layouts) without changing the submodule.
-target_sources(box3d PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/physics/rollback/physics_snapshot.c")
+target_sources(box3d PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/physics/rollback/physics_snapshot.c"
+  "${CMAKE_CURRENT_SOURCE_DIR}/physics/contacts/moving_contacts.c")  # (sees its structs too)
 
 add_library(falcon_engine STATIC
   anim/anim_core.cpp
@@ -172,6 +175,7 @@ add_library(falcon_engine STATIC
   render/gpu_driven_renderer.cpp
   render/light_system.cpp
   render/skinning.cpp
+  render/posed_instances.cpp
   render/post_process.cpp
   render/mesh_renderer.cpp
   render/fsr_upscaler.cpp

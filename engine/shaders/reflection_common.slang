@@ -18,7 +18,7 @@ public struct ReflectUniforms
     public ProbeVolume probes;    // probe GI (probe_common.slang)
     public float4 sun;            // xyz: toward the sun; w: bounce intensity
     public float4 sunColor;       // rgb: its irradiance; w: sky intensity
-    public float4 reflect;        // x: GI on, y: screen-space traced below this roughness, z: zNear
+    public float4 reflect;        // x: GI on, y: screen-space traced below this roughness, z: zNear, w: far ones traced from this much shown (reflection_far.slang)
     public float4 ssr;            // x: thickness (times the default), y: intensity, z: steps per ray, w: trace scale (1, 2: half resolution)
     public uint4 trace;           // x: VT page-table byte offset, y: the BVH is there, z: alpha-masked holes
 };

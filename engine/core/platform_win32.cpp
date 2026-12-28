@@ -160,6 +160,7 @@ std::string libraryFileName(std::string_view stem) { return std::string(stem) + 
 void setThreadName(std::string_view name) { SetThreadDescription(GetCurrentThread(), wide(name).c_str()); }
 
 void lowerThreadPriority() { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL); }
+void raiseThreadPriority() { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL); }
 
 uint32_t processId() { return uint32_t(GetCurrentProcessId()); }
 

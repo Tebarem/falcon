@@ -42,7 +42,7 @@ public unsafe partial struct Parent
 /// <summary>as its light visibly does, from the intensity). Spot angles are half angles in degrees.</summary>
 /// <summary>flags: 1 = casts shadows (up to 32 point / spot lights get a shadow slot), 2 = hidden (editor).</summary>
 /// <summary>The first directional light is the sun (its virtual shadow map and the GI's light); there</summary>
-/// <summary>is one.</summary>
+/// <summary>is one. A scene without any gets a default sun, which gives way to any other directional light.</summary>
 [Component("Light"), StructLayout(LayoutKind.Sequential, Size = 36)]
 public unsafe partial struct Light
 {

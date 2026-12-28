@@ -36,6 +36,7 @@
 
 #include <chrono>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <unordered_map>
 #include <vector>
@@ -46,6 +47,7 @@ class TaskSet;
 
 namespace fx {
 
+class GpuDevice;
 class ScenePak;
 
 struct SceneBvhStats {
@@ -86,6 +88,12 @@ public:
     void rowChanged(uint32_t slot, const fpak::InstanceGpu& before, const fpak::InstanceGpu& after);
     // A row whose flags the renderer changed in place (setInstanceHidden), read again on update.
     void recheckRow(uint32_t slot);
+    // Instances are posed on the GPU (render/posed_instances.h), so the rows here don't have their
+    // transforms: the top level is refit there too, from the GPU's rows (bvh_refit.slang), and built again
+    // about once a second. `readPoses` puts the transforms into the rows, called before a build reads them.
+    bool initRefit(const GpuDevice& gpu);
+    // `moved`: this frame has them elsewhere than the last; `every`: refit each so many frames of those.
+    void setPosed(bool posed, bool moved, uint32_t every, std::function<void()> readPoses);
     // The terrain's patches in use (replaces the list).
     void setExtraInstances(const std::vector<ExtraInstance>& extra);
     // A mesh's BLAS built ahead (buildMesh: any thread), for setBuilt.
@@ -132,14 +140,22 @@ private:
     };
     static_assert(sizeof(Record) == kInstanceBytes);
 
+    struct GpuRecord {  // mirrors bvh_refit.slang
+        float lo[3];
+        uint32_t slot;
+        float hi[3];
+        uint32_t pad;
+    };
     // What a TLAS build reads (taken on the main thread) and makes (on any thread).
     struct TlasInput {
         struct Row {
             uint32_t slot, mesh;
             float world[3][4];
         };
-        std::vector<Row> rows;  // the rows it includes, in slot order
+        std::vector<Row> rows;  // the rows it includes, in slot order (slot ~0: not that one)
+        uint32_t slots = 0;     // how many rows there are
         std::vector<ExtraInstance> extra;
+        bool posed = false;  // (some moved on since)
     };
     struct TlasOutput {
         rt::Bvh tlas;
@@ -147,8 +163,15 @@ private:
         std::vector<Record> records;
         std::vector<rt::Aabb> local, boxes;
         rt::BvhLinks links;
+        rt::RefitPieces pieces;
         std::vector<std::pair<uint32_t, uint32_t>> bySlot;  // (slot, record), sorted
+        std::vector<uint8_t> inTlas;
+        std::vector<uint32_t> bySlotAt;
         double raw = 0.0;  // rt::sahRaw
+        // For the GPU's refit: per record; subtrees (first, end), then the nodes above, by height.
+        std::vector<GpuRecord> gpuRecords;
+        std::vector<uint32_t> gpuLists;
+        std::vector<std::pair<uint32_t, uint32_t>> gpuLevels;  // where in the lists, and how many (first: the subtrees)
         uint32_t instances = 0;
         float ms = 0.0f;
     };
@@ -172,6 +195,8 @@ private:
     bool ensureBuffer(uint32_t tlasNodes, uint32_t instances, uint32_t blasNodes, uint32_t blasTriangles);
     void stage(uint32_t offset, const void* data, uint32_t bytes);
     void flush(SDL_GPUCommandBuffer* cmd);  // the writes up
+    bool stageRefit();                      // what the GPU's refit reads, for the TLAS as it is
+    void refitOnGpu(SDL_GPUCommandBuffer* cmd);
 
     SDL_GPUDevice* device_ = nullptr;
     const ScenePak* pak_ = nullptr;
@@ -201,15 +226,31 @@ private:
     std::vector<rt::Aabb> local_, boxes_;
     // For refits of a few moved rows: the tree's links, each slot's records, the tree's cost sum.
     rt::BvhLinks links_;
+    rt::RefitPieces pieces_;           // for refits of many, on the job threads
+    std::vector<double> pieceRaw_;     // (each piece's part of the cost)
     std::vector<std::pair<uint32_t, uint32_t>> bySlot_;
     double tlasRaw_ = 0.0;
     std::vector<uint8_t> nodeMark_;
     std::vector<uint32_t> refitRecords_, refitNodes_;
     std::vector<uint8_t> inTlas_;      // per slot: has records (2: moved, while refitting)
-    std::vector<uint32_t> inTlasSlots_;  // those slots
+    std::vector<uint32_t> bySlotAt_;   // per slot: its first entry in bySlot_, when it has records
     std::vector<uint32_t> moved_;      // slots moved since the last update
     std::vector<uint32_t> movedDuringBuild_;  // and since the running build read the rows
     bool rebuild_ = true, tlasUploaded_ = false;
+    // Refit on the GPU: while instances are posed there, and after until a build has read rows that are whole.
+    bool posed_ = false, stale_ = false, wholeAsked_ = false, refitStaged_ = false;
+    bool posesMoved_ = false;  // (since the last build)
+    bool posesMoving_ = false;
+    uint32_t refitEvery_ = 1, refitTurn_ = 0;
+    std::function<void()> readPoses_;
+    std::chrono::steady_clock::time_point lastBuild_;
+    SDL_GPUComputePipeline *refitRecordsPass_ = nullptr, *refitSubtreesPass_ = nullptr, *refitNodesPass_ = nullptr;
+    SDL_GPUBuffer *gpuRecords_ = nullptr, *gpuBoxes_ = nullptr, *gpuLists_ = nullptr;
+    uint32_t gpuRecordCap_ = 0, gpuListCap_ = 0;
+    std::vector<GpuRecord> refitRecordData_;  // (TlasOutput's, of the TLAS in use)
+    std::vector<uint32_t> refitLists_;
+    std::vector<std::pair<uint32_t, uint32_t>> refitLevels_;
+    std::vector<float> gpuBoxData_;
     uint32_t refitsSinceBuild_ = 0;
 
     // The buffer and its regions (in elements).
@@ -225,6 +266,7 @@ private:
     struct Write {
         uint32_t offset, bytes;
         const void* src;
+        SDL_GPUBuffer* to = nullptr;  // (null: buffer_)
     };
     std::vector<Write> writes_;
     uint32_t header_[8] = {};

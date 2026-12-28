@@ -54,7 +54,8 @@ bool sunLevelShadow<S : IShadowMaps>(S sm, uint k, float3 p, float3 n, float lig
     const uint centerPhys = sunPage(sm, k, centerPage);
     if (centerPhys == 0xffffffffu)
         return false;
-    const float ref = lightDepth(v, q);
+    // (Behind all that casts, past the scene's depth range: lit where the page is empty.)
+    const float ref = max(lightDepth(v, q), 0.0);
 
     const float2 base = floor(uv + 0.5);
     const float2 s = uv + 0.5 - base;

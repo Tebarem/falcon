@@ -18,7 +18,10 @@
 //
 // State buffer (uint words):
 //   [state E] [tag E] [owner P] [lastUsed P] [request E/32] [dirty E/32] [counters 32] [free P] [dirty list P]
-//   [static dirty E/32]
+//   [static dirty E/32] [stale P] [page flags P] [stale cursor 1]
+// stale: the page's static layer is out of date. It is shown as it is until its turn to be rendered
+// again (vsm_pages.slang cs_stale), and until all its casters fit: a shadow a few frames late,
+// where a page dropped meanwhile left a square without shadows.
 // state: bit 31 allocated | physical page;  tag: directional world page x | y << 16 (local: 0)
 
 module vsm;
@@ -57,6 +60,7 @@ public static const uint kVsmCrossingSmall = 12;    // per half (2): small ones
 public static const uint kVsmCrossingClipped = 14;  // per half (2): clipped ones
 public static const uint kVsmFaceMask = 16;  // 6 words: bit per (slot * 6 + face) with dirty pages
 public static const uint kVsmStaticFaceMask = 24;  // 6 words: faces with static dirty pages
+public static const uint kVsmInside = 30;  // per half (2: static layer, moving casters): triangles inside their pages
 public static const uint kVsmSlotRequested = 32;   // 32 words: each shadow slot's requested pages (the budget's costs)
 public static const uint kVsmCounterCount = 64;
 
@@ -71,7 +75,7 @@ public struct VsmParams
     public uint4 layout;       // word offsets: owner, lastUsed, request, dirty
     public uint4 layout2;      // word offsets: counters, free list, dirty list, static dirty
     public uint4 config2;      // shadow chunk count, max records, moving casters on their own layer, invalidate all
-    public float4 lod;         // x: DAG error threshold in shadow texels, y: local near plane (fraction of range), z: smallest scatter caster (texels)
+    public float4 lod;         // x: DAG error threshold in shadow texels, y: local near plane (fraction of range), z: smallest scatter caster (texels), w: 1: every cached page is stale
     public uint4 local;        // shadowed light count, first local entry, invalidation spheres, slots to invalidate (bits)
     public uint4 slotLights[8];  // light index of each shadow slot (4 per uint4)
 };
@@ -157,6 +161,14 @@ public uint residentPage(VsmParams v, ByteAddressBuffer st, uint e)
         return 0xffffffffu;
     return phys;
 }
+
+// Per physical page (byte addresses): whether it is stale, and this frame's flags.
+public static const uint kPageNew = 1;     // nothing to keep: newly allocated, or its light moved
+public static const uint kPageFailed = 2;  // not all its casters fit: not rendered this frame
+uint pagesBase(VsmParams v) { return v.layout2.w + (v.config.y + 31) / 32; }
+public uint staleAddr(VsmParams v, uint phys) { return (pagesBase(v) + phys) * 4; }
+public uint pageFlagsAddr(VsmParams v, uint phys) { return (pagesBase(v) + kPhysicalPages + phys) * 4; }
+public uint staleCursorAddr(VsmParams v) { return (pagesBase(v) + 2 * kPhysicalPages) * 4; }
 
 public float2 physicalOrigin(uint phys) { return float2(phys % kAtlasPagesPerSide, phys / kAtlasPagesPerSide) * float(kVsmPageTexels); }
 

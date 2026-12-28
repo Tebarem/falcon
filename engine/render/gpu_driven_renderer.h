@@ -12,6 +12,7 @@
 #include "render/decal_renderer.h"
 #include "render/surface_layers.h"
 #include "render/particle_renderer.h"
+#include "render/posed_instances.h"
 #include "render/transparent_renderer.h"
 #include "render/water_renderer.h"
 #include "render/gi_settings.h"
@@ -80,6 +81,7 @@ struct FrameSettings {
     bool alphaMask = true;       // alpha-tested materials (off: drawn opaque, for geometry tests)
     bool shadowCache = true;     // keep virtual shadow map pages across frames (off: re-render all)
     float shadowBudgetMs = 2.0f;  // GPU ms a frame for re-rendering moved lights' shadows (0: no cap)
+    uint32_t shadowMovers = 1024;  // of a crowd posed on the GPU, how many cast shadows: the nearest
     bool reflections = true;     // screen-space reflections, the BVH off screen (off: ambient only)
     ReflectionSettings reflect;
     float terrainPixels = 1.0f;  // terrain patch levels: max projected height error, in pixels
@@ -175,13 +177,17 @@ public:
     // Before render(): stream instance rows into the scene buffer (rows equal to the current
     // ones are skipped), keep last frame's rows for motion vectors, and invalidate the cached
     // shadow pages under each changed instance's old and new bounds.
-    void streamInstances(SDL_GPUCommandBuffer* cmd, const std::vector<InstanceUpdate>& rows);
+    // `posed`: instances posed on the GPU between a physics step's poses (render/posed_instances.h), at
+    // `alpha` between them; a row of one of them takes it over from there (where it is now).
+    void streamInstances(SDL_GPUCommandBuffer* cmd, const std::vector<InstanceUpdate>& rows, const PosedStep* posed = nullptr,
+                         float alpha = 1.0f);
     // Hand over the fence of the submission that contains this frame (enables stats readback).
     void frameSubmitted(SDL_GPUFence* fence);
 
     SDL_GPUTexture* sceneColor() const { return post_.output(); }  // display-ready RGBA8
     const GpuStats& stats() const { return stats_; }
     // No shadow pages were (re)rendered in the latest frame the GPU reported on.
+    void rebuildShadows() { vsm_->rebuild(); }  // (every page rendered again)
     bool shadowsSettled() const
     {
         return stats_.valid && stats_.frame + 8 > frame_ && (stats_.vsmDirty == 0 || !shadowCacheEnabled_);
@@ -329,6 +335,23 @@ private:
     // Dynamic instances: CPU mirror of the GPU instance table, last frame's rows on the GPU.
     std::vector<fpak::InstanceGpu> mirror_;
     std::vector<uint32_t> lastStreamed_;
+    void streamRows(SDL_GPUCommandBuffer* cmd, const std::vector<InstanceUpdate>& rows);
+    void readPoses();  // (into mirror_)
+    PosedInstances posed_;
+    std::vector<uint8_t> posedSlot_;  // per slot: posed on the GPU, mirror_'s transform is an old one
+    uint64_t posedRevision_ = 0;      // the step whose slots are marked
+    // While they move (a crowd: physics hands them over from about a thousand): the ray tracing refit
+    // comes every this many frames, so some 45 times a second (0: none move), and reflections and the
+    // probes' updates keep to these GPU times a frame.
+    static constexpr float kCrowdReflectMs = 0.7f, kCrowdGiMs = 0.5f;
+    static constexpr float kReflectFrom = 0.12f;  // far reflections traced from this much shown
+    uint32_t crowdTurns_ = 0;
+    uint32_t shadowMovers_ = 1024;  // FrameSettings::shadowMovers
+    // The frame that takes in a step has the card with the next one's physics on it: there all that
+    // can wait does (that refit, the probes), for the frames until the next step.
+    bool crowdHeld_ = false;
+    bool paced_ = false;  // (by GPU times: not in captures, whose frames must come out the same)
+    float frameMs_ = 0.0f, reflectFrom_ = kReflectFrom;
     // Moving casters (kInstanceDynamic): the stream frame each slot last changed, the flagged slots.
     std::vector<uint32_t> movedFrame_, movingSlots_;
     uint32_t streamFrame_ = 0;

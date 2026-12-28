@@ -63,7 +63,9 @@ public:
     uint32_t words() const { return words_; }
     float binScale() const { return binScale_; }
 
-    float3 sunDirection() const { return sunDirection_; }  // toward the sun (the first directional light)
+    // Toward the sun: the oldest directional light, the default one (Scene::defaultSun) only when
+    // the scene has no other.
+    float3 sunDirection() const { return sunDirection_; }
     const std::vector<uint32_t>& shadowSlots() const { return shadowSlots_; }  // light index per slot
     float3 sunColor() const { return sunColor_; }  // irradiance; black without a sun
     // The lights as packed (the order lights() holds), who each one is (sticks across frames), and

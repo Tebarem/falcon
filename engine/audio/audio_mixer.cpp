@@ -335,6 +335,8 @@ void AudioMixer::mixBlock()
             v.id = c.voice;
             v.clip = c.clip;
             v.p = c.params;
+            if (v.clip)
+                v.position = double(std::clamp(v.p.start, 0.0f, 0.999f)) * double(v.clip->frames);
             if ((v.p.flags & kVoiceSpatial) && !freeSpatial_.empty()) {
                 v.spatialSlot = freeSpatial_.back();
                 freeSpatial_.pop_back();

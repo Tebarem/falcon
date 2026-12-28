@@ -1051,7 +1051,8 @@ void SceneView::update(const UiRect& viewport, const CameraState& camera)
 
     splineHover_ = tools_.tool == SceneTool::Spline && mouseInside_ && !camera_->busy() && !tools_.gameView ? splinePointAt(mouse_) : -1;
     markers_.clear();
-    bridge_->markers(markers_);
+    if (!tools_.gameView)  // (the Game tab shows none)
+        bridge_->markers(markers_);
     const bool idle = !drag_.active && !camera_->busy() && mouseInside_ && !tools_.gameView;
     hover_ = idle ? hitGizmo(mouse_) : (drag_.active ? drag_.handle : Handle::None);
     hoverAxis_ = idle ? hitOrientation(mouse_) : -1;

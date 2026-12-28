@@ -1,0 +1,23 @@
+// The demolition project played in the editor: Space blows a building up, R puts it back.
+[
+ {"type": "test.wait", "frames": 30, "ms": 1500},
+ {"type": "test.probe", "rects": ["#btn-play", "#viewport"]},
+ {"type": "test.wait", "frames": 8, "ms": 300},
+ {"type": "test.mouse", "at": "#btn-play", "action": "click"},
+ {"type": "test.wait", "frames": 100000, "build": true},
+ {"type": "test.wait", "frames": 30, "ms": 4000},
+ {"type": "test.expect", "playing": true, "hud": "City     52 of 52 buildings, 21111 of 21111 parts"},
+ {"type": "test.hold", "key": "Space"},
+ {"type": "test.wait", "frames": 3, "ms": 80},
+ {"type": "test.hold", "key": "Space", "down": false},
+ {"type": "test.wait", "frames": 60, "ms": 6000},
+ {"type": "test.expect", "playing": true, "hud": " of 52 buildings, "},
+ {"type": "test.capture", "path": "demolition_play.png"},
+ {"type": "test.wait", "frames": 5, "ms": 300},
+ {"type": "test.hold", "key": "R"},
+ {"type": "test.wait", "frames": 3, "ms": 80},
+ {"type": "test.hold", "key": "R", "down": false},
+ {"type": "test.wait", "frames": 30, "ms": 1500},
+ {"type": "test.expect", "playing": true, "hud": "City     52 of 52 buildings, 21111 of 21111 parts"},
+ {"type": "test.exit"}
+]

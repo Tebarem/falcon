@@ -17,10 +17,12 @@
 #include "audio/audio_settings.h"
 #include "audio/clip_cache.h"
 #include "audio/physics_audio.h"
+#include "audio/procedural_synth.h"
 #include "audio/steam_audio.h"
 #include "audio/water_audio.h"
 
 #include <functional>
+#include <future>
 #include <memory>
 #include <random>
 #include <string>
@@ -38,7 +40,7 @@ class Terrain;
 class WaterSystem;
 struct ScatterCellBodies;
 
-enum class SurfaceKind : uint8_t { Impact, Scrape, Roll };
+enum class SurfaceKind : uint8_t { Impact, Scrape, Roll, Rubble };  // (Rubble: many impacts, a loop)
 
 // The scene's baked acoustics (audio_bake.h), as the editor shows them.
 struct AudioBakeStatus {
@@ -71,6 +73,7 @@ struct SoundPlay {
     const SoundParams* settings = nullptr;
     bool force2D = false;  // previews of an asset: heard as recorded
     bool loop = false;     // loops (as well as a sound that does)
+    float start = 0.0f;    // where in the clip it begins (0 .. 1)
     bool vary = true;      // the sound's (and the project's) variation; false: exactly as made (previews)
 };
 
@@ -117,12 +120,19 @@ public:
     AudioVoice playOr(const std::string& path, const AudioClip* fallback, const SoundParams& p, const SoundPlay& how);
     // The world's buses muffled as from under water (0 .. 1; the mixer's low-pass).
     void setUnderwater(float amount) { mixer_->setUnderwater(amount); }
-    // A surface's impact (once) or scrape / roll (a loop): its sound, else synthesized; at a point.
-    AudioVoice playSurface(const SurfaceSound& surface, SurfaceKind kind, float3 position, float gain, float pitch, uint32_t seed);
+    // A surface's impact (once) or scrape / roll / rubble (a loop, from anywhere in it): its sound,
+    // else synthesized; at a point. Heard as far as 60 m times `reach`.
+    AudioVoice playSurface(const SurfaceSound& surface, SurfaceKind kind, float3 position, float gain, float pitch, uint32_t seed,
+                           float reach = 1.0f);
+    // Many of a surface's impacts as a loop, made once, on a thread, and kept (null: not ready yet;
+    // without power: it has no impact).
+    const Rubble* rubble(const SurfaceSound& surface);
     // A voice placed in the world: its level, pitch and place now.
     void setVoice(AudioVoice voice, float gain, float pitch, float3 position);
     // What a contact side sounds like (an entity's own, its material's, a terrain layer's, rock),
     // and its preset's name ("" when its own values).
+    // surfaceKey: the same for sides that sound the same (one material's), quicker to ask for.
+    uint64_t surfaceKey(const ContactSide& side, float3 point) const;
     SurfaceSound surfaceOf(const ContactSide& side, float3 point, std::string* preset = nullptr);
     bool materialSurface(const std::string& fmat, std::string& preset, SurfaceSound& out);
     const PhysicsAudioStats& physicsStats() const { return physicsAudio_.stats(); }
@@ -245,9 +255,10 @@ private:
         SurfaceSound surface;
     };
     MaterialEntry& material(const std::string& fmat);
-    AudioVoice launch(const AudioClip* data, const SoundParams& p, const SoundPlay& how, float gain, float pitch);
+    AudioVoice launch(const AudioClip* data, const SoundParams& p, const SoundPlay& how, float gain, float pitch, bool brief = false);
     const PhysicsWorld* physics_ = nullptr;
     PhysicsAudio physicsAudio_;
+    uint64_t heardStep_ = 0;  // the physics step of the last update
     const WaterSystem* water_ = nullptr;
     WaterAudio waterAudio_;
     ScenePak* pak_ = nullptr;
@@ -257,6 +268,13 @@ private:
     std::string layersJson_;
     std::vector<SurfaceSound> layerSurfaces_;
     std::vector<std::string> layerPresets_;
+    struct RubbleMade {
+        std::future<Rubble> making;
+        Rubble rubble;
+        bool made = false;
+    };
+    bool synchronous_ = false;  // (a fixed time step: nothing may depend on when a thread is done)
+    std::unordered_map<std::string, RubbleMade> rubble_;    // by the impact's sound, or its character
     std::unordered_map<std::string, std::unique_ptr<AudioClip>> synth_;  // synthesized clips, by character and variant
     std::unordered_map<std::string, MaterialEntry> materialCache_;
     // Baking: the baker, the scene's bake folder and settings, whether the bake in use is stale.

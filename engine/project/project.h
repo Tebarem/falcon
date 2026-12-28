@@ -4,6 +4,7 @@
 //
 //   MyWorld/
 //     project.falcon   {"format": 1, "name", "startupScene": "Scenes/Main.fpak", "scenes": [...],
+//                       "physics": {"maxBodies", "maxSpheres", "gpuContacts"},
 //                       "rendering": {"lodPixels", "cullPixels", "terrainPixels", "detailDistance"}}
 //     Assets/          source files (glTF, images) imported into the project
 //     Scripts/         the game's C# sources (project/game_scripts.h), built into Cache/Scripts/
@@ -56,6 +57,9 @@ struct Project {
     // Settings in the editor), for the editor's view and the game alike.
     // geometry detail: the largest simplification error on screen, pixels (less: more detail).
     // 0.5 by default, half the engine's own (Zero-Day: ~28% more triangles, ~3% more GPU time).
+    uint32_t maxBodies = 4096;  // spawned bodies (boxes and spheres; the oldest makes room)
+    int32_t maxSpheres = -1;    // of those, the spheres (-1: half)
+    int32_t gpuContacts = 25000;  // physics steps with so many contacts run on the GPU (-1: never)
     float lodPixels = 0.5f;
     float cullPixels = 4.0f;  // objects whose projected radius is under this many pixels are not drawn (0: all are)
     float terrainPixels = 1.0f;  // terrain detail: the largest height error on screen, pixels

@@ -348,6 +348,13 @@ Foliage (alpha-masked, double-sided materials: grass and leaf cards) is cooked d
   so the share of texels passing the cutoff matches mip 0 (Castaño). Averaged mips thin thin
   cut-outs away.
 
+A simplified level's error is how far its surface, or what is painted on it, moved: texture
+coordinates count in the metres they cover, normals too. A group that cannot be simplified (boxes
+with a picture on each side) loses its small separate parts whole, at their size as the error.
+clusterlod's own way out, merging vertices by place alone, is not used: it gave surfaces the wrong
+picture of a texture and pushed them through one another. A project whose scene was cooked by an
+older cooker is cooked again when it opens.
+
 The cooker builds a meshoptimizer cluster LOD DAG (128 vertices / 128 triangles per cluster)
 and a BVH over cluster groups, plus Box3D collision blobs (see Physics), and appends the
 built-in shapes the editor creates (Unity's sizes): cube, sphere, capsule, cylinder, plane
@@ -548,10 +555,14 @@ own device, linked into falcon.exe.
       light, or a default one (at the scene's centre) when the pak has none.
       - Rotating it moves the sun: the shadow map rebuilds its light basis and re-renders every
         page, and the GI probes wake and relight.
-      - Its colour and intensity are the sun's. Hiding or deleting it turns the sun off.
+      - Its colour and intensity are the sun's. Hiding it turns the sun off, and so does
+        deleting the last one (the default sun included).
       - It saves with the scene edits, so the game sees it.
-      - Light ▸ Directional Light adds one. Only the first (oldest) one lights the scene, since
-        the renderer has one sun.
+      - Only one directional light lights the scene, since the renderer has one sun: the first
+        (oldest) one. The default sun is the exception: any directional light the scene adds
+        itself (Light ▸ Directional Light, a prefab, a script) takes its place, and it is back
+        when that one is deleted or disabled. A hidden one keeps its place: no sun.
+        Tests: `render_sun_*`, `editor_sun` (`test.expect` `"sun"`, `"sunLit"`).
     - `LightSystem` gathers them every frame and uploads the light array when it changes.
     - Up to 32 cast shadows. A shadow slot stays with its light while it casts, and when a
       shadowed light moves, changes shape or loses its slot, the shadow map re-renders that

@@ -1,0 +1,24 @@
+// Sound in a big scene (samples/Demolition), whose standing parts are merged by where they stand: heard down an open
+// street, not from behind a building; a wall put into the street blocks it, and does no longer once deleted.
+[
+ {"type": "test.wait", "frames": 30, "ms": 1500},
+ {"type": "test.view", "position": [0, 2.4, 40], "target": [0, 2.4, 20]},
+ {"type": "editor.entity.create", "kind": "empty", "name": "Speaker"},
+ {"type": "editor.transform.set", "id": "Speaker", "position": [0, 2.4, 20], "rotation": [0, 0, 0], "scale": [1, 1, 1]},
+ {"type": "editor.component.add", "id": "Speaker", "component": "AudioSource"},
+ {"type": "editor.audio.source.set", "id": "Speaker", "sound": "Assets/Audio/Clips/glass_001.ogg", "loop": true, "occlusion": true},
+ {"type": "editor.audio.play", "id": "Speaker"},
+ {"type": "test.wait", "frames": 60, "ms": 1500},
+ {"type": "test.expect", "audio": {"previewing": true, "source": {"name": "Speaker", "occlusionAbove": 0.95}}},
+ {"type": "editor.entity.create", "kind": "primitive", "primitive": "cube", "name": "Wall"},
+ {"type": "editor.transform.set", "id": "Wall", "position": [0, 3, 30], "rotation": [0, 0, 0], "scale": [8, 6, 0.4]},
+ {"type": "test.wait", "frames": 60, "ms": 1500},
+ {"type": "test.expect", "audio": {"source": {"name": "Speaker", "occlusionBelow": 0.05}}},
+ {"type": "editor.entity.delete", "id": "Wall"},
+ {"type": "test.wait", "frames": 60, "ms": 1500},
+ {"type": "test.expect", "audio": {"source": {"name": "Speaker", "occlusionAbove": 0.95}}},
+ {"type": "editor.transform.set", "id": "Speaker", "position": [60, 2.4, 30], "rotation": [0, 0, 0], "scale": [1, 1, 1]},
+ {"type": "test.wait", "frames": 60, "ms": 1500},
+ {"type": "test.expect", "audio": {"source": {"name": "Speaker", "occlusionBelow": 0.05}}},
+ {"type": "test.exit"}
+]

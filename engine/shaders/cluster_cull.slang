@@ -104,12 +104,15 @@ void cs_instances(uint3 tid : SV_DispatchThreadID)
         rwOut.Store2((base + c) * 8, uint2(i, mesh.clusterOffset + c * kClustersPerChunk));
 }
 
+static const uint kCullRow = 512;
+
 [shader("compute")]
 [numthreads(1, 1, 1)]
 void cs_args_cull1(uint3 tid : SV_DispatchThreadID)
 {
     const uint chunks = min(counters.Load(kCtrChunks * 4), cull.limits.y);
-    rwOut.Store3(kArgCull1, uint3(chunks, 1, 1));
+    // In rows: a dispatch holds 65535 groups in one dimension.
+    rwOut.Store3(kArgCull1, uint3(min(chunks, kCullRow), (chunks + kCullRow - 1) / kCullRow, 1));
 }
 
 // ---- clusters
@@ -143,7 +146,10 @@ void emitVisible(uint2 item, bool masked, uint pass)
 [numthreads(64, 1, 1)]
 void cs_cull_first(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
 {
-    const uint2 chunk = workList.Load2(group.x * 8);  // (instance, first cluster)
+    const uint at = group.y * kCullRow + group.x;
+    if (at >= min(counters.Load(kCtrChunks * 4), cull.limits.y))
+        return;
+    const uint2 chunk = workList.Load2(at * 8);  // (instance, first cluster)
     const InstanceGpu inst = loadInstance(scene, chunk.x);
     const MeshGpu mesh = loadMesh(scene, inst.mesh);
     const uint clusterIndex = chunk.y + thread.x;

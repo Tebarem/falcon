@@ -1,0 +1,27 @@
+{
+ "format": 1,
+ "name": "Quay",
+ "baseColor": [
+  0.8,
+  0.8,
+  0.8,
+  1
+ ],
+ "metallic": 0,
+ "roughness": 1,
+ "size": [
+  3,
+  3
+ ],
+ "textures": {
+  "baseColor": "Assets/Materials/Textures/Concrete Floor Worn 001/color.jpg",
+  "normal": "Assets/Materials/Textures/Concrete Floor Worn 001/normal.jpg",
+  "metallicRoughness": "Assets/Materials/Textures/Concrete Floor Worn 001/arm.jpg"
+ },
+ "acoustic": {
+  "preset": "concrete"
+ },
+ "surface": {
+  "preset": "concrete"
+ }
+}

@@ -152,6 +152,47 @@ AudioClip synthRoll(const SurfaceSound& s, uint32_t seed)
     return clipOf(loopable(std::move(out), uint32_t(0.05f * kRate)), 0.6f);
 }
 
+Rubble synthRubble(const std::vector<const AudioClip*>& hits, float gain, uint32_t seed)
+{
+    Random rng(seed);
+    constexpr float kSeconds = 3.0f, kLongest = 0.7f;
+    constexpr uint32_t kHits = 180;
+    const uint32_t n = uint32_t(kSeconds * kRate);
+    std::vector<float> out(n, 0.0f);
+    Rubble r;
+    for (uint32_t k = 0; k < kHits; ++k) {
+        const AudioClip& c = *hits[k % hits.size()];
+        // Few loud ones among many quiet, in no order, each of its own pitch (small and large pieces).
+        const float loud = 0.12f / std::max(rng.unit(), 0.12f);
+        const float pitch = 0.75f + 0.7f * rng.unit();
+        const uint32_t from = uint32_t(rng.unit() * float(n));
+        const uint32_t length = std::min(uint32_t(kLongest * kRate), uint32_t(float(c.frames > 1 ? c.frames - 1 : 0) / pitch));
+        const uint32_t fade = std::min<uint32_t>(length, 2400);
+        for (uint32_t i = 0; i < length; ++i) {
+            const float at = float(i) * pitch;
+            const uint32_t i0 = uint32_t(at);
+            const float t = at - float(i0);
+            float s = c.samples[size_t(i0) * c.channels] * (1.0f - t) + c.samples[size_t(i0 + 1) * c.channels] * t;
+            if (length - i < fade)
+                s *= float(length - i) / float(fade);
+            out[(from + i) % n] += s * loud * gain;  // (around the end: no seam)
+        }
+        r.power += loud * loud / kSeconds;
+    }
+    float peak = 0.0f, sum = 0.0f;
+    for (const float s : out) {
+        peak = std::max(peak, std::fabs(s));
+        sum += s * s;
+    }
+    if (peak <= 0.0f)
+        return {};
+    const float scale = 0.7f / peak;
+    r.power *= scale * scale;
+    r.rms = std::sqrt(sum / float(n)) * scale;
+    r.clip = clipOf(std::move(out), 0.7f);
+    return r;
+}
+
 namespace {
 
 // A bubble ringing from frame `start`: Minnaert's frequency for its radius (mm), rising as it nears

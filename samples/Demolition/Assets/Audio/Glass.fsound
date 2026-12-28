@@ -1,0 +1,24 @@
+{
+ "format": 1,
+ "name": "Glass",
+ "clips": [
+  "Assets/Audio/Clips/glass_001.ogg",
+  "Assets/Audio/Clips/glass_002.ogg",
+  "Assets/Audio/Clips/glass_003.ogg",
+  "Assets/Audio/Clips/glass_004.ogg"
+ ],
+ "volume": -9,
+ "volumeRandom": 2,
+ "pitch": -3,
+ "pitchRandom": 2,
+ "selection": "shuffle",
+ "spatial": true,
+ "minDistance": 14,
+ "maxDistance": 160,
+ "occlusion": false,
+ "transmission": false,
+ "reflections": false,
+ "bus": "sfx",
+ "maxInstances": 8,
+ "cooldown": 35
+}

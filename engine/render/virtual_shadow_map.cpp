@@ -61,6 +61,7 @@ bool VirtualShadowMap::init(const GpuDevice& gpu, const ScenePak& pak, const Lig
     touch_ = gpu.createComputePipeline(shaders::vsm_pages_cs_touch);
     free_ = gpu.createComputePipeline(shaders::vsm_pages_cs_free);
     alloc_ = gpu.createComputePipeline(shaders::vsm_pages_cs_alloc);
+    stale_ = gpu.createComputePipeline(shaders::vsm_pages_cs_stale);
     args_ = gpu.createComputePipeline(shaders::vsm_pages_cs_args);
     cull_ = gpu.createComputePipeline(shaders::vsm_pages_cs_cull);
     args2_ = gpu.createComputePipeline(shaders::vsm_pages_cs_args2);
@@ -68,7 +69,7 @@ bool VirtualShadowMap::init(const GpuDevice& gpu, const ScenePak& pak, const Lig
     invalidate_ = gpu.createComputePipeline(shaders::vsm_pages_cs_invalidate);
     invalidateSlots_ = gpu.createComputePipeline(shaders::vsm_pages_cs_invalidate_slots);
     args3_ = gpu.createComputePipeline(shaders::vsm_pages_cs_args3);
-    if (!clear_ || !mark_ || !touch_ || !free_ || !alloc_ || !args_ || !cull_ || !args2_ || !expand_ || !invalidate_ ||
+    if (!clear_ || !mark_ || !touch_ || !free_ || !alloc_ || !stale_ || !args_ || !cull_ || !args2_ || !expand_ || !invalidate_ ||
         !invalidateSlots_ || !args3_)
         return false;
 
@@ -143,7 +144,7 @@ bool VirtualShadowMap::init(const GpuDevice& gpu, const ScenePak& pak, const Lig
     const uint32_t owner = 2 * E, lastUsed = owner + P, request = lastUsed + P, dirty = request + maskWords;
     counterOffset_ = dirty + maskWords;
     const uint32_t freeList = counterOffset_ + kCounterCount, dirtyList = freeList + P, staticDirty = dirtyList + P;
-    const uint32_t total = staticDirty + maskWords;
+    const uint32_t total = staticDirty + maskWords + 2 * P + 1;  // (then stale, page flags, the stale cursor)
     params_.config[0] = kLevels;
     params_.config[1] = E;
     params_.config[3] = kAllocBudget;
@@ -162,20 +163,23 @@ bool VirtualShadowMap::init(const GpuDevice& gpu, const ScenePak& pak, const Lig
     }
     setSunDirection(sunDirection);
     rebuildAll_ = rebuildSun_ = false;
-    params_.lod = {1.0f, 0.01f, 1.0f, 0};  // y: local near plane as a fraction of the light range; z: smallest scatter caster
+    params_.lod = {1.0f, 0.01f, 1.0f, 0.0f};  // y: local near plane as a fraction of the light range; z: smallest scatter caster
     params_.local[1] = kDirectionalEntries;  // slots: set every frame from the light system
 
-    // Static list of every (instance, 64-cluster chunk): shadow casters are not view-culled.
+    // Static list of every (instance, 64-cluster chunk of its mesh, by its first): shadow casters are not view-culled.
     uint32_t instanceCount = 0;
     const auto* instances = pak.instances().data();
     instanceCount = uint32_t(pak.instances().size());
     const auto* meshes = pak.meshes().data();
     std::vector<uint32_t> chunks;
+    covers_ = coverGrew_ = false;
+    for (uint32_t i = pak.cookedInstanceCount(); i < instanceCount; ++i)
+        cover(instances[i], meshes[instances[i].mesh]);  // (what the project placed)
     for (uint32_t i = 0; i < instanceCount; ++i) {
         const fpak::MeshGpu& m = meshes[instances[i].mesh];
         for (uint32_t c = 0; c < m.clusterCount; c += 64) {
             chunks.push_back(i);
-            chunks.push_back(m.clusterOffset + c);
+            chunks.push_back(c);
         }
     }
     chunkCount_ = staticChunks_ = uint32_t(chunks.size() / 2);
@@ -246,7 +250,7 @@ void VirtualShadowMap::shutdown()
 {
     if (!device_)
         return;
-    for (SDL_GPUComputePipeline* p : {clear_, mark_, touch_, free_, alloc_, args_, cull_, args2_, expand_, invalidate_, invalidateSlots_,
+    for (SDL_GPUComputePipeline* p : {clear_, mark_, touch_, free_, alloc_, stale_, args_, cull_, args2_, expand_, invalidate_, invalidateSlots_,
                                       args3_})
         SDL_ReleaseGPUComputePipeline(device_, p);
     SDL_ReleaseGPUGraphicsPipeline(device_, clearPages_);
@@ -296,8 +300,12 @@ void VirtualShadowMap::setSunDirection(float3 sunDirection)
     lightX_ = normalize(cross(up, lightZ_));
     lightY_ = cross(lightZ_, lightX_);
     struct {
-        const float *boundsMin, *boundsMax;
-    } h = {boundsMin_, boundsMax_};
+        float boundsMin[3], boundsMax[3];
+    } h;
+    for (int a = 0; a < 3; ++a) {
+        h.boundsMin[a] = covers_ ? std::min(boundsMin_[a], coverMin_[a]) : boundsMin_[a];
+        h.boundsMax[a] = covers_ ? std::max(boundsMax_[a], coverMax_[a]) : boundsMax_[a];
+    }
     float zMin = 1e30f, zMax = -1e30f;
     sceneLightMin_ = {1e30f, 1e30f};
     sceneLightMax_ = {-1e30f, -1e30f};
@@ -313,8 +321,11 @@ void VirtualShadowMap::setSunDirection(float3 sunDirection)
     zMin -= pad;
     zMax += pad;
     // (At least 64 m: a scene of a few small things still gets usable pages.)
-    const float sceneSize = std::max({h.boundsMax[0] - h.boundsMin[0], h.boundsMax[1] - h.boundsMin[1],
-                                      h.boundsMax[2] - h.boundsMin[2], 64.0f});
+    const float size = std::max({h.boundsMax[0] - h.boundsMin[0], h.boundsMax[1] - h.boundsMin[1], h.boundsMax[2] - h.boundsMin[2]});
+    float sceneSize = std::max({boundsMax_[0] - boundsMin_[0], boundsMax_[1] - boundsMin_[1], boundsMax_[2] - boundsMin_[2], 64.0f});
+    // (Doubled for what was added: the levels keep their texel sizes, each is just another one's.)
+    while (sceneSize < size)
+        sceneSize *= 2.0f;
     params_.lightX = f4(lightX_, 0);
     params_.lightY = f4(lightY_, 0);
     params_.lightZ = f4(lightZ_, zMin);
@@ -331,6 +342,48 @@ void VirtualShadowMap::setSceneBounds(const float lo[3], const float hi[3])
         boundsMax_[a] = hi[a];
     }
     setSunDirection(sunDirection_);
+}
+
+void VirtualShadowMap::cover(const fpak::InstanceGpu& r, const fpak::MeshGpu& m)
+{
+    if (r.flags & (fpak::kInstanceHidden | fpak::kInstanceNoShadow))
+        return;
+    float lo[3], hi[3];
+    bool empty = true;
+    for (int row = 0; row < 3; ++row) {
+        float center = r.world[row][3], half = 0.0f;
+        for (int col = 0; col < 3; ++col) {
+            const float h = m.posScale[col] * (65535.0f * 0.5f);
+            center += r.world[row][col] * (m.posOffset[col] + h);
+            half += std::fabs(r.world[row][col]) * h;
+        }
+        lo[row] = center - half;
+        hi[row] = center + half;
+        empty = empty && half <= 0.0f;
+    }
+    if (empty)
+        return;
+    constexpr float kFar = 8192.0f;  // (something lost out there doesn't make the shadows of all else coarse)
+    float size = 0.0f;
+    bool inside = true;
+    for (int a = 0; a < 3; ++a) {
+        if (!(lo[a] <= hi[a]) || lo[a] < -kFar || hi[a] > kFar)
+            return;
+        inside = inside && ((lo[a] >= boundsMin_[a] && hi[a] <= boundsMax_[a]) || (covers_ && lo[a] >= coverMin_[a] && hi[a] <= coverMax_[a]));
+        size = std::max(size, std::max(hi[a], boundsMax_[a]) - std::min(lo[a], boundsMin_[a]));
+    }
+    if (inside)
+        return;
+    // With room to spare: every page is rendered again when it grows, and things are often added
+    // or dragged farther and farther out.
+    const float room = size * 0.125f;
+    for (int a = 0; a < 3; ++a) {
+        const float from = covers_ ? std::min(coverMin_[a], boundsMin_[a]) : boundsMin_[a];
+        const float to = covers_ ? std::max(coverMax_[a], boundsMax_[a]) : boundsMax_[a];
+        coverMin_[a] = lo[a] < from ? lo[a] - room : from;
+        coverMax_[a] = hi[a] > to ? hi[a] + room : to;
+    }
+    covers_ = coverGrew_ = true;
 }
 
 void VirtualShadowMap::noteRecordOverflow(bool overflow)
@@ -478,7 +531,7 @@ void VirtualShadowMap::enableMovingCasters()
     }
     gpumem::setTextureName(device_, staticAtlas_, "vsm static layer");
     params_.config2[2] = 1;
-    rebuildAll_ = true;  // the pages so far have no static layer
+    fillStatic_ = true;  // (nothing moved so far: the pages are their static layer)
     FX_INFO("vsm: moving casters drawn over a cached static layer (%.0f MB)",
             double(kAtlasTexels) * kAtlasTexels * 4 / (1 << 20));
 }
@@ -518,11 +571,25 @@ void VirtualShadowMap::render(SDL_GPUCommandBuffer* cmd, const CameraState& came
     }
     if (sunGranted_)
         setSunDirection(lights_->sunDirection());  // the sun moved: new basis, its pages re-rendered
-    chosen_ = sunGranted_ = false;
-    if (rebuildAll_) {
-        invalidateAll_ = true;
-        rebuildAll_ = false;
+    else if (coverGrew_)
+        setSunDirection(sunDirection_);
+    if (coverGrew_)
+        FX_INFO("vsm: the sun's shadows cover %.0f x %.0f x %.0f units (top level %.0f)", double(coverMax_[0] - coverMin_[0]),
+                double(coverMax_[1] - coverMin_[1]), double(coverMax_[2] - coverMin_[2]),
+                double(params_.world.x) * double(1u << (kLevels - 1)));
+    chosen_ = sunGranted_ = coverGrew_ = false;
+    const bool drop = !cache || rebuildAll_;
+    rebuildAll_ = false;
+    if (fillStatic_) {
+        SDL_GPUCopyPass* copy = SDL_BeginGPUCopyPass(cmd);
+        const SDL_GPUTextureLocation from = {atlas_, 0, 0, 0, 0, 0}, to = {staticAtlas_, 0, 0, 0, 0, 0};
+        SDL_CopyGPUTextureToTexture(copy, &from, &to, kAtlasTexels, kAtlasTexels, 1, false);
+        SDL_EndGPUCopyPass(copy);
+        fillStatic_ = false;
     }
+    const uint32_t views = kLevels + std::min(uint32_t(lights_->shadowSlots().size()), maxSlots_) * 6;
+    if (uint64_t(posedCount_) * views > 65535ull * 64)
+        invalidateAll_ = true;  // (more than a dispatch holds)
     const bool sunStale = rebuildSun_;
     rebuildSun_ = false;
     // Clipmap windows follow the camera in whole pages, so cached pages keep their world position.
@@ -540,15 +607,16 @@ void VirtualShadowMap::render(SDL_GPUCommandBuffer* cmd, const CameraState& came
     // resolution while upscaling.
     params_.world.z = 2.0f / (camera.p11 * float(displayHeight));
     params_.config[2] = uint32_t(frame) + 2;                 // initial lastUsed (0) counts as old
-    params_.config2[3] = !cache || invalidateAll_ ? 2u : sunStale ? 1u : 0u;
+    params_.config2[3] = drop ? 2u : sunStale ? 1u : 0u;
+    params_.lod.w = invalidateAll_ ? 1.0f : 0.0f;
     params_.local[2] = invalidationCount_;
-    // The uncached reference (and a full rebuild) renders every page at once, unless records
+    // The uncached reference (a full rebuild, a turned sun) renders every page at once, unless records
     // overflowed recently (then pages come in over several frames).
     // New pages within what moved lights left of the time budget (at least 16: a camera turning
     // still gets them, a coarser level shows meanwhile).
     const uint32_t all = allocBudget_ < kAllocBudget ? allocBudget_ : kPhysicalPages;
     const float left = std::max(pageBudget() - spent_, 16.0f);
-    params_.config[3] = cache && !invalidateAll_ && !sunStale ? std::min(allocBudget_, uint32_t(std::min(left, float(kAllocBudget)))) : all;
+    params_.config[3] = !drop && !sunStale ? std::min(allocBudget_, uint32_t(std::min(left, float(kAllocBudget)))) : all;
     // Shadow slots follow the light system (lights come, go and move in the editor).
     const std::vector<uint32_t>& slots = lights_->shadowSlots();
     params_.local[0] = std::min(uint32_t(slots.size()), maxSlots_);
@@ -575,7 +643,7 @@ void VirtualShadowMap::render(SDL_GPUCommandBuffer* cmd, const CameraState& came
     SDL_PushGPUComputeUniformData(cmd, 0, &params_, sizeof(params_));
     FX_GPU_SECTION(cmd, "Shadows");
     SDL_GPUComputePass* cp = pass("vsm clear requests", clear_, {state_}, {});
-    SDL_DispatchGPUCompute(cp, ((E + 31) / 32 + 63) / 64, 1, 1);
+    SDL_DispatchGPUCompute(cp, (std::max((E + 31) / 32, kPhysicalPages) + 63) / 64, 1, 1);
     SDL_EndGPUComputePass(cp);
 
     MarkUniforms mu = {};
@@ -611,15 +679,27 @@ void VirtualShadowMap::render(SDL_GPUCommandBuffer* cmd, const CameraState& came
     }
     if (invalidationCount_) {
         cp = pass("vsm invalidate", invalidate_, {state_}, {invalidations_, pak_->sceneBuffer(), lightBuffer});
-        const uint32_t views = kLevels + params_.local[0] * 6;
         SDL_DispatchGPUCompute(cp, (invalidationCount_ * views + 63) / 64, 1, 1);
         SDL_EndGPUComputePass(cp);
     }
+    if (posedCount_ && !invalidateAll_) {
+        params_.local[2] = posedCount_;
+        SDL_PushGPUComputeUniformData(cmd, 0, &params_, sizeof(params_));
+        cp = pass("vsm invalidate (posed)", invalidate_, {state_}, {posedSpheres_, pak_->sceneBuffer(), lightBuffer});
+        SDL_DispatchGPUCompute(cp, (posedCount_ * views + 63) / 64, 1, 1);
+        SDL_EndGPUComputePass(cp);
+        params_.local[2] = invalidationCount_;
+        SDL_PushGPUComputeUniformData(cmd, 0, &params_, sizeof(params_));
+    }
+    posedCount_ = 0;
     for (SDL_GPUComputePipeline* p : {free_, alloc_}) {
         cp = pass(p == free_ ? "vsm free list" : "vsm allocate", p, {state_}, {});
         SDL_DispatchGPUCompute(cp, p == free_ ? 1 : (E + 63) / 64, 1, 1);  // the free list is one group (a prefix sum)
         SDL_EndGPUComputePass(cp);
     }
+    cp = pass("vsm stale pages", stale_, {state_}, {});
+    SDL_DispatchGPUCompute(cp, 1, 1, 1);
+    SDL_EndGPUComputePass(cp);
     invalidationCount_ = 0;
     invalidateAll_ = false;
     cp = pass("vsm cull args", args_, {state_, argsBuffer_}, {});

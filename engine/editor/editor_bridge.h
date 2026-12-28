@@ -27,7 +27,8 @@
 //   the world transform is kept)
 //   Transforms are local (relative to the parent) for children, world space for roots.
 //   editor.light.set {id, lightType: point|spot|directional, color [rgb], intensity, range, inner, outer, shadows}
-//   (the first directional light is the sun: rotating it moves the sun)
+//   (the first directional light is the sun: rotating it moves the sun. The scene's default sun
+//   gives way to any other)
 //   editor.light.preview {...same}  (while scrubbing: live, the next set is one undo step)
 //   editor.camera.set {id, fov, near, main} (one main camera: setting it clears the others),
 //   editor.camera.preview {...same}
@@ -246,7 +247,8 @@ public:
     // layer and the page), {"type":"test.type","text":"abc"} (typed into the page's focused
     // field), {"type":"test.expect", selectedName (prefix), playing, paused, tool,
     // pong, canUndo, canRedo, settings {key: value}, scripts (none|unbuilt|building|loading|
-    // ready|failed), game {running, entities, bodies}, hud (text it contains; "" for none)}
+    // ready|failed), game {running, entities, bodies}, hud (text it contains; "" for none),
+    // sun [x, y, z] (the way toward it), sunLit}
     // (a mismatch fails the run) and
     // {"type":"test.exit"}.
     bool loadScript(const char* path);
@@ -709,6 +711,7 @@ private:
     std::string scenePath_, editsPath_, backend_;
     std::vector<PrimitivePool>* pools_ = nullptr;
     std::vector<Record> records_;
+    mutable uint32_t nameFrom_ = 0;  // nameOfEntity: after the last one found
     uint8_t testKeys_[512] = {};
     std::unordered_map<flecs::entity_t, uint32_t> indexOf_;
     std::vector<uint32_t> indexOfSlot_;  // GPU instance slot -> entity index

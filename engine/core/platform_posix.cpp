@@ -119,6 +119,8 @@ void setThreadName(std::string_view name)
 #endif
 }
 
+void raiseThreadPriority() {}
+
 void lowerThreadPriority()
 {
 #if defined(__APPLE__)

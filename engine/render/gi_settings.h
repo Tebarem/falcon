@@ -28,6 +28,8 @@ struct GiSettings {
     // and the same probes cost five times what they do over flat ground (9 ms a frame running at
     // one). Off where the frames must come out the same (captures, test scripts).
     float gpuBudgetMs = 0.0f;
+    // No probe updates this frame; what it would have had goes to the next ones.
+    bool hold = false;
     // The BVH's top level rebuilt on a job thread (render/ray_tracing/scene_bvh.h), the probes
     // tracing the last one until it lands. Off where the frames must come out the same.
     bool asyncTopLevel = false;

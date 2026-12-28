@@ -323,16 +323,61 @@ uint64_t apiBodySpawn(void* c, uint32_t shape, const float* position, const floa
     return e;
 }
 
-bool bodyOf(void* c, uint64_t entity, b3BodyId& id)
+// (v53) Pieces of something that broke, many at once.
+void apiPiecesSpawn(void* c, const void* pieces, uint32_t count, uint64_t* entities)
+{
+    Context& x = ctxOf(c);
+    if (!x.physics || !pieces || !count)
+        return;
+    static std::vector<uint64_t> made;
+    made.assign(count, 0);
+    x.physics->spawnPieces(static_cast<const PhysicsWorld::Piece*>(pieces), count, made.data());
+    if (x.tracking)
+        for (const uint64_t e : made)
+            trackCreated(x, e);
+    if (entities)
+        std::copy(made.begin(), made.end(), entities);
+}
+
+uint32_t apiPiecesReserve(void* c, uint32_t count)
+{
+    Context& x = ctxOf(c);
+    if (!x.physics)
+        return 0;
+    std::vector<uint64_t> made;
+    const uint32_t n = x.physics->reservePieces(count, made);
+    for (const uint64_t e : made)
+        trackCreated(x, e);
+    return n;
+}
+
+void apiBlast(void* c, const float* center, float radius, float speed)
+{
+    if (PhysicsWorld* const physics = ctxOf(c).physics; physics && center && radius > 0.0f)
+        physics->blast({center[0], center[1], center[2]}, radius, speed);
+}
+
+int32_t apiMeshFind(void* c, const char* mesh)
+{
+    Context& x = ctxOf(c);
+    return x.pak && mesh ? x.pak->findMesh(mesh) : -1;
+}
+
+// (reads: only how it moves is read. Else whoever asks may change it, and what it does next isn't what it did.)
+bool bodyOf(void* c, uint64_t entity, b3BodyId& id, bool reads = false)
 {
     Context& x = ctxOf(c);
     ecs_world_t* w = worldOf(c);
     if (!ecs_is_alive(w, entity))
         return false;
+    if (x.physics && !reads)
+        x.physics->touched(entity);
     // A spawned body, or a scene entity's PhysicsBody while the game runs; else its Collider's (a
     // static body, through the physics world).
-    if (const auto* rb = static_cast<const RigidBody*>(ecs_get_id(w, entity, x.idRigidBody)))
-        std::memcpy(&id, rb->bodyId, sizeof(id));
+    if (x.physics)
+        x.physics->settle();
+    if (x.physics && ecs_has_id(w, entity, x.idRigidBody))
+        id = x.physics->bodyOfEntity(entity);
     else if (const auto* pb = static_cast<const PhysicsBody*>(ecs_get_id(w, entity, x.idPhysicsBody)))
         std::memcpy(&id, pb->bodyId, sizeof(id));
     else if (x.physics)
@@ -354,6 +399,22 @@ void apiBodyVelocity(void* c, uint64_t entity, float* velocity)
     b3BodyId id;
     const b3Vec3 v = bodyOf(c, entity, id) ? b3Body_GetLinearVelocity(id) : b3Vec3{0, 0, 0};
     velocity[0] = v.x, velocity[1] = v.y, velocity[2] = v.z;
+}
+
+int32_t apiBodyMotion(void* c, uint64_t entity, float* linear, float* angular)
+{
+    const Context& x = ctxOf(c);
+    float3 v = {}, w = {};
+    b3BodyId id;
+    const bool last = x.physics && ecs_is_alive(worldOf(c), entity) && x.physics->lastMotion(entity, v, w);
+    const bool known = last || bodyOf(c, entity, id, true);
+    if (known && !last) {
+        const b3Vec3 bv = b3Body_GetLinearVelocity(id), bw = b3Body_GetAngularVelocity(id);
+        v = {bv.x, bv.y, bv.z}, w = {bw.x, bw.y, bw.z};
+    }
+    linear[0] = v.x, linear[1] = v.y, linear[2] = v.z;
+    angular[0] = w.x, angular[1] = w.y, angular[2] = w.z;
+    return known ? 1 : 0;
 }
 
 int32_t apiWaterSample(void* c, const float* position, FxWaterSample* out)
@@ -1614,6 +1675,21 @@ int32_t apiUiPoll(void* c, char* buffer, int32_t capacity)
     return n;
 }
 
+void apiPhysicsStats(void* c, FxPhysicsStats* out)
+{
+    *out = {};
+    if (const PhysicsWorld* physics = ctxOf(c).physics) {
+        const PhysicsStats s = physics->stats();
+        *out = {s.bodies, s.awake, s.contacts, s.gpuContacts, s.steps, s.stepMs, s.gpuMs, s.mainMs, s.totalMs};
+    }
+}
+
+int32_t apiPhysicsGpu(void* c, int32_t contacts)
+{
+    PhysicsWorld* physics = ctxOf(c).physics;
+    return physics && physics->setGpuContacts(contacts) ? 1 : 0;
+}
+
 void apiPerfStats(void* c, FxPerfStats* out)
 {
     const Context& x = ctxOf(c);
@@ -1668,12 +1744,10 @@ int32_t apiBodyGet(void* c, uint64_t entity, FxBodyState* out)
     if (!out || !bodyOf(c, entity, id))
         return 0;
     const b3Vec3 v = b3Body_GetLinearVelocity(id), w = b3Body_GetAngularVelocity(id);
-    const b3MotionLocks l = b3Body_GetMotionLocks(id);
     const b3BodyType t = b3Body_GetType(id);
     *out = {{v.x, v.y, v.z}, {w.x, w.y, w.z}, b3Body_GetMass(id), b3Body_GetGravityScale(id), b3Body_GetLinearDamping(id),
             b3Body_GetAngularDamping(id), t == b3_dynamicBody ? 2u : t == b3_kinematicBody ? 1u : 0u,
-            uint32_t(l.linearX) | uint32_t(l.linearY) << 1 | uint32_t(l.linearZ) << 2 | uint32_t(l.angularX) << 3 |
-                uint32_t(l.angularY) << 4 | uint32_t(l.angularZ) << 5,
+            ctxOf(c).physics ? ctxOf(c).physics->bodyLocks(id) : 0u,
             b3Body_IsAwake(id) ? 1u : 0u, b3Body_IsBullet(id) ? 1u : 0u};
     return 1;
 }
@@ -1682,6 +1756,9 @@ int32_t apiBodySet(void* c, uint64_t entity, const FxBodyState* in, uint32_t mas
 {
     Context& x = ctxOf(c);
     b3BodyId id;
+    if (in && x.physics && mask && !(mask & ~uint32_t(kFxBodyLinear | kFxBodyAngular)) &&
+        x.physics->throwWaking(entity, mask & kFxBodyLinear ? in->linear : nullptr, mask & kFxBodyAngular ? in->angular : nullptr))
+        return 1;
     if (!in || !bodyOf(c, entity, id))
         return 0;
     if ((mask & kFxBodyType) && x.physics)
@@ -1707,12 +1784,8 @@ int32_t apiBodySet(void* c, uint64_t entity, const FxBodyState* in, uint32_t mas
         b3Body_SetLinearDamping(id, std::max(in->linearDamping, 0.0f));
         b3Body_SetAngularDamping(id, std::max(in->angularDamping, 0.0f));
     }
-    if (mask & kFxBodyLocks) {
-        b3MotionLocks l = {};
-        l.linearX = in->locks & 1, l.linearY = (in->locks >> 1) & 1, l.linearZ = (in->locks >> 2) & 1;
-        l.angularX = (in->locks >> 3) & 1, l.angularY = (in->locks >> 4) & 1, l.angularZ = (in->locks >> 5) & 1;
-        b3Body_SetMotionLocks(id, l);
-    }
+    if ((mask & kFxBodyLocks) && x.physics)
+        x.physics->setBodyLocks(id, in->locks);
     if (mask & kFxBodyBullet)
         b3Body_SetBullet(id, in->bullet != 0);
     if (mask & kFxBodyAwake)
@@ -2389,6 +2462,13 @@ bool ScriptHost::beginLoad(const char* gamePath, bool hotReload)
     native_.uiSend = apiUiSend;
     native_.uiPoll = apiUiPoll;
     native_.perfStats = apiPerfStats;
+    native_.physicsStats = apiPhysicsStats;
+    native_.physicsGpu = apiPhysicsGpu;
+    native_.piecesSpawn = apiPiecesSpawn;
+    native_.piecesReserve = apiPiecesReserve;
+    native_.blast = apiBlast;
+    native_.meshFind = apiMeshFind;
+    native_.bodyMotion = apiBodyMotion;
     native_.hudSet = apiHudSet;
     native_.waterSample = apiWaterSample;
     native_.waterSplash = apiWaterSplash;

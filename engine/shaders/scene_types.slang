@@ -17,6 +17,7 @@ public static const uint kInstanceTerrainShaded = 4;  // shaded with a terrain l
 public static const uint kInstanceNoShadow = 8;  // casts no shadow
 public static const uint kInstanceScatter = 16;  // grown by a scatter layer (thinned first when budgets run out)
 public static const uint kInstanceDynamic = 32;  // moved lately: drawn over the shadow pages' static layer
+public static const uint kInstanceFarMover = 256;  // posed on the GPU, not among the nearest: casts no shadow
 public static const uint kInstanceLayered = 64;  // a layered level mesh: pad1 = its layer record (render/surface_layers.h)
 
 public float3 instanceTint(InstanceGpu inst)

@@ -247,16 +247,19 @@ bool parseEngineArgs(int argc, char** argv, EngineConfig& c)
             c.naiveRenderer = true;
         } else if (!std::strcmp(a, "--no-occlusion")) {
             c.occlusion = false;
-        } else if (!std::strcmp(a, "--no-shadow-cache")) {
-            c.shadowCache = false;
+        } else if (!std::strcmp(a, "--no-shadow-cache") || !std::strcmp(a, "--capture-shadows")) {
+            (a[2] == 'n' ? c.shadowCache : c.captureShadows) = a[2] != 'n';
         } else if (!std::strcmp(a, "--gi-budget")) {
             const char* v = take();
             if (!v) return false;
             c.giBudgetMs = std::max(float(std::atof(v)), 0.0f);
-        } else if (!std::strcmp(a, "--shadow-budget")) {
+        } else if (!std::strcmp(a, "--shadow-budget") || !std::strcmp(a, "--shadow-movers")) {
             const char* v = take();
             if (!v) return false;
-            c.shadowBudgetMs = std::max(float(std::atof(v)), 0.0f);
+            if (!std::strcmp(a, "--shadow-movers"))
+                c.shadowMovers = uint32_t(std::max(std::atoi(v), 0));
+            else
+                c.shadowBudgetMs = std::max(float(std::atof(v)), 0.0f);
         } else if (!std::strcmp(a, "--no-reflections")) {
             c.reflections = false;
         } else if (!std::strcmp(a, "--no-terrain")) {
@@ -410,8 +413,16 @@ bool parseEngineArgs(int argc, char** argv, EngineConfig& c)
                 FX_ERROR("--size takes WxH, e.g. 1920x1080");
                 return false;
             }
-        } else if (!std::strcmp(a, "--profile")) {
+        } else if (!std::strcmp(a, "--profile") || !std::strcmp(a, "--profile-hitch") || !std::strcmp(a, "--profile-frames")) {
             c.profile = true;
+            if (a[9] == '-') {
+                const char* v = take();
+                if (!v) return false;
+                if (a[10] == 'f')
+                    c.profileFrames = v;
+                else
+                    c.profileHitchMs = std::max(float(std::atof(v)), 0.1f);
+            }
         } else if (!std::strcmp(a, "--hidden")) {
             c.hidden = true;
         } else if (!std::strcmp(a, "--no-gi")) {
@@ -446,16 +457,29 @@ bool parseEngineArgs(int argc, char** argv, EngineConfig& c)
             const char* v = take();
             if (!v) return false;
             c.manualExposure = float(std::atof(v));
-        } else if (!std::strcmp(a, "--no-physics")) {
-            c.physics = false;
+        } else if (!std::strcmp(a, "--no-physics") || !std::strcmp(a, "--no-gpu-physics") || !std::strcmp(a, "--no-background-physics") || !std::strcmp(a, "--no-paced-physics") || !std::strcmp(a, "--pose-on-gpu")) {
+            if (a[2] == 'p')
+                c.poseOnGpu = true;
+            else if (a[5] == 'g')
+                c.gpuContacts = -1, c.gpuContactsSet = true;
+            else  // (one branch: MSVC nests only so many)
+                (a[5] == 'b' ? c.backgroundPhysics : a[6] == 'a' ? c.pacedPhysics : c.physics) = false;
         } else if (!std::strcmp(a, "--max-bodies")) {
             const char* v = take();
             if (!v) return false;
             c.maxBodies = uint32_t(std::max(2, std::atoi(v)));
+            c.maxBodiesSet = true;
+        } else if (!std::strcmp(a, "--gpu-physics")) {  // [contacts]: a step with fewer is faster on the CPU
+            c.gpuContacts = 25000;
+            c.gpuContactsSet = true;
+            if (i + 1 < argc && argv[i + 1][0] >= '0' && argv[i + 1][0] <= '9')
+                c.gpuContacts = std::atoi(argv[++i]);
         } else if (!std::strcmp(a, "--physics-drop")) {
             const char* v = take();
             if (!v) return false;
             c.physicsDrop = uint32_t(std::atoi(v));
+            if (const char* layers = std::strchr(v, ','))
+                c.physicsDropLayers = uint32_t(std::max(1, std::atoi(layers + 1)));
         } else if (!std::strcmp(a, "--threads")) {
             const char* v = take();
             if (!v) return false;
@@ -732,7 +756,7 @@ void moveLights(Scene& scene, float t, std::unordered_map<flecs::entity_t, World
     });
 }
 
-void logProfile(uint64_t& lastFrame)
+void logProfile(uint64_t& lastFrame, double hitchMs)
 {
     struct Sum {
         double ms = 0.0;
@@ -760,26 +784,50 @@ void logProfile(uint64_t& lastFrame)
                         it = zones.insert(zones.end(), {z.name, {}});
                     it->second.ms += profiler::ticksToMs(z.end - z.start);
                 }
-        // A hitch (a frame over 25 ms on the CPU or the GPU): what took it, so a stutter doesn't
-        // vanish into the averages (the main thread's zones of 2 ms or more, the GPU's passes of 1).
-        if (f.cpuMs() > 25.0 || f.gpuMs > 25.0) {
+        // A hitch (a frame over 25 ms on the CPU or the GPU, or --profile-hitch): what took it, so a
+        // stutter doesn't vanish into the averages (the main thread's zones of 2 ms or more, the
+        // GPU's passes of 1; less for a lower limit). Waiting for the GPU is for a frame before it.
+        const double part = std::min(1.0, hitchMs / 25.0);
+        if (f.cpuMs() > hitchMs || f.gpuMs > hitchMs) {
             std::string what;
             char buf[160];
             for (const profiler::ThreadZones& t : f.threads)
                 if (t.thread == 0)
                     for (const profiler::Zone& z : t.zones)
-                        if (profiler::ticksToMs(z.end - z.start) >= 2.0) {
+                        if (profiler::ticksToMs(z.end - z.start) >= 2.0 * part) {
                             std::snprintf(buf, sizeof(buf), " | %s%s %.1f", std::string(z.depth, '.').c_str(),
                                           profiler::nameOf(z.name).c_str(), profiler::ticksToMs(z.end - z.start));
                             what += buf;
                         }
+            // And the time between the main thread's zones, by the one before it: what has no name yet.
+            for (const profiler::ThreadZones& t : f.threads)
+                if (t.thread == 0) {
+                    std::vector<const profiler::Zone*> outer;
+                    for (const profiler::Zone& z : t.zones)
+                        if (z.depth == 0)
+                            outer.push_back(&z);
+                    std::sort(outer.begin(), outer.end(), [](const auto* a, const auto* b) { return a->start < b->start; });
+                    uint64_t at = f.start;
+                    for (size_t i = 0; i <= outer.size(); ++i) {
+                        const uint64_t next = i < outer.size() ? outer[i]->start : f.end;
+                        if (next > at && profiler::ticksToMs(next - at) >= 2.0 * part) {
+                            std::snprintf(buf, sizeof(buf), " | after %s %.1f", i ? profiler::nameOf(outer[i - 1]->name).c_str() : "the start",
+                                          profiler::ticksToMs(next - at));
+                            what += buf;
+                        }
+                        if (i < outer.size())
+                            at = std::max(at, outer[i]->end);
+                    }
+                }
             for (const profiler::GpuSpan& s : f.gpu)
-                if (s.endMs - s.startMs >= 1.0) {
+                if (s.endMs - s.startMs >= part) {
                     std::snprintf(buf, sizeof(buf), " | gpu %s %.1f", profiler::nameOf(s.name).c_str(), s.endMs - s.startMs);
                     what += buf;
                 }
-            FX_INFO("profile hitch: frame %llu cpu %.1f ms gpu %.1f ms%s", (unsigned long long)f.index, f.cpuMs(), f.gpuMs,
-                    what.c_str());
+            const profiler::FrameRecord* before = profiler::find(f.index - 1);
+            const profiler::FrameRecord* earlier = profiler::find(f.index - 2);
+            FX_INFO("profile hitch: frame %llu cpu %.1f ms gpu %.1f ms (the two before it %.1f, %.1f)%s", (unsigned long long)f.index,
+                    f.cpuMs(), f.gpuMs, earlier ? earlier->gpuMs : 0.0, before ? before->gpuMs : 0.0, what.c_str());
         }
         for (size_t c = 0; c < categories.size(); ++c)
             categories[c] += f.categoryMs[c];
@@ -939,12 +987,20 @@ struct Process {
     // The frame loop's.
     SDL_GPUTexture* hiddenTarget = nullptr;  // --hidden: the frame's target instead of a swapchain image
     uint32_t hiddenW = 0, hiddenH = 0;
+    std::deque<SDL_GPUFence*> hiddenFrames;  // (--profile: the frames in flight, as a window has them)
     uint64_t lastTicks = 0, frame = 0, startTicks = 0, statsTicks = 0;
     AudioMixerStats audioLogged;  // at the last stats line
     uint64_t physicsNs = 0, scriptNs = 0;  // CPU time in physics / scripts this stats window
+    uint64_t stepsLogged = 0;              // physics steps as of the last one
     std::vector<std::string> droppedFiles;  // a drag from Explorer, until it completes
     uint32_t statsFrames = 0;
     uint64_t worstFrameNs = 0, lastFrameTicks = 0;  // the slowest frame of the stats window
+    struct FrameTime {
+        float ms;
+        uint64_t step;
+        bool stepping;
+    };
+    std::vector<FrameTime> frameTimes;  // (--profile-frames)
     // Editor profiler: its own, shorter window.
     uint64_t editorTicks = 0, editorScriptNs = 0, editorPhysicsNs = 0, editorAnimNs = 0, editorUiNs = 0;
     uint32_t editorFrames = 0;
@@ -1124,6 +1180,7 @@ int runScene(Process& p, const EngineConfig& config, ScenePak& pak, const bool h
     bool& useScripts = p.useScripts;
     SDL_GPUTexture*& hiddenTarget = p.hiddenTarget;
     uint32_t& hiddenW = p.hiddenW;
+    std::deque<SDL_GPUFence*>& hiddenFrames = p.hiddenFrames;
     uint32_t& hiddenH = p.hiddenH;
     uint64_t& lastTicks = p.lastTicks;
     uint64_t& frame = p.frame;
@@ -1131,10 +1188,12 @@ int runScene(Process& p, const EngineConfig& config, ScenePak& pak, const bool h
     uint64_t& statsTicks = p.statsTicks;
     AudioMixerStats& audioLogged = p.audioLogged;
     uint64_t& physicsNs = p.physicsNs;
+    uint64_t& stepsLogged = p.stepsLogged;
     uint64_t& scriptNs = p.scriptNs;
     std::vector<std::string>& droppedFiles = p.droppedFiles;
     uint32_t& statsFrames = p.statsFrames;
     uint64_t& worstFrameNs = p.worstFrameNs;
+    auto& frameTimes = p.frameTimes;
     uint64_t& lastFrameTicks = p.lastFrameTicks;
     uint64_t& editorTicks = p.editorTicks;
     uint64_t& editorScriptNs = p.editorScriptNs;
@@ -1360,8 +1419,14 @@ int runScene(Process& p, const EngineConfig& config, ScenePak& pak, const bool h
             // Before the scene upload: physics reserves the dynamic instance pools.
             PhysicsConfig pc;
             pc.maxBodies = config.maxBodies;
+            pc.maxSpheres = config.maxSpheres;
+            pc.gpuContacts = config.simRecord || config.simReplay ? -1 : config.gpuContacts;  // (their runs are the same bit for bit)
+            pc.gpuNow = config.gpuContactsSet;
+            pc.background = config.backgroundPhysics;
+            pc.paced = config.pacedPhysics;
             if (!physics.init(pak, scene, pc))
                 return 1;
+            physics.setPoseOnGpu(true, config.poseOnGpu);  // (streamInstances takes them)
             physics.setWater(&water);
             // The simulation's tick: the water at the tick's time, OnFixedUpdate; after the step its
             // collision callbacks and (recording, replaying) the tick's hashes.
@@ -1897,11 +1962,18 @@ int runScene(Process& p, const EngineConfig& config, ScenePak& pak, const bool h
             return bones.named(scene.world(), name);
         });
     if (!config.editor)
-        scripts.setNameOf([&](uint64_t entity) -> std::string {
-            for (const auto* list : {&edits.instances, &edits.created})
-                for (const EntityEdit& e : *list)
-                    if (e.entity == entity && !e.name.empty())
+        scripts.setNameOf([&, from = std::array<size_t, 2>{}](uint64_t entity) mutable -> std::string {
+            // (From where the last one was: a script that asks for all, in order, has each at once.)
+            size_t* at = from.data();
+            for (const auto* list : {&edits.instances, &edits.created}) {
+                const size_t n = list->size();
+                for (size_t k = 0; k < n; ++k)
+                    if (const EntityEdit& e = (*list)[(*at + k) % n]; e.entity == entity && !e.name.empty()) {
+                        *at = (*at + k) % n + 1;
                         return e.name;
+                    }
+                ++at;
+            }
             if (const MeshInstance* mi = flecs::entity(scene.world(), entity).try_get<MeshInstance>())
                 if (const char* n = pak.instanceName(mi->gpuSlot))
                     return n;
@@ -2004,6 +2076,9 @@ int runScene(Process& p, const EngineConfig& config, ScenePak& pak, const bool h
         boot::mark("audio started");
     }
     bool gamePlaying = false;        // the editor's Play, as the game last saw it
+    bool countedPlaying = false;     // when its entities were counted last, and how many (the status shown)
+    uint64_t countedTicks = 0;
+    uint32_t gameEntities = 0;
     uint64_t playBodies = 0;         // physics bodies spawned before Play
     // The editor (or launcher) onto the page before the first frame: the page's ready message,
     // when it came already, is answered in that frame, so its panels fill from the start.
@@ -2036,6 +2111,8 @@ int runScene(Process& p, const EngineConfig& config, ScenePak& pak, const bool h
     bool running = true;
     uint64_t shadersSeen = 0;  // the editor's shaders revision this scene took (R4)
     uint32_t streamingIdleFrames = 0;
+    uint64_t captureWaitFrom = 0;
+    uint64_t freshFrom = 0;  // --capture-shadows: when every page was dropped, to be rendered again
     bool fireRequested = false, dropRequested = false, physicsPaused = false;
     std::vector<InstanceUpdate> instanceRows;
     std::vector<float3> simFocus;  // the view's position and the game's characters' (terrain loads around them)
@@ -2135,8 +2212,8 @@ int runScene(Process& p, const EngineConfig& config, ScenePak& pak, const bool h
         settings.seconds = config.fixedTimestep ? float(frame) / 60.0f : float(double(nowTicks - startTicks) * 1e-9);
         settings.frameTimeMs = config.fixedTimestep ? 1000.0f / 60.0f : dt * 1000.0f;
         // (A test script's frames and a thumbnail's light the same whatever their length: their
-        // waits count frames.)
-        settings.gi.frameSeconds = config.fixedTimestep || config.editorScript || usePreview ? 1.0f / 60.0f : dt;
+        // waits count frames. With --gi-budget such a script is a timing run, paced as when somebody plays.)
+        settings.gi.frameSeconds = config.fixedTimestep || (config.editorScript && config.giBudgetMs < 0.0f) || usePreview ? 1.0f / 60.0f : dt;
         // (Nor what a probe costs on this GPU, unless asked for: --gi-budget.)
         settings.gi.gpuBudgetMs = config.giBudgetMs >= 0.0f ? config.giBudgetMs
                                   : config.fixedTimestep || config.editorScript || usePreview ? 0.0f : 2.0f;
@@ -2262,7 +2339,14 @@ int runScene(Process& p, const EngineConfig& config, ScenePak& pak, const bool h
                     }
                 }
             }
-            editor.setGameStatus({useScripts && scripts.active(), scripts.running(), scripts.gameEntities(),
+            // (The game's entities are counted one by one, and a city's rubble is 80,000 of them: a few times a second.
+            // A test script counts every frame, it asks for them right after.)
+            if ((config.editorScript && config.giBudgetMs < 0.0f) || gamePlaying != countedPlaying || nowTicks - countedTicks > 300'000'000ull) {
+                countedPlaying = gamePlaying;
+                countedTicks = nowTicks;
+                gameEntities = scripts.gameEntities();
+            }
+            editor.setGameStatus({useScripts && scripts.active(), scripts.running(), gameEntities,
                                   usePhysics ? physics.stats().bodies : 0});
             editor.setGameHud(scripts.hud(), scripts.hudRevision());
         }
@@ -2357,6 +2441,7 @@ int runScene(Process& p, const EngineConfig& config, ScenePak& pak, const bool h
                         g->setFloat(g->parameterIndex(name.c_str()), float(std::atof(eq + 1)));
             }
         if (hasScene && !naive && !captureFrozen) {  // edit mode: zero-length steps keep characters posed
+            FX_ZONE_CAT("Characters", Animation);
             const uint64_t a0 = SDL_GetTicksNS();
             if (animation.ikActive())
                 scene.propagate();  // (IK places limbs in the world: where scripts moved the characters)
@@ -2387,9 +2472,10 @@ int runScene(Process& p, const EngineConfig& config, ScenePak& pak, const bool h
             editorAnimNs += SDL_GetTicksNS() - a0;
         }
         if (usePhysics) {
+            FX_ZONE_CAT("Physics", Physics);
             const CameraState cs = viewCamera(1.0f);
             if (frame == 0 && config.physicsDrop)
-                physics.dropPile(cs.position + cs.forward * 7.0f + cs.up * 1.5f, config.physicsDrop, 1);
+                physics.dropPile(cs.position + cs.forward * 7.0f + cs.up * 1.5f, config.physicsDrop, 1, config.physicsDropLayers);
             if (dropRequested) {
                 physics.dropPile(cs.position + cs.forward * 6.0f + cs.up * 2.0f, 256, uint32_t(frame));
                 dropRequested = false;
@@ -2443,8 +2529,10 @@ int runScene(Process& p, const EngineConfig& config, ScenePak& pak, const bool h
                 }
             }
         }
-        if (useScripts && !frozen)  // (X1: animation and physics done)
+        if (useScripts && !frozen) {  // (X1: animation and physics done)
+            FX_ZONE_CAT("Late update", Scripts);
             scripts.phase(ScriptHost::LateUpdate, (config.fixedTimestep ? 1.0f / 60.0f : dt) * scripts.timeScale());
+        }
         if (!usePhysics)  // (no ticks: the water's simulation clock follows the frames)
             water.setSimTime(config.fixedTimestep ? double(frame) / 60.0 : double(nowTicks - startTicks) * 1e-9);
         if (p.sim.active() && hasScene) {  // (the frame's transforms checked; a replay played out ends the run)
@@ -2501,7 +2589,17 @@ int runScene(Process& p, const EngineConfig& config, ScenePak& pak, const bool h
             // the GPU replaces the swapchain's frame pacing.
             {
                 FX_ZONE_CAT("Wait for GPU (hidden)", Wait);
-                SDL_WaitForGPUIdle(gpu.get());
+                // Timing a run: frames overlap with the GPU's as a window's do. Else one at a time, so that
+                // what a frame reads back is always the last one's.
+                if (config.profile && !config.fixedTimestep && (!config.editorScript || config.giBudgetMs >= 0.0f)) {
+                    while (hiddenFrames.size() >= std::clamp<size_t>(config.gpu.framesInFlight, 1, 3)) {
+                        SDL_WaitForGPUFences(gpu.get(), true, &hiddenFrames.front(), 1);
+                        SDL_ReleaseGPUFence(gpu.get(), hiddenFrames.front());
+                        hiddenFrames.pop_front();
+                    }
+                } else {
+                    SDL_WaitForGPUIdle(gpu.get());
+                }
             }
             int pw = 0, ph = 0;
             SDL_GetWindowSizeInPixels(window, &pw, &ph);
@@ -2523,7 +2621,11 @@ int runScene(Process& p, const EngineConfig& config, ScenePak& pak, const bool h
             }
             swapchain = hiddenTarget;
         }
-        SDL_GPUCommandBuffer* cmd = SDL_AcquireGPUCommandBuffer(gpu.get());
+        SDL_GPUCommandBuffer* cmd;
+        {
+            FX_ZONE_CAT("Command buffer", Rendering);
+            cmd = SDL_AcquireGPUCommandBuffer(gpu.get());
+        }
         // The main CPU wait in the frame: blocks when frames-in-flight are all queued.
         bool acquired = true;
         if (!config.hidden) {
@@ -2563,7 +2665,10 @@ int runScene(Process& p, const EngineConfig& config, ScenePak& pak, const bool h
                 lights.setMotion(float(frame) / 60.0f * config.movingLights);
             }
             instanceRows.clear();
-            scene.propagate();  // children follow their parents (editor or scripts moved them)
+            {
+                FX_ZONE_CAT("Scene::propagate", Other);
+                scene.propagate();  // children follow their parents (editor or scripts moved them)
+            }
             if (useScripts && scripts.running()) {  // (X1: the frame's transforms final)
                 scripts.phase(ScriptHost::PreRender, config.fixedTimestep ? 1.0f / 60.0f : dt);
                 scene.propagate();  // (what it moved)
@@ -2571,8 +2676,10 @@ int runScene(Process& p, const EngineConfig& config, ScenePak& pak, const bool h
             scene.extractChanged(pak, instanceRows);
             if (useScripts)
                 scripts.extract(instanceRows);  // (rows the game changed: visibility, tint, material)
-            if (useEditor)
+            if (useEditor) {
+                FX_ZONE_CAT("EditorBridge::extract", Editor);
                 editor.extract(instanceRows);
+            }
             if (usePreview) {  // this frame's job: its instances and the camera
                 preview.update(pak, camera, instanceRows, streamingIdleFrames);
                 if (preview.done())
@@ -2580,8 +2687,11 @@ int runScene(Process& p, const EngineConfig& config, ScenePak& pak, const bool h
             }
             if (usePhysics)
                 physics.extract(instanceRows);
-            runtimeMeshes.update(scene, pak, particles, instanceRows);  // (particles' models, spawned meshes)
-            levelMeshes.update(instanceRows);                           // (level meshes made, changed, gone)
+            {
+                FX_ZONE_CAT("Runtime and level meshes", Rendering);
+                runtimeMeshes.update(scene, pak, particles, instanceRows);  // (particles' models, spawned meshes)
+                levelMeshes.update(instanceRows);                           // (level meshes made, changed, gone)
+            }
             const CameraState frameCamera = viewCamera(float(viewport.w) / float(viewport.h));
             // Water: its clock (captures stop it at the capture frame, like the simulation: the frame
             // captured must not depend on how long streaming took), and bodies following their entities.
@@ -2611,7 +2721,7 @@ int runScene(Process& p, const EngineConfig& config, ScenePak& pak, const bool h
                     instanceRows.swap(heldRows);
                     heldRows.clear();
                 }
-                renderer.streamInstances(cmd, instanceRows);
+                renderer.streamInstances(cmd, instanceRows, usePhysics ? &physics.posed() : nullptr, physics.alpha());
                 lights.setTransientLights(particles.lights());  // (particles' Light Renderers)
                 renderer.setPostEffects(useScripts ? scripts.postEffects() : std::vector<PostProcess::EffectRequest>{}, time,
                                         config.fixedTimestep ? 1.0f / 60.0f : dt, frame);
@@ -2663,10 +2773,14 @@ int runScene(Process& p, const EngineConfig& config, ScenePak& pak, const bool h
             SDL_EndGPURenderPass(SDL_BeginGPURenderPass(cmd, &clear, 1, nullptr));
         }
         if (useEditor && sceneShown) {
+            FX_ZONE_CAT("SceneView::draw", Editor);
             sceneView.update(viewport, viewCamera(float(viewport.w) / float(viewport.h)));
             sceneView.draw(cmd, swapchain);
         }
-        ui.draw(cmd, swapchain, width, height);
+        {
+            FX_ZONE_CAT("UiLayer::draw", Editor);
+            ui.draw(cmd, swapchain, width, height);
+        }
 
         // Captures wait until texture streaming has settled, so async read timing cannot change
         // the image (golden-image tests compare captures pixel for pixel).
@@ -2685,9 +2799,18 @@ int runScene(Process& p, const EngineConfig& config, ScenePak& pak, const bool h
                                  (naive || !hasScene || renderer.shadowsSettled() ? 0u : 4u) | (naive || !hasScene || renderer.giSettled() ? 0u : 8u));
         uint32_t gameCaptureWidth = 0;  // (a game's Render.Capture: the scene, no UI)
         const std::string gameCapture = useScripts && hasScene && !naive && sceneColor ? scripts.takeCaptureRequest(gameCaptureWidth) : std::string();
+        // (Waits so long and no longer, but from when the terrain is there: it loads by the clock, and half of it
+        // isn't the same picture twice.)
+        if (!terrainIdle || frame <= config.captureFrame)
+            captureWaitFrom = std::max<uint64_t>(frame, config.captureFrame);
         const bool capture = config.capturePath && frame >= config.captureFrame &&
-                             (config.captureSequence || naive || !hasScene || settled || frame >= config.captureFrame + 600);
-        gpuprof::endFrame(cmd);
+                             (config.captureSequence || naive || !hasScene || (settled && frame >= freshFrom + 30) ||
+                              (config.captureShadows && frame == config.captureFrame) ||
+                              frame >= std::min<uint64_t>(std::max(captureWaitFrom, freshFrom) + 600, config.captureFrame + 6000));
+        {
+            FX_ZONE_CAT("GPU marks", Rendering);
+            gpuprof::endFrame(cmd);
+        }
         // test.capture (editor scripts): the composited frame, page included.
         const std::string uiCapture = useEditor ? editor.takeCaptureRequest()
                                       : config.launcher ? launcher.takeCaptureRequest() : std::string();
@@ -2745,6 +2868,20 @@ int runScene(Process& p, const EngineConfig& config, ScenePak& pak, const bool h
                 renderer.frameSubmitted(nullptr);  // submitted by the capture, without a fence
             if (frame + 1 >= config.captureFrame + config.captureSequence)
                 running = false;
+        } else if (capture && config.captureShadows && !freshFrom) {
+            // The frame as it is (_now), then with its shadows settled (_kept); the last is the reference.
+            std::string path = config.capturePath;
+            const size_t dot = path.rfind('.');
+            path.insert(dot == std::string::npos ? path.size() : dot, frame == config.captureFrame ? "_now" : "_kept");
+            if (!captureTextureToPng(gpu.get(), cmd, sceneColor, viewport.w, viewport.h, path.c_str()))
+                exitCode = 1;
+            if (hasScene && !naive)
+                renderer.frameSubmitted(nullptr);  // submitted by the capture, without a fence
+            if (frame > config.captureFrame) {
+                freshFrom = frame;
+                renderer.rebuildShadows();
+                streamingIdleFrames = 0;
+            }
         } else if (capture) {
             if (!settled && !naive && hasScene)
                 FX_WARN("capture: frame %llu without settling (texture streaming %s, shadows %s, GI %s, terrain %s)",
@@ -2769,6 +2906,10 @@ int runScene(Process& p, const EngineConfig& config, ScenePak& pak, const bool h
                 renderer.frameSubmitted(fence);
             else
                 SDL_ReleaseGPUFence(gpu.get(), fence);
+            if (config.hidden && config.profile && !config.fixedTimestep && (!config.editorScript || config.giBudgetMs >= 0.0f))
+                if (SDL_GPUCommandBuffer* mark = SDL_AcquireGPUCommandBuffer(gpu.get()))
+                    if (SDL_GPUFence* done = SDL_SubmitGPUCommandBufferAndAcquireFence(mark))
+                        hiddenFrames.push_back(done);
         }
         }  // (not a server)
 
@@ -2785,10 +2926,14 @@ int runScene(Process& p, const EngineConfig& config, ScenePak& pak, const bool h
         {
             const uint64_t t = SDL_GetTicksNS();
             worstFrameNs = std::max(worstFrameNs, t - lastFrameTicks);
+            if (config.profileFrames && lastFrameTicks)
+                frameTimes.push_back({float(double(t - lastFrameTicks) * 1e-6), usePhysics ? physics.stepsBegun() : 0,
+                                      usePhysics && physics.stepUnderWay()});
             lastFrameTicks = t;
         }
         FX_FRAME_MARK();
         if (profiler::enabled() && !server) {
+            FX_ZONE_CAT("Profiler counters", Other);
             sampleCounters(renderer, vt, physics, usePhysics, animation, ui, skinning, lights, gpu);
             profiler::endFrame();
         }
@@ -2845,12 +2990,18 @@ int runScene(Process& p, const EngineConfig& config, ScenePak& pak, const bool h
             if (terrain.valid())
                 FX_INFO("terrain: %u of %u tiles loaded", terrain.residentTiles(), terrain.tilesPerSide() * terrain.tilesPerSide());
             if (config.profile)
-                logProfile(profileLogged);
+                logProfile(profileLogged, double(config.profileHitchMs));
             if (usePhysics) {
                 const PhysicsStats p = physics.stats();
-                FX_INFO("physics: %u bodies (%u awake), %u static shapes, step %.2f ms, %.2f ms/frame%s", p.bodies,
-                        p.awake, p.staticShapes, double(p.stepMs), double(physicsNs) * 1e-6 / statsFrames,
+                // (60: real time)
+                const double stepsPerSecond = double(physics.stepIndex() - std::min(stepsLogged, physics.stepIndex())) * 1000.0 / std::max(ms * statsFrames, 1e-3);
+                stepsLogged = physics.stepIndex();
+                FX_INFO("physics: %u bodies (%u awake), %u static shapes, step %.2f ms, %.2f ms/frame, %.0f steps/s%s", p.bodies,
+                        p.awake, p.staticShapes, double(p.stepMs), double(physicsNs) * 1e-6 / statsFrames, stepsPerSecond,
                         physicsPaused ? " | PAUSED" : "");
+                if (p.gpuContacts)
+                    FX_INFO("physics: the last step on the GPU, %u contacts, %.2f ms there, waited %.2f ms", p.gpuContacts,
+                            double(p.gpuMs), double(p.gpuWaitMs));
                 physicsNs = 0;
             }
             if (audio.active()) {
@@ -2865,8 +3016,9 @@ int runScene(Process& p, const EngineConfig& config, ScenePak& pak, const bool h
                         as.meshes, as.instances, as.terrainTiles, (unsigned long long)as.triangles, as.sources, double(as.simulateMs),
                         double(as.syncMs), as.reflecting, double(as.reflectionsMs), as.reflectionRuns);
                 if (const PhysicsAudioStats& ps = audio.physicsStats(); ps.impacts || ps.scrapes || ps.rolls)
-                    FX_INFO("audio: physics sounds: %llu impacts, %llu scrapes, %llu rolls; %u sliding or rolling now",
-                            (unsigned long long)ps.impacts, (unsigned long long)ps.scrapes, (unsigned long long)ps.rolls, ps.loops);
+                    FX_INFO("audio: physics sounds: %llu impacts of %llu hits, %llu scrapes, %llu rolls; %u sliding or rolling now, %u of rubble",
+                            (unsigned long long)ps.impacts, (unsigned long long)ps.hits, (unsigned long long)ps.scrapes,
+                            (unsigned long long)ps.rolls, ps.loops, ps.rubble);
                 if (const WaterAudioStats& ws = audio.waterStats(); ws.splashes || ws.sloshing || ws.underwater > 0.0f)
                     FX_INFO("audio: water: %llu splashes; %u sloshing now%s", (unsigned long long)ws.splashes, ws.sloshing,
                             ws.underwater > 0.0f ? "; under water" : "");
@@ -3031,6 +3183,17 @@ int runScene(Process& p, const EngineConfig& config, ScenePak& pak, const bool h
         if (config.launcher && launcher.testFailed())
             exitCode = 1;
     }
+    if (config.profileFrames && !frameTimes.empty()) {
+        if (std::FILE* f = std::fopen(config.profileFrames, "w")) {
+            std::fputs("ms,step,stepping\n", f);
+            for (const auto& t : frameTimes)
+                std::fprintf(f, "%.3f,%llu,%d\n", double(t.ms), (unsigned long long)t.step, t.stepping ? 1 : 0);
+            std::fclose(f);
+        } else {
+            FX_WARN("--profile-frames: can't write %s", config.profileFrames);
+        }
+        frameTimes.clear();
+    }
 
     if (config.netVerify && p.nextScene.empty()) {  // (--net-verify: the session's checks, before the game ends)
         const int64_t failures = scripts.simControl(4, 0), checks = scripts.simControl(5, 0);
@@ -3162,6 +3325,9 @@ int runSession(const EngineConfig& config)
             projectGame = aot;
         else if (hasJit)
             projectGame = jit;
+        else if (std::filesystem::exists(jit, ec))
+            FX_WARN("scripts: %s was built for another version of the engine: the scene runs without it (the editor builds it again)",
+                    jit.c_str());
     }
     const char* scriptPath = config.scriptPath ? config.scriptPath : projectGame.empty() ? nullptr : projectGame.c_str();
     bool& useScripts = p.useScripts;
@@ -3259,6 +3425,7 @@ int runSession(const EngineConfig& config)
     settings.alphaMask = config.alphaMask;
     settings.shadowCache = config.shadowCache;
     settings.shadowBudgetMs = config.shadowBudgetMs;
+    settings.shadowMovers = config.shadowMovers;
     settings.reflections = config.reflections;
     settings.terrainPixels = config.terrainPixels;
     settings.detailDistance = config.detailDistance;
@@ -3461,6 +3628,8 @@ int runSession(const EngineConfig& config)
         if (gpu.get()) {
             SDL_WaitForGPUIdle(gpu.get());
             gpuprof::shutdown();
+            for (; !p.hiddenFrames.empty(); p.hiddenFrames.pop_front())
+                SDL_ReleaseGPUFence(gpu.get(), p.hiddenFrames.front());
             if (p.hiddenTarget)
                 gpumem::releaseTexture(gpu.get(), p.hiddenTarget);
         }
@@ -3610,6 +3779,10 @@ int runEngine(const EngineConfig& config)
             c.scenePath = scene.c_str();
             c.projectPath = project.dir.c_str();
             c.netProject = networkJson(project.network);
+            if (!c.maxBodiesSet)
+                c.maxBodies = project.maxBodies, c.maxSpheres = project.maxSpheres;
+            if (!c.gpuContactsSet)
+                c.gpuContacts = project.gpuContacts;
             if (!c.lodPixelsSet)
                 c.lodPixels = project.lodPixels;
             if (!c.cullPixelsSet)

@@ -13,7 +13,7 @@
 namespace fx::fpak {
 
 inline constexpr char kMagic[4] = {'F', 'P', 'A', 'K'};
-inline constexpr uint32_t kVersion = 8;
+inline constexpr uint32_t kVersion = 10;  // (also when how meshes are simplified, or Box3D's baked meshes or hulls change)
 inline constexpr uint32_t kSectionAlign = 4096;
 
 // Cluster limits shared with the visibility-buffer encoding (triangle:7 bits).
@@ -210,6 +210,9 @@ enum InstanceFlags : uint32_t {
     // small things moving every frame would rebuild that scene and keep every probe relighting,
     // for light they barely change. A prefab mesh's "traced": false sets it.
     kInstanceUntraced = 1u << 7,
+    // Runtime only, in the GPU's table: posed there and not among the nearest, so it casts no shadow
+    // (render/posed_instances.h, which sets and clears it).
+    kInstanceFarMover = 1u << 8,
 };
 // Bits 16..31 of InstanceGpu::flags: a material the instance draws with instead of its clusters'
 // (the material's index + 1; 0: the clusters'). Set by the editor (a material assigned).

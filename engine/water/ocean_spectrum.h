@@ -33,6 +33,13 @@ struct OceanSpectrum {
         float kx, kz, h0r, h0i, h0mr, h0mi, omega;
     };
     std::vector<Wave> cpuWaves;
+    // Their h(k, t) at one time, for the many samples of a step.
+    struct Phase {
+        float re, im;
+    };
+    std::vector<Phase> phases;
+    float phasesAt = -1.0f;
+    void setTime(float t);
     float maxAmplitude = 0.0f;  // an upper bound of the height (bounds, culling)
     uint64_t revision = 0;      // changes when the spectrum does
 

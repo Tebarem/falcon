@@ -91,8 +91,14 @@ SDL_GPU doesn't have.
   lights by distance from the camera. (New lights had range 10, and range 0 stopped at a
   hundredth instead: lights stopped lighting things still in view.) Local-light shadows keep
   their near plane within 0.1 units however far the light reaches.
+- **The sun** is the scene's first directional light. A scene cooked without one gets a default sun
+  (toward 0.35, 0.9, 0.25), which gives way to any directional light added to the scene later
+  (`LightSystem::gather`, `Scene::defaultSun`). The `lights:` line at start-up says where it is.
 - **Sun shadows:** a directional virtual shadow map, entirely on the GPU and inside the frame.
   - **Clipmap:** 12 levels around the camera, each a scrolling 32×32 window of 128² pages.
+  - **Extent:** the widest level spans twice the scene: the cooked scene's bounds, a terrain's, and whatever is placed
+    since, in a project's scene, by scripts or in the editor (up to 8 km out). It doubles as needed, so texels keep
+    their sizes. Past the depth it covers nothing casts a shadow, and all is lit.
     The coarsest spans twice the scene. The windows follow the camera clamped to the scene's
     light-space footprint, so a camera outside the scene (an editor overview) still gets
     shadows on its far side.
@@ -122,8 +128,17 @@ SDL_GPU doesn't have.
         quad per page, its depth copied texel for texel), and only the moving casters are
         drawn over it. Before, it re-rendered every caster under it, the room around a
         moving part included.
-      - A caster's first move and its settling change the static layer, so those invalidate
-        whole pages (both layers), as do new pages, terrain, scatter and lights.
+      - A caster's first move and its settling change the static layer, so those make whole
+        pages stale (both layers), as do casters that appear or go, terrain and scatter.
+    - **Stale pages** are shown as they were until their turn to be rendered again, and rendered
+      only when all their casters fit. As many a frame as the time budget leaves after new pages
+      (a quarter of it at least), in the atlas's order from where the last frame stopped, so none
+      waits while others go twice. They used to be rendered all at once: where thousands of parts
+      broke in a frame, their casters overflowed the records, the pages that lost some were
+      dropped, and the city lost its shadows in squares, over and over. A turned sun and a moved
+      light still render theirs at once (what they show can't be looked up any more).
+    - The caster list names each instance's clusters by their place in its mesh: a pooled slot
+      (a broken piece) gets another mesh than it was cooked with, and cast no shadow.
       - Cached and fresh pages still agree: the layers are combined by the same depth test.
     - **Triangles drawn:** each (cluster, page) record draws its cluster into one page. The
       expand pass (compute) leaves out triangles outside the page or between its texel
@@ -135,7 +150,8 @@ SDL_GPU doesn't have.
       - Only the large ones are clipped by clip distances. Hardware clipping was most of the
         shadows' cost: about 50k triangles crossing page edges took a millisecond.
     - When a frame's (cluster, page) records overflow (dense foliage under a coarse level),
-      the pages that lost records are dropped. Fewer new pages then start per frame until they
+      the pages that lost records are not rendered: they keep what they showed and stay stale, or,
+      new, are dropped. Fewer pages then start per frame until they
       fit; otherwise the same set would overflow again every frame and never become
       resident.
   - **Eviction:** pages unused for a frame stay valid until an allocation takes them. The free

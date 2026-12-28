@@ -1030,9 +1030,15 @@ flecs::entity_t EditorBridge::entityByKey(const std::string& key) const
 
 std::string EditorBridge::nameOfEntity(flecs::entity_t entity) const
 {
-    for (uint32_t i = 0; i < records_.size(); ++i)
-        if (const flecs::entity e = entityOf(i); e && e.id() == entity)
+    // (From where the last one was: a script that asks for all, in order, has each at once.)
+    const uint32_t n = uint32_t(records_.size());
+    for (uint32_t k = 0; k < n; ++k) {
+        const uint32_t i = (nameFrom_ + k) % n;
+        if (const flecs::entity e = entityOf(i); e && e.id() == entity) {
+            nameFrom_ = i + 1;
             return defaultName(i);
+        }
+    }
     return "";
 }
 
@@ -2440,7 +2446,25 @@ float3 EditorBridge::placementPoint(float fx, float fy, const CameraState& camer
 
 void EditorBridge::markers(std::vector<EntityMarker>& out) const
 {
-    for (uint32_t i = 0; i < records_.size(); ++i) {
+    // Those without a mesh, and of the others those with a component that shows: asked of the world by component. (A
+    // look at every entity for each of them took 5.4 ms a frame in a scene of 21,000.)
+    std::vector<uint32_t> shown;
+    for (uint32_t i = 0; i < records_.size(); ++i)
+        if (records_[i].slot == ~0u)
+            shown.push_back(i);
+    const flecs::world& world = scene_->world();
+    const flecs::id_t kinds[] = {world.id<Light>(),               world.id<CameraComponent>(),   world.id<AudioSource>(),
+                                 world.id<ParticleEffect>(),      world.id<Decal>(),             world.id<ParticleSphereEmitter>(),
+                                 world.id<ParticleBoxEmitter>(),  world.id<ParticleConeEmitter>(), world.id<ParticleRingEmitter>(),
+                                 world.id<LevelSpline>(),         world.id<LevelVolume>()};
+    for (const flecs::id_t kind : kinds)
+        world.each(kind, [&](flecs::entity e) {
+            if (const auto it = indexOf_.find(e.id()); it != indexOf_.end() && records_[it->second].slot != ~0u && records_[it->second].entity == e.id())
+                shown.push_back(it->second);
+        });
+    std::sort(shown.begin(), shown.end());
+    shown.erase(std::unique(shown.begin(), shown.end()), shown.end());
+    for (const uint32_t i : shown) {
         const Record& r = records_[i];
         const flecs::entity e = entityOf(i);
         if (!e || !e.enabled() || hiddenBelow(i))
@@ -7084,6 +7108,14 @@ void EditorBridge::handle(const Json& m, const CameraState& camera)
             if (!actual.starts_with(n->str))
                 why += " selectedName '" + actual + "' != '" + n->str + "'";
         }
+        // "sun": [x, y, z]: the way toward the sun (within 0.01); "sunLit": it gives light (false: none, or hidden).
+        if (float3 want; lights_ && readVec3(m, "sun", &want.x)) {
+            const float3 got = lights_->sunDirection();
+            if (length(got - want) > 0.01f)
+                why += " sun (" + std::to_string(got.x) + ", " + std::to_string(got.y) + ", " + std::to_string(got.z) + ")";
+        }
+        if (const Json* v = m.get("sunLit"); v && lights_ && v->b != (length(lights_->sunColor()) > 0.0f))
+            why += " sunLit";
         if (const Json* v = m.get("pong"); v && uint32_t(v->number) != lastPong_)
             why += " pong " + std::to_string(lastPong_) + " (the page did not answer)";
         if (const Json* v = m.get("pong"); v && ui_->stats().frames <= pingFrames_)

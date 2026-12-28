@@ -86,9 +86,11 @@ public:
 
     // Once a frame: geometry in step with the scene (terrain around `focus`), then the direct
     // simulation for every source from the listener (handed to its thread).
-    void update(float3 focus, const ListenerPose& listener);
+    // busy: a frame with much else to do (a physics step's results): what can wait for the next one does.
+    void update(float3 focus, const ListenerPose& listener, bool busy = false);
 
-    uint32_t addSource();  // 0: no room
+    // (brief: rather none than to wait for one to be made: 2 ms, unless one was made ahead)
+    uint32_t addSource(bool brief = false);  // 0: no room
     void removeSource(uint32_t source);
     // pathing: its paths around obstacles, from the baked data (where there is some).
     void setSource(uint32_t source, float3 position, bool occlusion, bool transmission, bool reflections, bool pathing = false);

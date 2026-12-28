@@ -316,6 +316,15 @@ public static unsafe partial class Scene
             return new Entity(Api.Native->meshSpawn(Api.Ctx, pn, w.rows, material != null ? pm : null, parent.Id));
     }
 
+    /// <summary>(API v53) A mesh of the scene by name, as a number (Piece.Mesh); -1: it has none by that name.</summary>
+    public static int FindMesh(string mesh)
+    {
+        Span<byte> name = stackalloc byte[256];
+        name[Encoding.UTF8.GetBytes(mesh, name[..255])] = 0;
+        fixed (byte* n = name)
+            return Api.Native->meshFind(Api.Ctx, n);
+    }
+
     public static Entity SpawnMesh(string mesh, Vector3 position, string? material = null) =>
         SpawnMesh(mesh, position, Quaternion.Identity, Vector3.One, material);
 }

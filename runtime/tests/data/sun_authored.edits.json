@@ -1,0 +1,3 @@
+{"version":2,"nextUid":2,"instances":[],"created":[
+ {"uid":1,"kind":"light","name":"Sun","world":[0,-0.8,0.6,0, 0,0.6,0.8,30, -1,0,0,0],"hidden":false,
+  "light":{"type":"directional","color":[1,0.8,0.6],"intensity":3,"range":0,"shadows":true}}],"lights":[]}

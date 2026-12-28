@@ -1,0 +1,9 @@
+<Project>
+  <!-- Builds go to the project's Cache (out of the Project panel's way). FalconEngineDir: the
+       engine's bin/scripts/jit/ (the editor passes its own when it builds; this one, the repo's
+       profile build, lets an IDE find Falcon.Engine.dll). -->
+  <PropertyGroup>
+    <BaseIntermediateOutputPath>$(MSBuildThisFileDirectory)../Cache/Scripts/obj/</BaseIntermediateOutputPath>
+    <FalconEngineDir Condition="'$(FalconEngineDir)' == ''">$(MSBuildThisFileDirectory)../../../build/profile/bin/scripts/jit/</FalconEngineDir>
+  </PropertyGroup>
+</Project>

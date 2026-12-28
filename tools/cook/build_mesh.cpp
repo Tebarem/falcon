@@ -9,9 +9,12 @@
 #include <clusterlod.h>
 
 #include <algorithm>
+#include <array>
 #include <cfloat>
 #include <cmath>
 #include <cstdio>
+#include <map>
+#include <numeric>
 #include <vector>
 
 namespace fx::cook {
@@ -19,6 +22,7 @@ namespace fx::cook {
 namespace {
 
 constexpr size_t kLodNodeWidth = 8;
+constexpr float kStuck = 0.85f;  // a group that keeps more of its triangles than this is not simplified further
 
 uint32_t snorm16(float v)
 {
@@ -217,7 +221,7 @@ bool buildPruning(std::vector<SrcVertex>& verts, const std::vector<uint32_t>& in
 // the pieces that survive it, widened. Error, like the simplifier's (how far the surface moved):
 // how far widening moved the survivors' edges, half their width times 2^L - 1, averaged over the
 // group's triangles.
-void prune(void* context, const unsigned int* indices, size_t indexCount, size_t, int depth, unsigned int* lod,
+void prune(void* context, const unsigned int* indices, size_t indexCount, const unsigned char*, size_t, int depth, unsigned int* lod,
            size_t* lodCount, float* error)
 {
     const Pruning& p = *static_cast<const Pruning*>(context);
@@ -241,6 +245,111 @@ void prune(void* context, const unsigned int* indices, size_t indexCount, size_t
     }
     if (*lodCount)
         *error = float(width / double(*lodCount / 3)) * moved;
+    if (*lodCount == 0 && indexCount >= 3) {  // keep the group non-empty (a DAG invariant)
+        std::copy(indices, indices + 3, lod);
+        *lodCount = 3;
+    }
+}
+
+// Leaves out the separate parts of a group, the smallest first, until `target` indices are left. The error: the radius
+// of the largest one that went.
+void dropParts(const std::vector<SrcVertex>& verts, unsigned int* lod, size_t* lodCount, size_t target, float* error)
+{
+    const size_t count = *lodCount;
+    std::map<std::array<float, 3>, uint32_t> at;  // (vertices at one position are connected)
+    std::vector<uint32_t> corner(count), parent;
+    for (size_t i = 0; i < count; ++i) {
+        const SrcVertex& v = verts[lod[i]];
+        corner[i] = at.try_emplace({v.px, v.py, v.pz}, uint32_t(at.size())).first->second;
+    }
+    parent.resize(at.size());
+    std::iota(parent.begin(), parent.end(), 0u);
+    auto find = [&](uint32_t x) {
+        while (parent[x] != x)
+            x = parent[x] = parent[parent[x]];
+        return x;
+    };
+    for (size_t i = 0; i < count; i += 3) {
+        parent[find(corner[i + 1])] = find(corner[i]);
+        parent[find(corner[i + 2])] = find(corner[i]);
+    }
+    struct Part {
+        float lo[3] = {FLT_MAX, FLT_MAX, FLT_MAX}, hi[3] = {-FLT_MAX, -FLT_MAX, -FLT_MAX};
+        size_t indices = 0;
+        float radius = 0.0f;
+        bool gone = false;
+    };
+    std::vector<Part> parts(at.size());
+    for (size_t i = 0; i < count; ++i) {
+        const SrcVertex& v = verts[lod[i]];
+        const float p[3] = {v.px, v.py, v.pz};
+        Part& part = parts[find(corner[i])];
+        ++part.indices;
+        for (int k = 0; k < 3; ++k) {
+            part.lo[k] = std::min(part.lo[k], p[k]);
+            part.hi[k] = std::max(part.hi[k], p[k]);
+        }
+    }
+    std::vector<uint32_t> order;
+    for (uint32_t k = 0; k < parts.size(); ++k)
+        if (Part& p = parts[k]; p.indices) {
+            p.radius = 0.5f * std::hypot(p.hi[0] - p.lo[0], p.hi[1] - p.lo[1], p.hi[2] - p.lo[2]);
+            order.push_back(k);
+        }
+    std::stable_sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) { return parts[a].radius < parts[b].radius; });
+    size_t left = count;
+    for (size_t k = 0; k + 1 < order.size() && left > target; ++k) {  // (the largest stays)
+        Part& p = parts[order[k]];
+        p.gone = true;
+        left -= p.indices;
+        *error = std::max(*error, p.radius);
+    }
+    size_t kept = 0;
+    for (size_t i = 0; i < count; i += 3)
+        if (!parts[find(corner[i])].gone)
+            for (size_t c = 0; c < 3; ++c)
+                lod[kept++] = lod[i + c];
+    *lodCount = kept;
+}
+
+// clusterlod's simplifier override for everything else. The error is how far the surface or what is painted on it
+// moved: texture coordinates count in the metres they cover. What cannot be simplified loses its small separate
+// parts whole, at their size as the error, and is kept as it is otherwise. (clusterlod's own way out merges
+// vertices by place alone: triangles between two pictures of a texture, and surfaces through one another.)
+struct Simplifying {
+    const std::vector<SrcVertex>& verts;
+};
+
+void simplify(void* context, const unsigned int* indices, size_t indexCount, const unsigned char* locks, size_t target, int,
+              unsigned int* lod, size_t* lodCount, float* error)
+{
+    const std::vector<SrcVertex>& verts = static_cast<const Simplifying*>(context)->verts;
+    double surface = 0.0, painted = 0.0;
+    float lo[3] = {FLT_MAX, FLT_MAX, FLT_MAX}, hi[3] = {-FLT_MAX, -FLT_MAX, -FLT_MAX};
+    for (size_t t = 0; t + 2 < indexCount; t += 3) {
+        const SrcVertex &a = verts[indices[t]], &b = verts[indices[t + 1]], &c = verts[indices[t + 2]];
+        const double e[3] = {b.px - a.px, b.py - a.py, b.pz - a.pz}, f[3] = {c.px - a.px, c.py - a.py, c.pz - a.pz};
+        const double n[3] = {e[1] * f[2] - e[2] * f[1], e[2] * f[0] - e[0] * f[2], e[0] * f[1] - e[1] * f[0]};
+        surface += std::sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+        painted += std::fabs(double(b.u - a.u) * double(c.v - a.v) - double(b.v - a.v) * double(c.u - a.u));
+        for (const SrcVertex* v : {&a, &b, &c}) {
+            const float p[3] = {v->px, v->py, v->pz};
+            for (int k = 0; k < 3; ++k) {
+                lo[k] = std::min(lo[k], p[k]);
+                hi[k] = std::max(hi[k], p[k]);
+            }
+        }
+    }
+    // (The simplifier measures in extents of what it is given.)
+    const float extent = std::max({hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2], 1e-9f});
+    const float metres = painted > 1e-12 ? float(std::sqrt(surface / painted)) / extent : 0.0f;
+    const float weights[5] = {0.5f, 0.5f, 0.5f, metres, metres};  // normal, u, v
+    const unsigned int options = meshopt_SimplifySparse | meshopt_SimplifyErrorAbsolute | meshopt_SimplifyErrorClamped |
+                                 meshopt_SimplifyPermissive;
+    *lodCount = meshopt_simplifyWithAttributes(lod, indices, indexCount, &verts[0].px, verts.size(), sizeof(SrcVertex), &verts[0].nx,
+                                               sizeof(SrcVertex), weights, 5, locks, target, FLT_MAX, options, error);
+    if (float(*lodCount) > float(indexCount) * kStuck)
+        dropParts(verts, lod, lodCount, target, error);
     if (*lodCount == 0 && indexCount >= 3) {  // keep the group non-empty (a DAG invariant)
         std::copy(indices, indices + 3, lod);
         *lodCount = 3;
@@ -332,16 +441,20 @@ BuiltMesh buildMesh(const SrcPrimitive& src, bool foliage)
         out.mesh.posScale[a] = scale[a];
     }
 
-    // Cluster LOD DAG. Normals are weighted; UV discontinuities are protected so the
-    // permissive simplifier never collapses across seams.
-    const float attributeWeights[3] = {0.5f, 0.5f, 0.5f};
+    // Cluster LOD DAG. UV discontinuities are protected so the permissive simplifier never
+    // collapses across seams.
     clodConfig config = clodDefaultConfig(fpak::kMaxClusterTriangles);
     config.max_vertices = fpak::kMaxClusterVertices;
+    config.simplify_threshold = kStuck;
+    Simplifying simplifying{quantized};
     if (pruned) {
         config.simplify_override = prune;
         config.simplify_override_context = &pruning;
     } else if (foliage) {
         config.simplify_ratio = 1.0f;  // too few pieces to prune: every cluster is "stuck", full detail only
+    } else {
+        config.simplify_override = simplify;
+        config.simplify_override_context = &simplifying;
     }
     clodMesh mesh = {};
     mesh.indices = indices.data();
@@ -351,8 +464,6 @@ BuiltMesh buildMesh(const SrcPrimitive& src, bool foliage)
     mesh.vertex_positions_stride = sizeof(SrcVertex);
     mesh.vertex_attributes = &quantized[0].nx;
     mesh.vertex_attributes_stride = sizeof(SrcVertex);
-    mesh.attribute_weights = attributeWeights;
-    mesh.attribute_count = 3;
     mesh.attribute_protect_mask = (1u << 3) | (1u << 4);  // u, v
 
     std::vector<clodGroup> groups;

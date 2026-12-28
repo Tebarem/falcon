@@ -64,6 +64,11 @@ void Scene::init()
     // Disabled children too: they move with their parent while deleted, so undo brings them
     // back in place.
     children_ = world_.query_builder<const Parent>().query_flags(EcsQueryMatchDisabled).cached().detect_changes().build();
+    world_.observer<const Parent>()
+        .query_flags(EcsQueryMatchDisabled)
+        .event(flecs::OnSet)
+        .event(flecs::OnRemove)
+        .each([this](const Parent&) { belowKnown_ = false; });
 }
 
 void Scene::extractChanged(const ScenePak& pak, std::vector<InstanceUpdate>& rows)
@@ -123,7 +128,8 @@ void Scene::spawnLights(const ScenePak& pak, uint32_t shadowBudget)
     bool haveSun = false;
     for (const fpak::LightGpu& g : src)
         haveSun |= uint32_t(g.color[3]) == fpak::kLightDirectional;
-    if (!haveSun) {
+    const bool addDefaultSun = !haveSun;
+    if (addDefaultSun) {
         // The default sun: high in the sky, a clear day's warm white. Its entity sits at the
         // scene's center, where its icon is usually in view (a directional light's position
         // does not matter).
@@ -144,6 +150,7 @@ void Scene::spawnLights(const ScenePak& pak, uint32_t shadowBudget)
     }
     const uint32_t count = uint32_t(src.size());
     lights_.assign(count, 0);
+    defaultSun_ = 0;
     std::vector<uint32_t> shadowOrder;
     haveSun = false;
     for (uint32_t i = 0; i < count; ++i) {
@@ -177,6 +184,8 @@ void Scene::spawnLights(const ScenePak& pak, uint32_t shadowBudget)
         if (l.type != 2)
             shadowOrder.push_back(i);
     }
+    if (addDefaultSun)
+        defaultSun_ = lights_.back();
     // Shadow casters within the budget: spots first, then the brightest (as LightSystem always did).
     std::stable_sort(shadowOrder.begin(), shadowOrder.end(), [&](uint32_t a, uint32_t b) {
         const bool sa = uint32_t(src[a].color[3]) == fpak::kLightSpot, sb = uint32_t(src[b].color[3]) == fpak::kLightSpot;
@@ -241,13 +250,18 @@ void Scene::descendantsOf(flecs::entity_t e, std::vector<flecs::entity_t>& out) 
 {
     if (!e)
         return;
-    std::unordered_multimap<flecs::entity_t, flecs::entity_t> below;  // parent -> child
-    children_.each([&](flecs::entity child, const Parent& p) { below.emplace(p.entity, child.id()); });
+    if (!belowKnown_) {
+        below_.clear();
+        children_.each([&](flecs::entity child, const Parent& p) { below_.emplace(p.entity, child.id()); });
+        belowKnown_ = true;
+    }
+    if (!below_.contains(e))
+        return;
     std::unordered_set<flecs::entity_t> seen = {e};  // (a cycle: each once)
     const size_t first = out.size();
     out.push_back(e);
     for (size_t i = first; i < out.size(); ++i)
-        for (auto [it, end] = below.equal_range(out[i]); it != end; ++it)
+        for (auto [it, end] = below_.equal_range(out[i]); it != end; ++it)
             if (seen.insert(it->second).second)
                 out.push_back(it->second);
     out.erase(out.begin() + ptrdiff_t(first));

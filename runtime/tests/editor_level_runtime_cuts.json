@@ -1,13 +1,14 @@
 // Cutting while the game runs: a script (with NetworkedCuts beside it, no session: it cuts here)
 // blows a damage hole in a level wall; the level's geometry hash changes; the cuts cleared and the
-// same one made again gives the same hash. Stop: the wall whole again.
+// same one made again gives the same hash. Stop: the wall whole again. (Cuts are made on job threads:
+// each step waits for a time, not for frames, which may be a thousand a second.)
 [
   {"type": "test.wait", "frames": 20, "ms": 800},
   {"type": "test.newScene", "name": "RuntimeCuts"},
   {"type": "editor.project.openScene", "scene": "Scenes/RuntimeCuts.fpak"},
   {"type": "test.wait", "frames": 60, "ms": 1500},
   {"type": "test.writeFile", "path": "Scripts/Demolisher.cs",
-   "text": "using System.Numerics;\nusing Falcon;\nusing Falcon.Level;\n\nnamespace ScriptTest;\n\n// editor_level_runtime_cuts: a hole blown in the wall while playing, its geometry hash checked.\npublic sealed class Demolisher : Component\n{\n    private int _frame;\n    private ulong _before, _after, _again;\n\n    public override void OnUpdate(float dt)\n    {\n        ++_frame;\n        NetworkedCuts cuts = Entity.GetComponent<NetworkedCuts>()!;\n        CutOp hole = CutOp.Damage(new Vector3(0, 1.5f, 0), 1.2f, 7);\n        if (_frame == 10)\n        {\n            _before = Cuts.GeometryHash();\n            cuts.Cut(hole);\n        }\n        if (_frame == 20)\n        {\n            _after = Cuts.GeometryHash();\n            cuts.Clear();\n        }\n        if (_frame == 30)\n            cuts.Cut(hole);\n        if (_frame == 40)\n            _again = Cuts.GeometryHash();\n        if (_frame >= 40)  // (every frame: the HUD is shown while it is set)\n        {\n            Hud.Show($\"cuts {cuts.Ops.Count} changed {(_after != _before ? \"yes\" : \"no\")} same {(_again == _after ? \"yes\" : \"no\")}\");\n        }\n    }\n}\n"},
+   "text": "using System.Numerics;\nusing Falcon;\nusing Falcon.Level;\n\nnamespace ScriptTest;\n\n// editor_level_runtime_cuts: a hole blown in the wall while playing, its geometry hash checked.\npublic sealed class Demolisher : Component\n{\n    private int _stage;\n    private double _next;\n    private ulong _before, _after, _again;\n\n    public override void OnUpdate(float dt)\n    {\n        if (_next == 0)\n            _next = Time.Total + 0.1;\n        if (Time.Total >= _next)\n        {\n            ++_stage;\n            _next = Time.Total + 0.5;\n        }\n        else if (_stage < 4)\n            return;\n        NetworkedCuts cuts = Entity.GetComponent<NetworkedCuts>()!;\n        CutOp hole = CutOp.Damage(new Vector3(0, 1.5f, 0), 1.2f, 7);\n        if (_stage == 1)\n        {\n            _before = Cuts.GeometryHash();\n            cuts.Cut(hole);\n        }\n        if (_stage == 2)\n        {\n            _after = Cuts.GeometryHash();\n            cuts.Clear();\n        }\n        if (_stage == 3)\n            cuts.Cut(hole);\n        if (_stage == 4 && _again == 0)\n            _again = Cuts.GeometryHash();\n        if (_stage >= 4)  // (every frame: the HUD is shown while it is set)\n        {\n            Hud.Show($\"cuts {cuts.Ops.Count} changed {(_after != _before ? \"yes\" : \"no\")} same {(_again == _after ? \"yes\" : \"no\")}\");\n        }\n    }\n}\n"},
   {"type": "test.wait", "frames": 100000, "build": true},
   {"type": "test.probe", "rects": ["#viewport"]},
   {"type": "test.wait", "frames": 2, "ms": 200},
@@ -21,7 +22,7 @@
   {"type": "test.expect", "entity": {"name": "RtWall", "levelDrawnTriangles": 12}},
 
   {"type": "editor.play"},
-  {"type": "test.wait", "frames": 90, "ms": 1500},
+  {"type": "test.wait", "frames": 90, "ms": 3000},
   {"type": "test.expect", "hud": "cuts 1 changed yes same yes"},
   {"type": "test.expect", "entity": {"name": "RtWall", "levelDrawnTriangles>": 12}},
   {"type": "editor.stop"},

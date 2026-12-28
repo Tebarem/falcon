@@ -3,6 +3,7 @@
 #include "project/libraries.h"
 
 #include "app/process.h"
+#include "assets/fpak_format.h"
 #include "assets/material_asset.h"
 #include "core/json.h"
 #include "core/log.h"
@@ -107,6 +108,11 @@ bool loadProject(const std::string& path, Project& out, std::string& error)
             out.terrainPixels = std::clamp(float(r->getNumber("terrainPixels", out.terrainPixels)), 0.1f, 64.0f);
             out.detailDistance = std::clamp(float(r->getNumber("detailDistance", out.detailDistance)), 0.0f, 1000.0f);
         }
+        if (const Json* v = root.get("physics"); v && v->isObject()) {
+            out.maxBodies = uint32_t(std::clamp(v->getNumber("maxBodies", out.maxBodies), 2.0, 200000.0));
+            out.maxSpheres = int32_t(std::clamp(v->getNumber("maxSpheres", out.maxSpheres), -1.0, 200000.0));
+            out.gpuContacts = int32_t(std::clamp(v->getNumber("gpuContacts", out.gpuContacts), -1.0, 1e9));
+        }
         if (const Json* a = root.get("audio"); a && a->isObject()) {
             static const char* const kBuses[5] = {"sfx", "physics", "ambience", "music", "ui"};
             out.audio.master = std::clamp(float(a->getNumber("master", out.audio.master)), 0.0f, 4.0f);
@@ -205,6 +211,7 @@ bool saveProject(const Project& project, std::string& error)
     w.endArray();
     w.beginObject("rendering").value("lodPixels", double(project.lodPixels)).value("cullPixels", double(project.cullPixels))
         .value("terrainPixels", double(project.terrainPixels)).value("detailDistance", double(project.detailDistance)).endObject();
+    w.beginObject("physics").value("maxBodies", project.maxBodies).value("maxSpheres", project.maxSpheres).value("gpuContacts", project.gpuContacts).endObject();
     const AudioSettings& a = project.audio;
     w.beginObject("audio").value("master", double(a.master)).value("sfx", double(a.buses[0])).value("physics", double(a.buses[1]))
         .value("ambience", double(a.buses[2])).value("music", double(a.buses[3])).value("ui", double(a.buses[4]))
@@ -310,7 +317,7 @@ std::vector<std::pair<std::string, std::string>> displacedMeshes(const std::stri
 // per mesh the scene cooks displaced.
 std::string modelsStamp(const std::string& projectDir, const std::string& relative)
 {
-    std::string stamp;
+    std::string stamp = "cooker\t" + std::to_string(fpak::kVersion) + "\n";  // (cooked by an older one: again)
     for (const std::string& m : projectModels(projectDir))
         stamp += m + "\t" + fileStamp(fs::path(projectDir) / m) + "\n";
     for (const std::string& m : projectMaterials(projectDir)) {
