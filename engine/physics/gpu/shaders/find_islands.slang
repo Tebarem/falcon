@@ -59,7 +59,7 @@ void joinIslands(uint i : SV_DispatchThreadID)
         if (a == b)
             return;
         uint low = min(a, b), high = max(a, b), was;
-        InterlockedCompareExchange(lists[high], high, low, was);
+        EXCHANGE_IF(lists, high, high, low, was);
         if (was == high)
             return;
         a = low;

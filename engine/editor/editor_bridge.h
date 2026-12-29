@@ -265,6 +265,7 @@ public:
     // and Step runs one frame. True when this frame simulates (consumes a step).
     bool simulateFrame();
     bool playing() const { return playing_; }
+    bool waitsForGi() const { return scriptWaitGi_; }  // (a test script does)
     // Level meshes changed by editor code while editing (the level API): an entity's mesh replaced,
     // and a new level mesh entity (selected), each an undo step. False / 0 while playing, or for an
     // entity that isn't the editor's (the caller changes the scene directly then).
@@ -936,6 +937,8 @@ private:
     bool scriptLockstep_ = true;    // while a script runs, the page keeps up with each frame (test.lockstep)
     float testMouse_[2] = {-1.0f, -1.0f};  // where the last test.mouse put the pointer (window coordinates)
     uint64_t scriptWaitUntilNs_ = 0;
+    uint64_t scriptFrameNs_ = 0;  // when the last frame of a wait began
+    uint64_t scriptRetryUntilNs_ = 0;  // a test.expect "within" is being checked again, until then
     uint64_t connectedNs_ = 0;
     uint32_t steps_ = 0;
     bool liveDirty_ = false;  // a drag moved something since the last state message

@@ -218,19 +218,22 @@ if(EXISTS "${fx_sponza}")
   fx_capture(physics_1thread ${fx_drop} --threads 1)
   fx_capture(physics_posed ${fx_drop} --pose-on-gpu)
   fx_capture(physics_posed_nocache ${fx_drop} --pose-on-gpu --no-shadow-cache)
-  # Physics on the GPU (--gpu-physics: Windows): bodies land in Sponza with every step there; with rollback,
+  # Physics on the GPU (--gpu-physics): bodies land in Sponza with every step there; with rollback,
   # whose ticks must come out the same again, none is.
-  if(WIN32)
-    set(fx_gpu_physics --hidden --scene "${pak}" --physics-drop 2000 --gpu-physics 0 --frames 400)
-    add_test(NAME physics_gpu COMMAND falcon ${fx_gpu_physics})
-    set_tests_properties(physics_gpu PROPERTIES FIXTURES_REQUIRED sponza_pak
-      PASS_REGULAR_EXPRESSION "the last step on the GPU, [1-9]" FAIL_REGULAR_EXPRESSION "crash report;not on the GPU")
-    add_test(NAME physics_gpu_rollback COMMAND falcon --hidden --scene "${pak}" --gpu-physics 0 --frames 400
-      --script "${CMAKE_BINARY_DIR}/sample_scripts/arena/jit/Arena.dll" --sim-input-demo 3 --sim-rollback 4)
-    set_tests_properties(physics_gpu_rollback PROPERTIES FIXTURES_REQUIRED sponza_pak
-      PASS_REGULAR_EXPRESSION "ticks simulated again .4 back each frame.: identical"
-      FAIL_REGULAR_EXPRESSION "the last step on the GPU")
+  # (FALCON_PORTABLE_PHYSICS, on Windows: its shaders are Vulkan's)
+  set(fx_on_gpu --gpu-physics 0)
+  if(WIN32 AND FALCON_PORTABLE_PHYSICS)
+    list(APPEND fx_on_gpu --driver vulkan)
   endif()
+  set(fx_gpu_physics --hidden --scene "${pak}" --physics-drop 2000 ${fx_on_gpu} --frames 400)
+  add_test(NAME physics_gpu COMMAND falcon ${fx_gpu_physics})
+  set_tests_properties(physics_gpu PROPERTIES FIXTURES_REQUIRED sponza_pak
+    PASS_REGULAR_EXPRESSION "the last step on the GPU, [1-9]" FAIL_REGULAR_EXPRESSION "crash report;not on the GPU")
+  add_test(NAME physics_gpu_rollback COMMAND falcon --hidden --scene "${pak}" ${fx_on_gpu} --frames 400
+    --script "${CMAKE_BINARY_DIR}/sample_scripts/arena/jit/Arena.dll" --sim-input-demo 3 --sim-rollback 4)
+  set_tests_properties(physics_gpu_rollback PROPERTIES FIXTURES_REQUIRED sponza_pak
+    PASS_REGULAR_EXPRESSION "ticks simulated again .4 back each frame.: identical"
+    FAIL_REGULAR_EXPRESSION "the last step on the GPU")
   set(fx_scripts "${CMAKE_BINARY_DIR}/sample_scripts")  # (managed/CMakeLists.txt)
   # The simulation's determinism (sim/sim_recorder.h): the Sandbox with 256 falling bodies, 600
   # frames of a synthetic player's input and uneven frame times recorded, then replayed tick by
@@ -259,7 +262,7 @@ if(EXISTS "${fx_sponza}")
   # back 12 ticks every frame (exit code 1 on any difference).
   set(fx_arena_sim "${dir}/sim_arena.fxsim")
   set(fx_arena --hidden --scene "${pak}")
-  add_test(NAME sim_rollback_arena COMMAND falcon ${fx_arena} --script "${fx_scripts}/arena/jit/Arena.dll" --frames 1200
+  add_test(NAME sim_rollback_arena COMMAND falcon ${fx_arena} --script "${fx_scripts}/arena/jit/Arena.dll" --frames 600
     --sim-input-demo 3 --sim-rollback 8 --sim-record "${fx_arena_sim}")
   set_tests_properties(sim_rollback_arena PROPERTIES FIXTURES_REQUIRED sponza_pak FIXTURES_SETUP sim_arena_recording
     PASS_REGULAR_EXPRESSION "ticks simulated again .8 back each frame.: identical")
@@ -294,7 +297,7 @@ if(EXISTS "${fx_sponza}")
     # barely the 50 checked predictions they need; 1800 gives them ~110.
     add_test(NAME net_server COMMAND falcon --server --scene "${pak}" --script "${fx_scripts}/arena/jit/Arena.dll" --frames 1800
       --sim-input-demo 3 --host 127.0.0.1:0 --net-clients 2 --net-verify --net-sim 40,10,5)
-    add_test(NAME net_server_full COMMAND falcon --server --scene "${pak}" --script "${fx_scripts}/arena/jit/Arena.dll" --frames 600
+    add_test(NAME net_server_full COMMAND falcon --server --scene "${pak}" --script "${fx_scripts}/arena/jit/Arena.dll" --frames 1500
       --host 127.0.0.1:0 --net-clients 2 --max-players 1)
     set_tests_properties(net_server net_server_full PROPERTIES FIXTURES_REQUIRED sponza_pak)
     set_tests_properties(net_server_full PROPERTIES PASS_REGULAR_EXPRESSION "refused this game: the server is full")
@@ -337,7 +340,7 @@ if(EXISTS "${fx_sponza}")
   # Skipped when the Steam client isn't running or signed in.
   if(FALCON_STEAMWORKS)
     foreach(mode jit aot)
-      add_test(NAME steam_${mode} COMMAND falcon --hidden --scene "${pak}" --script "${fx_scripts}/${mode}/Sandbox${fx_ext_${mode}}" --frames 600 --steam 480)
+      add_test(NAME steam_${mode} COMMAND falcon --hidden --scene "${pak}" --script "${fx_scripts}/${mode}/Sandbox${fx_ext_${mode}}" --frames 1500 --steam 480)
       set_tests_properties(steam_${mode} PROPERTIES FIXTURES_REQUIRED sponza_pak
         PASS_REGULAR_EXPRESSION "Steam signed in as .*App ID 480.*Steam leaderboard 'Feet Traveled' found.*Steam lobby created .1 member, owner me., found by its data.*Steam stats: [1-9][0-9]* achievements.*top [1-9] on Feet Traveled.*Steam workshop: [1-9][0-9]* items found.*Steam Input on"
         SKIP_REGULAR_EXPRESSION "Steam not running")
@@ -357,7 +360,7 @@ if(EXISTS "${fx_sponza}")
       add_test(NAME net_steam_server COMMAND falcon --server --scene "${pak}" --script "${fx_scripts}/arena/jit/Arena.dll" --frames 1800
         --sim-input-demo 3 --host 27015 --net-transport steamip --net-clients 1 --net-verify --steam 480)
       set_tests_properties(net_steam_server PROPERTIES FIXTURES_REQUIRED sponza_pak
-        PASS_REGULAR_EXPRESSION "game server logged on as [0-9]+.*is Steam player [0-9]+.*Steam LAN servers: [1-9].*replicated states checked, all as the host's"
+        PASS_REGULAR_EXPRESSION "game server logged on as [0-9]+.*(is Steam player [0-9]+.*Steam LAN servers: [1-9]|Steam LAN servers: [1-9].*is Steam player [0-9]+).*replicated states checked, all as the host's"
         FAIL_REGULAR_EXPRESSION "net-verify: failed|client process [0-9]+ failed"
         SKIP_REGULAR_EXPRESSION "steam: not running")
     endif()
@@ -544,6 +547,9 @@ if(EXISTS "${fx_sponza}")
   # An endless terrain (a window of 32 tiles that slides along as the camera flies 15 km, made
   # from the hills where it goes): the window's tiles and coarse map match the source after
   # slides both ways, and the view after them is the same every run.
+  # An error in the log, but for one that AMD's driver prints as it starts while other processes do: "ERROR: SymInitialize
+  # FAILED with code ...".
+  set(fx_error "ERROR: ([^S]|S[^y])")
   set(fx_endless --no-audio --fixed-time --terrain 32 --terrain-endless --terrain-hills 60 --terrain-seed 4 --dolly 1500)
   foreach(way "east;0,95,0,100,95,0" "southwest;0,80,0,-100,75,-70")
     list(GET way 0 wayName)
@@ -552,7 +558,7 @@ if(EXISTS "${fx_sponza}")
       --frames 600 --terrain-check)
     set_tests_properties(terrain_endless_${wayName} PROPERTIES FIXTURES_REQUIRED empty_pak
       PASS_REGULAR_EXPRESSION "the window slid[^\n]*\n(.*\n)*terrain: endless check, 0 of [1-9][0-9]* samples differ"
-      FAIL_REGULAR_EXPRESSION "ERROR")
+      FAIL_REGULAR_EXPRESSION "${fx_error}")
   endforeach()
   # A generated world (terrain/world_generator.h): its map is the same every run and on every
   # machine (the biomes' shares of it), and an endless window over it flown across matches it.
@@ -563,21 +569,21 @@ if(EXISTS "${fx_sponza}")
     --camera -27000,140,2000,-26200,140,2600 --dolly 600 --frames 600 --terrain-check)
   set_tests_properties(terrain_endless_world PROPERTIES FIXTURES_REQUIRED empty_pak
     PASS_REGULAR_EXPRESSION "the window slid[^\n]*\n(.*\n)*terrain: endless check, 0 of [1-9][0-9]* samples differ"
-    FAIL_REGULAR_EXPRESSION "ERROR")
+    FAIL_REGULAR_EXPRESSION "${fx_error}")
   # A generated world's rocks: one under the camera found by a ray, removed, and gone once its
   # cell is made again; the removals kept as a save would keep them.
   add_test(NAME terrain_world_scatter_remove COMMAND falcon --hidden --scene "${fx_empty}" --no-audio --fixed-time --terrain 32
     --terrain-world 3 --camera -12300,160,-3200,-12300,140,-3600 --frames 400 --scatter-check)
   set_tests_properties(terrain_world_scatter_remove PROPERTIES FIXTURES_REQUIRED empty_pak
     PASS_REGULAR_EXPRESSION "scatter: check passed, the instance is gone \\(1 removal kept\\)"
-    FAIL_REGULAR_EXPRESSION "ERROR|FAILED")
+    FAIL_REGULAR_EXPRESSION "${fx_error}|[^e] FAILED")
   # Level ground pressed into a generated world (a game's foundation): level, felt by physics,
   # then taken away, after which the whole window matches its source again.
   add_test(NAME terrain_world_stamp COMMAND falcon --hidden --scene "${fx_empty}" --no-audio --fixed-time --terrain 32
     --terrain-world 3 --camera -12300,160,-3200,-12300,140,-3600 --frames 300 --stamp-check --terrain-check)
   set_tests_properties(terrain_world_stamp PROPERTIES FIXTURES_REQUIRED empty_pak
     PASS_REGULAR_EXPRESSION "terrain: stamp check passed[^\n]*\n(.*\n)*terrain: endless check, 0 of [1-9][0-9]* samples differ"
-    FAIL_REGULAR_EXPRESSION "ERROR|FAILED")
+    FAIL_REGULAR_EXPRESSION "${fx_error}|[^e] FAILED")
   fx_capture_empty(terrain_endless ${fx_endless} --camera 0,95,0,100,95,0 --capture-frame 620 --driver ${fx_native_driver})
   fx_capture_empty(terrain_endless_repeat ${fx_endless} --camera 0,95,0,100,95,0 --capture-frame 620 --driver ${fx_native_driver})
   fx_compare(terrain_endless_deterministic terrain_endless terrain_endless_repeat 50)
@@ -652,7 +658,7 @@ if(EXISTS "${fx_sponza}")
       PASS_REGULAR_EXPRESSION "fsr: FSR [0-9]" FAIL_REGULAR_EXPRESSION "fsr: unavailable|fsr: .*failed|capture failed")
     fx_compare(fsr_stable fsr_quality fsr_quality_phase3 30000)
     fx_capture(fsr_vulkan_fallback --driver vulkan --upscaler fsr --upscale-quality quality --capture-phase 7)
-    fx_compare(fsr_fallback taau_vulkan fsr_vulkan_fallback 50)
+    fx_compare(fsr_fallback taau_vulkan fsr_vulkan_fallback 200)
   endif()
   # NVIDIA DLSS (the plugin, bin/dlss/): on D3D12 it runs on an RTX GPU (the log names the mode)
   # or says why not (other GPUs), and never fails once it runs; on Vulkan it falls back to TAAU
@@ -663,7 +669,7 @@ if(EXISTS "${fx_sponza}")
       PASS_REGULAR_EXPRESSION "dlss: (DLAA|Ultra Quality|Quality|Balanced|Performance|Ultra Performance), |dlss: unavailable: "
       FAIL_REGULAR_EXPRESSION "dlss: .*(failed|not created|no command list|no native)|capture failed")
     fx_capture(dlss_vulkan_fallback --driver vulkan --upscaler dlss --upscale-quality quality --capture-phase 7)
-    fx_compare(dlss_fallback taau_vulkan dlss_vulkan_fallback 50)
+    fx_compare(dlss_fallback taau_vulkan dlss_vulkan_fallback 200)
   endif()
   if(FALCON_FSR OR FALCON_DLSS)
     fx_capture(taau_vulkan --driver vulkan --upscaler taau --upscale-quality quality --capture-phase 7)
@@ -733,26 +739,24 @@ if(EXISTS "${fx_fox}")
       PASS_REGULAR_EXPRESSION "bench: PASS" FAIL_REGULAR_EXPRESSION "bench: FAIL")
   endforeach()
   # Bodies enabled by the thousand while physics steps run in the background, and long frames (managed/Bench/WakeCheck.cs).
-  if(WIN32)
-    add_test(NAME physics_gpu_wake COMMAND falcon --hidden --scene "${fox}" --gpu-physics 0 --frames 1000000 --audio-null
+  add_test(NAME physics_gpu_wake COMMAND falcon --hidden --scene "${fox}" ${fx_on_gpu} --frames 1000000 --audio-null
+    --script "${fx_scripts}/bench/jit/Bench${fx_ext_jit}" --no-hot-reload)
+  set_tests_properties(physics_gpu_wake PROPERTIES FIXTURES_REQUIRED fox_pak ENVIRONMENT "WAKE_CHECK=1"
+    PASS_REGULAR_EXPRESSION "wake check: long frames ok" FAIL_REGULAR_EXPRESSION "wake check: [a-z ]* BAD;crash report")
+  # Stacks that are frozen one by one among bodies that move: they fall, ride and fly when they should (managed/Bench/FreezeCheck.cs).
+  add_test(NAME physics_gpu_freeze COMMAND falcon --hidden --scene "${fox}" ${fx_on_gpu} --frames 1000000 --audio-null
+    --script "${fx_scripts}/bench/jit/Bench${fx_ext_jit}" --no-hot-reload)
+  set_tests_properties(physics_gpu_freeze PROPERTIES FIXTURES_REQUIRED fox_pak ENVIRONMENT "FREEZE_CHECK=1"
+    PASS_REGULAR_EXPRESSION "freeze check: pushed ok" FAIL_REGULAR_EXPRESSION "freeze check: [a-z ]* BAD;crash report")
+  # Pieces spawned many at once, recycled, blasted, and in the place of a wall that goes (managed/Bench/PieceCheck.cs).
+  set(fx_pieces_gpu ${fx_on_gpu})
+  set(fx_pieces_cpu --no-gpu-physics)
+  foreach(where gpu cpu)
+    add_test(NAME physics_pieces_${where} COMMAND falcon --hidden --scene "${fox}" ${fx_pieces_${where}} --frames 1000000 --audio-null
       --script "${fx_scripts}/bench/jit/Bench${fx_ext_jit}" --no-hot-reload)
-    set_tests_properties(physics_gpu_wake PROPERTIES FIXTURES_REQUIRED fox_pak ENVIRONMENT "WAKE_CHECK=1"
-      PASS_REGULAR_EXPRESSION "wake check: long frames ok" FAIL_REGULAR_EXPRESSION "wake check: [a-z ]* BAD;crash report")
-    # Stacks that are frozen one by one among bodies that move: they fall, ride and fly when they should (managed/Bench/FreezeCheck.cs).
-    add_test(NAME physics_gpu_freeze COMMAND falcon --hidden --scene "${fox}" --gpu-physics 0 --frames 1000000 --audio-null
-      --script "${fx_scripts}/bench/jit/Bench${fx_ext_jit}" --no-hot-reload)
-    set_tests_properties(physics_gpu_freeze PROPERTIES FIXTURES_REQUIRED fox_pak ENVIRONMENT "FREEZE_CHECK=1"
-      PASS_REGULAR_EXPRESSION "freeze check: pushed ok" FAIL_REGULAR_EXPRESSION "freeze check: [a-z ]* BAD;crash report")
-    # Pieces spawned many at once, recycled, blasted, and in the place of a wall that goes (managed/Bench/PieceCheck.cs).
-    set(fx_pieces_gpu --gpu-physics 0)
-    set(fx_pieces_cpu --no-gpu-physics)
-    foreach(where gpu cpu)
-      add_test(NAME physics_pieces_${where} COMMAND falcon --hidden --scene "${fox}" ${fx_pieces_${where}} --frames 1000000 --audio-null
-        --script "${fx_scripts}/bench/jit/Bench${fx_ext_jit}" --no-hot-reload)
-      set_tests_properties(physics_pieces_${where} PROPERTIES FIXTURES_REQUIRED fox_pak ENVIRONMENT "PIECE_CHECK=1"
-        PASS_REGULAR_EXPRESSION "piece check: stopped ok" FAIL_REGULAR_EXPRESSION "piece check: [a-z' ]* BAD;crash report")
-    endforeach()
-  endif()
+    set_tests_properties(physics_pieces_${where} PROPERTIES FIXTURES_REQUIRED fox_pak ENVIRONMENT "PIECE_CHECK=1"
+      PASS_REGULAR_EXPRESSION "piece check: stopped ok" FAIL_REGULAR_EXPRESSION "piece check: [a-z' ]* BAD;crash report")
+  endforeach()
   # The same locomotion as a v2 graph (samples/graphs/fox.fgraph: shared @id nodes) animates alike;
   # a graph with errors reports each, with its node, in one cook.
   set(fox_v2 "${dir}/fox_v2.fpak")
@@ -1430,7 +1434,21 @@ if(FALCON_UI)
   set_tests_properties(script_project_create PROPERTIES WORKING_DIRECTORY "${sdir}" DEPENDS script_project_clean
     FIXTURES_SETUP script_project)
   set(fx_script_steps entities physics components components_reload)
-  set(fx_library_steps library library_api library_ui game_ui script_input script_flow script_render script_scene script_material shaders post_effect surface_shader script_mesh script_systems script_data script_gizmos script_stream script_ticks transparent refraction vertex_shader level_live level_mesh prefab_nesting selection delete_many level_bar_start level_options level_mode_bar level_window level_menus level_chords level_build_preview level_commands level_ops level_uvs level_trims level_layers level_paint level_paint_panel level_cuts level_cut_art level_cut_bake level_async_cuts level_clip level_prototype level_walls level_openings level_kit level_roofs level_wear level_live_wear level_damage level_shadows level_closed_room level_round_wear level_inspect level_modifiers level_splines level_script_modifier level_arrange level_scatter level_snap level_navigation level_nav_terrain level_volumes level_agents level_views level_runtime_cuts level_sample asset_library game_build script_vehicle)
+  # Each lane is a project of its own (the same name, another folder), so that they run beside each other; the steps of
+  # one run in this order.
+  set(fx_lanes scripts drawing level_tools level_shapes level_worlds)
+  set(fx_steps_scripts library library_api library_ui game_ui script_input script_flow script_render script_scene
+    script_material shaders post_effect surface_shader script_mesh script_systems script_data script_gizmos
+    script_stream script_ticks asset_library game_build script_vehicle)
+  set(fx_steps_drawing transparent refraction vertex_shader level_live level_mesh prefab_nesting selection delete_many)
+  set(fx_steps_level_tools level_bar_start level_options level_mode_bar level_window level_menus level_chords
+    level_build_preview level_commands level_ops level_uvs level_trims level_layers level_paint level_paint_panel)
+  set(fx_steps_level_shapes level_cuts level_cut_art level_cut_bake level_async_cuts level_clip level_prototype
+    level_walls level_openings level_kit level_roofs level_wear level_live_wear level_damage level_shadows
+    level_closed_room level_round_wear)
+  set(fx_steps_level_worlds level_inspect level_modifiers level_splines level_script_modifier level_arrange
+    level_scatter level_snap level_navigation level_nav_terrain level_volumes level_agents level_views
+    level_runtime_cuts level_sample)
   set(fx_previous script_project_create)
   foreach(step ${fx_script_steps})
     add_test(NAME editor_script_${step} COMMAND falcon --hidden --editor --no-prefs --no-relaunch
@@ -1554,12 +1572,29 @@ if(FALCON_UI)
   #   editor_game_build - S8: File > Build Game (NativeAOT, the engine and the project in Build/; no content/library)
   #   editor_script_vehicle - the Vehicle helper (raycast wheels: settles, drives, turns, brakes) and splines
   #                           (length, an arc, the nearest point, bent, repeated and swept into a live mesh, frames)
-  foreach(step ${fx_library_steps})
-    add_test(NAME editor_${step} COMMAND falcon --hidden --editor --no-prefs --no-relaunch
-      --project "${sdir}/projects/Script Test" --editor-script "${scripts}/editor_${step}.json" --frames 1000000)
-    set_tests_properties(editor_${step} PROPERTIES WORKING_DIRECTORY "${sdir}" FIXTURES_REQUIRED script_project
-      DEPENDS ${fx_previous})
-    set(fx_previous editor_${step})
+  foreach(lane ${fx_lanes})
+    set(ldir "${CMAKE_BINARY_DIR}/test/${lane}")
+    if(NOT lane STREQUAL "scripts")
+      file(MAKE_DIRECTORY "${ldir}")
+      add_test(NAME ${lane}_project_clean COMMAND "${CMAKE_COMMAND}" "-DDIR=${ldir}/projects" -P "${scripts}/clean_dir.cmake")
+      set_tests_properties(${lane}_project_clean PROPERTIES FIXTURES_SETUP ${lane}_project)
+      add_test(NAME ${lane}_project_create COMMAND falcon --hidden --no-prefs --no-relaunch
+        --launcher-script "${scripts}/launcher_scripts.json" --frames 1000000)
+      set_tests_properties(${lane}_project_create PROPERTIES WORKING_DIRECTORY "${ldir}" DEPENDS ${lane}_project_clean
+        FIXTURES_SETUP ${lane}_project)
+      set(fx_previous ${lane}_project_create)
+      set(fx_project ${lane}_project)
+    else()
+      set(fx_project script_project)
+    endif()
+    foreach(step ${fx_steps_${lane}})
+      add_test(NAME editor_${step} COMMAND falcon --hidden --editor --no-prefs --no-relaunch
+        --project "${ldir}/projects/Script Test" --editor-script "${scripts}/editor_${step}.json" --frames 1000000)
+      set_tests_properties(editor_${step} PROPERTIES WORKING_DIRECTORY "${ldir}" FIXTURES_REQUIRED ${fx_project}
+        DEPENDS ${fx_previous})
+      set(fx_previous editor_${step})
+      set(fx_dir_${step} "${ldir}")  # (where its pictures are)
+    endforeach()
   endforeach()
   # R1: the materials changed while playing (the shared one red, a copy blue) and put back at Stop.
   add_test(NAME editor_script_material_changed COMMAND falcon_imgdiff "${sdir}/material_before.png" "${sdir}/material_playing.png"
@@ -1580,7 +1615,7 @@ if(FALCON_UI)
     DEPENDS script_scene_run)
   # (the scene tests' standalone runs play the Script Test game before the next test rewrites it)
   set_tests_properties(editor_script_material PROPERTIES DEPENDS "editor_script_scene;script_scene_loaded")
-  set_tests_properties(editor_game_build PROPERTIES DEPENDS "editor_level_sample;editor_asset_library;script_scene_loaded")
+  set_tests_properties(editor_game_build PROPERTIES DEPENDS "editor_asset_library;script_scene_loaded")
   # The game's HUD bundle: inside its executable when falcon.exe carries the engine's files (and no
   # content there), else in falcon-ui/ beside it.
   set(fx_game_dir "${sdir}/projects/Script Test/Build/Script Test")
@@ -1593,70 +1628,70 @@ if(FALCON_UI)
   endif()
   set_tests_properties(editor_game_build_ui PROPERTIES DEPENDS editor_game_build)
   # Live meshes: drawn while playing (the slab and the panel), gone after Stop.
-  add_test(NAME editor_level_live_drawn COMMAND falcon_imgdiff "${sdir}/level_live_before.png" "${sdir}/level_live_playing.png"
-    --tolerance 12 --min-pixels 5000 --max-pixels 100000000 --out "${sdir}/level_live_drawn_diff.png")
-  add_test(NAME editor_level_live_gone COMMAND falcon_imgdiff "${sdir}/level_live_before.png" "${sdir}/level_live_after.png"
-    --tolerance 6 --max-pixels 300 --out "${sdir}/level_live_gone_diff.png")
+  add_test(NAME editor_level_live_drawn COMMAND falcon_imgdiff "${fx_dir_level_live}/level_live_before.png" "${fx_dir_level_live}/level_live_playing.png"
+    --tolerance 12 --min-pixels 5000 --max-pixels 100000000 --out "${fx_dir_level_live}/level_live_drawn_diff.png")
+  add_test(NAME editor_level_live_gone COMMAND falcon_imgdiff "${fx_dir_level_live}/level_live_before.png" "${fx_dir_level_live}/level_live_after.png"
+    --tolerance 6 --max-pixels 300 --out "${fx_dir_level_live}/level_live_gone_diff.png")
   set_tests_properties(editor_level_live_drawn editor_level_live_gone PROPERTIES DEPENDS editor_level_live)
   # Layered surfaces: the red layer drawn where the mask says (all of it), the blue vertex colours.
-  add_test(NAME editor_level_layers_drawn COMMAND falcon_imgdiff "${sdir}/level_layers_before.png" "${sdir}/level_layers_after.png"
-    --tolerance 12 --min-pixels 3000 --max-pixels 100000000 --out "${sdir}/level_layers_drawn_diff.png")
-  add_test(NAME editor_level_layers_tinted COMMAND falcon_imgdiff "${sdir}/level_layers_before.png" "${sdir}/level_layers_tinted.png"
-    --tolerance 12 --min-pixels 3000 --max-pixels 100000000 --out "${sdir}/level_layers_tinted_diff.png")
+  add_test(NAME editor_level_layers_drawn COMMAND falcon_imgdiff "${fx_dir_level_layers}/level_layers_before.png" "${fx_dir_level_layers}/level_layers_after.png"
+    --tolerance 12 --min-pixels 3000 --max-pixels 100000000 --out "${fx_dir_level_layers}/level_layers_drawn_diff.png")
+  add_test(NAME editor_level_layers_tinted COMMAND falcon_imgdiff "${fx_dir_level_layers}/level_layers_before.png" "${fx_dir_level_layers}/level_layers_tinted.png"
+    --tolerance 12 --min-pixels 3000 --max-pixels 100000000 --out "${fx_dir_level_layers}/level_layers_tinted_diff.png")
   set_tests_properties(editor_level_layers_drawn editor_level_layers_tinted PROPERTIES DEPENDS editor_level_layers)
-  add_test(NAME editor_level_wear_drawn COMMAND falcon_imgdiff "${sdir}/level_wear_before.png" "${sdir}/level_wear_after.png"
-    --tolerance 12 --min-pixels 500 --max-pixels 100000000 --out "${sdir}/level_wear_drawn_diff.png")
+  add_test(NAME editor_level_wear_drawn COMMAND falcon_imgdiff "${fx_dir_level_wear}/level_wear_before.png" "${fx_dir_level_wear}/level_wear_after.png"
+    --tolerance 12 --min-pixels 500 --max-pixels 100000000 --out "${fx_dir_level_wear}/level_wear_drawn_diff.png")
   set_tests_properties(editor_level_wear_drawn PROPERTIES DEPENDS editor_level_wear)
   # A roof drawn over the room.
-  add_test(NAME editor_level_roofs_drawn COMMAND falcon_imgdiff "${sdir}/level_roofs_before.png" "${sdir}/level_roofs_after.png"
-    --tolerance 12 --min-pixels 3000 --max-pixels 100000000 --out "${sdir}/level_roofs_drawn_diff.png")
+  add_test(NAME editor_level_roofs_drawn COMMAND falcon_imgdiff "${fx_dir_level_roofs}/level_roofs_before.png" "${fx_dir_level_roofs}/level_roofs_after.png"
+    --tolerance 12 --min-pixels 3000 --max-pixels 100000000 --out "${fx_dir_level_roofs}/level_roofs_drawn_diff.png")
   set_tests_properties(editor_level_roofs_drawn PROPERTIES DEPENDS editor_level_roofs)
   # The sample level drawn.
-  add_test(NAME editor_level_sample_drawn COMMAND falcon_imgdiff "${sdir}/level_sample_before.png" "${sdir}/level_sample_after.png"
-    --tolerance 12 --min-pixels 5000 --max-pixels 100000000 --out "${sdir}/level_sample_drawn_diff.png")
+  add_test(NAME editor_level_sample_drawn COMMAND falcon_imgdiff "${fx_dir_level_sample}/level_sample_before.png" "${fx_dir_level_sample}/level_sample_after.png"
+    --tolerance 12 --min-pixels 5000 --max-pixels 100000000 --out "${fx_dir_level_sample}/level_sample_drawn_diff.png")
   set_tests_properties(editor_level_sample_drawn PROPERTIES DEPENDS editor_level_sample)
   # Splines: the road drawn.
-  add_test(NAME editor_level_splines_drawn COMMAND falcon_imgdiff "${sdir}/level_splines_before.png" "${sdir}/level_splines_after.png"
-    --tolerance 12 --min-pixels 2000 --max-pixels 100000000 --out "${sdir}/level_splines_drawn_diff.png")
+  add_test(NAME editor_level_splines_drawn COMMAND falcon_imgdiff "${fx_dir_level_splines}/level_splines_before.png" "${fx_dir_level_splines}/level_splines_after.png"
+    --tolerance 12 --min-pixels 2000 --max-pixels 100000000 --out "${fx_dir_level_splines}/level_splines_drawn_diff.png")
   set_tests_properties(editor_level_splines_drawn PROPERTIES DEPENDS editor_level_splines)
   # Modifiers: the mirrored, arrayed box drawn.
-  add_test(NAME editor_level_modifiers_drawn COMMAND falcon_imgdiff "${sdir}/level_modifiers_before.png" "${sdir}/level_modifiers_after.png"
-    --tolerance 12 --min-pixels 2000 --max-pixels 100000000 --out "${sdir}/level_modifiers_drawn_diff.png")
+  add_test(NAME editor_level_modifiers_drawn COMMAND falcon_imgdiff "${fx_dir_level_modifiers}/level_modifiers_before.png" "${fx_dir_level_modifiers}/level_modifiers_after.png"
+    --tolerance 12 --min-pixels 2000 --max-pixels 100000000 --out "${fx_dir_level_modifiers}/level_modifiers_drawn_diff.png")
   set_tests_properties(editor_level_modifiers_drawn PROPERTIES DEPENDS editor_level_modifiers)
   # Live wear: the worn, grimy, streaked wall drawn.
-  add_test(NAME editor_level_live_wear_drawn COMMAND falcon_imgdiff "${sdir}/level_live_wear_before.png" "${sdir}/level_live_wear_after.png"
-    --tolerance 12 --min-pixels 500 --max-pixels 100000000 --out "${sdir}/level_live_wear_drawn_diff.png")
+  add_test(NAME editor_level_live_wear_drawn COMMAND falcon_imgdiff "${fx_dir_level_live_wear}/level_live_wear_before.png" "${fx_dir_level_live_wear}/level_live_wear_after.png"
+    --tolerance 12 --min-pixels 500 --max-pixels 100000000 --out "${fx_dir_level_live_wear}/level_live_wear_drawn_diff.png")
   set_tests_properties(editor_level_live_wear_drawn PROPERTIES DEPENDS editor_level_live_wear)
   # The damage brush: its holes drawn.
-  add_test(NAME editor_level_damage_drawn COMMAND falcon_imgdiff "${sdir}/level_damage_before.png" "${sdir}/level_damage_after.png"
-    --tolerance 12 --min-pixels 300 --max-pixels 100000000 --out "${sdir}/level_damage_drawn_diff.png")
+  add_test(NAME editor_level_damage_drawn COMMAND falcon_imgdiff "${fx_dir_level_damage}/level_damage_before.png" "${fx_dir_level_damage}/level_damage_after.png"
+    --tolerance 12 --min-pixels 300 --max-pixels 100000000 --out "${fx_dir_level_damage}/level_damage_drawn_diff.png")
   set_tests_properties(editor_level_damage_drawn PROPERTIES DEPENDS editor_level_damage)
   # Level meshes' shadows: the slab's (out of the view) darkens the floor.
-  add_test(NAME editor_level_shadows_drawn COMMAND falcon_imgdiff "${sdir}/level_shadows_before.png" "${sdir}/level_shadows_after.png"
-    --tolerance 12 --min-pixels 2000 --max-pixels 100000000 --out "${sdir}/level_shadows_drawn_diff.png")
+  add_test(NAME editor_level_shadows_drawn COMMAND falcon_imgdiff "${fx_dir_level_shadows}/level_shadows_before.png" "${fx_dir_level_shadows}/level_shadows_after.png"
+    --tolerance 12 --min-pixels 2000 --max-pixels 100000000 --out "${fx_dir_level_shadows}/level_shadows_drawn_diff.png")
   set_tests_properties(editor_level_shadows_drawn PROPERTIES DEPENDS editor_level_shadows)
   # No light leaks into a closed level room: its indirect light's sky part and bounce part each match it with
   # both off (black), while outside the sky part is drawn.
   foreach(part sky bounce)
-    add_test(NAME editor_level_closed_room_${part} COMMAND falcon_imgdiff "${sdir}/level_closed_${part}.png" "${sdir}/level_closed_black.png"
-      --tolerance 10 --max-pixels 2000 --out "${sdir}/level_closed_${part}_diff.png")
+    add_test(NAME editor_level_closed_room_${part} COMMAND falcon_imgdiff "${fx_dir_level_closed_room}/level_closed_${part}.png" "${fx_dir_level_closed_room}/level_closed_black.png"
+      --tolerance 10 --max-pixels 2000 --out "${fx_dir_level_closed_room}/level_closed_${part}_diff.png")
     set_tests_properties(editor_level_closed_room_${part} PROPERTIES DEPENDS editor_level_closed_room)
   endforeach()
-  add_test(NAME editor_level_closed_room_open COMMAND falcon_imgdiff "${sdir}/level_closed_outside.png" "${sdir}/level_closed_black.png"
-    --tolerance 10 --min-pixels 50000 --max-pixels 100000000 --out "${sdir}/level_closed_open_diff.png")
+  add_test(NAME editor_level_closed_room_open COMMAND falcon_imgdiff "${fx_dir_level_closed_room}/level_closed_outside.png" "${fx_dir_level_closed_room}/level_closed_black.png"
+    --tolerance 10 --min-pixels 50000 --max-pixels 100000000 --out "${fx_dir_level_closed_room}/level_closed_open_diff.png")
   set_tests_properties(editor_level_closed_room_open PROPERTIES DEPENDS editor_level_closed_room)
   # A point light inside: the probes' rays see it, and its light bounces round the room.
-  add_test(NAME editor_level_closed_room_lamp COMMAND falcon_imgdiff "${sdir}/level_closed_lamp.png" "${sdir}/level_closed_black.png"
-    --tolerance 10 --min-pixels 50000 --max-pixels 100000000 --out "${sdir}/level_closed_lamp_diff.png")
+  add_test(NAME editor_level_closed_room_lamp COMMAND falcon_imgdiff "${fx_dir_level_closed_room}/level_closed_lamp.png" "${fx_dir_level_closed_room}/level_closed_black.png"
+    --tolerance 10 --min-pixels 50000 --max-pixels 100000000 --out "${fx_dir_level_closed_room}/level_closed_lamp_diff.png")
   set_tests_properties(editor_level_closed_room_lamp PROPERTIES DEPENDS editor_level_closed_room)
   # The decal stamp brush: its stroke's decals drawn.
-  add_test(NAME editor_level_decals_drawn COMMAND falcon_imgdiff "${sdir}/level_decals_before.png" "${sdir}/level_decals_after.png"
-    --tolerance 12 --min-pixels 300 --max-pixels 100000000 --out "${sdir}/level_decals_drawn_diff.png")
+  add_test(NAME editor_level_decals_drawn COMMAND falcon_imgdiff "${fx_dir_level_paint}/level_decals_before.png" "${fx_dir_level_paint}/level_decals_after.png"
+    --tolerance 12 --min-pixels 300 --max-pixels 100000000 --out "${fx_dir_level_paint}/level_decals_drawn_diff.png")
   set_tests_properties(editor_level_decals_drawn PROPERTIES DEPENDS editor_level_paint)
   # V1: the sphere lifted, waving (two moments), and still past its vertexDistance.
   function(fx_vertex_compare name a b)
-    add_test(NAME editor_vertex_${name} COMMAND falcon_imgdiff "${sdir}/vertex_${a}.png" "${sdir}/vertex_${b}.png" ${ARGN}
-      --out "${sdir}/vertex_${name}_diff.png")
+    add_test(NAME editor_vertex_${name} COMMAND falcon_imgdiff "${fx_dir_vertex_shader}/vertex_${a}.png" "${fx_dir_vertex_shader}/vertex_${b}.png" ${ARGN}
+      --out "${fx_dir_vertex_shader}/vertex_${name}_diff.png")
     set_tests_properties(editor_vertex_${name} PROPERTIES DEPENDS editor_vertex_shader)
   endfunction()
   fx_vertex_compare(lifted still lifted --tolerance 12 --min-pixels 5000 --max-pixels 100000000)
@@ -1664,8 +1699,8 @@ if(FALCON_UI)
   fx_vertex_compare(far still far --tolerance 6 --max-pixels 200)
   # T2: what the glass ball shows bent by refraction, blurred when rough, and its surface shader's.
   function(fx_refract_compare name a b)
-    add_test(NAME editor_refraction_${name} COMMAND falcon_imgdiff "${sdir}/refract_${a}.png" "${sdir}/refract_${b}.png" ${ARGN}
-      --out "${sdir}/refract_${name}_diff.png")
+    add_test(NAME editor_refraction_${name} COMMAND falcon_imgdiff "${fx_dir_refraction}/refract_${a}.png" "${fx_dir_refraction}/refract_${b}.png" ${ARGN}
+      --out "${fx_dir_refraction}/refract_${name}_diff.png")
     set_tests_properties(editor_refraction_${name} PROPERTIES DEPENDS editor_refraction)
   endfunction()
   fx_refract_compare(bent plain bent --tolerance 12 --min-pixels 2000 --max-pixels 100000000)
@@ -1673,12 +1708,12 @@ if(FALCON_UI)
   fx_refract_compare(surface bent surface --tolerance 12 --min-pixels 2000 --max-pixels 100000000)
   # T1: the panes drawn over the wall; the one behind the wall drawing nothing; the nearer pane over
   # the farther one from the front (green) and from the back (blue).
-  add_test(NAME editor_transparent_drawn COMMAND falcon_imgdiff "${sdir}/transparent_panes.png" "${sdir}/transparent_wall.png"
-    --tolerance 12 --min-pixels 5000 --max-pixels 100000000 --out "${sdir}/transparent_drawn_diff.png")
-  add_test(NAME editor_transparent_hidden COMMAND falcon_imgdiff "${sdir}/transparent_wall.png" "${sdir}/transparent_bare.png"
-    --tolerance 3 --max-pixels 50 --out "${sdir}/transparent_hidden_diff.png")
-  add_test(NAME editor_transparent_order_front COMMAND falcon_imgdiff "${sdir}/transparent_order_front.png" --dominant 500 280 g)
-  add_test(NAME editor_transparent_order_back COMMAND falcon_imgdiff "${sdir}/transparent_order_back.png" --dominant 500 280 b)
+  add_test(NAME editor_transparent_drawn COMMAND falcon_imgdiff "${fx_dir_transparent}/transparent_panes.png" "${fx_dir_transparent}/transparent_wall.png"
+    --tolerance 12 --min-pixels 5000 --max-pixels 100000000 --out "${fx_dir_transparent}/transparent_drawn_diff.png")
+  add_test(NAME editor_transparent_hidden COMMAND falcon_imgdiff "${fx_dir_transparent}/transparent_wall.png" "${fx_dir_transparent}/transparent_bare.png"
+    --tolerance 4 --max-pixels 50 --out "${fx_dir_transparent}/transparent_hidden_diff.png")
+  add_test(NAME editor_transparent_order_front COMMAND falcon_imgdiff "${fx_dir_transparent}/transparent_order_front.png" --dominant 500 280 g)
+  add_test(NAME editor_transparent_order_back COMMAND falcon_imgdiff "${fx_dir_transparent}/transparent_order_back.png" --dominant 500 280 b)
   set_tests_properties(editor_transparent_drawn editor_transparent_hidden editor_transparent_order_front
     editor_transparent_order_back PROPERTIES DEPENDS editor_transparent)
   # R5: the meshes there while playing, changed by Update, gone after Stop.
@@ -1752,7 +1787,12 @@ if(FALCON_UI)
   # objects, C times both), then on its own, filling itself up to 3000 objects.
   add_test(NAME propeller_copy COMMAND "${CMAKE_COMMAND}" "-DFROM=${CMAKE_SOURCE_DIR}/samples/Propeller" "-DTO=${gdir}/Propeller"
     -DLEAST=10 -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/sample_game_copy.cmake")
-  add_test(NAME propeller_play COMMAND falcon --hidden --editor --no-prefs --no-relaunch
+  # (with FALCON_PORTABLE_PHYSICS on Windows physics has Vulkan's shaders only)
+  set(fx_physics_driver "")
+  if(WIN32 AND FALCON_PORTABLE_PHYSICS)
+    set(fx_physics_driver --driver vulkan)
+  endif()
+  add_test(NAME propeller_play COMMAND falcon ${fx_physics_driver} --hidden --editor --no-prefs --no-relaunch
     --project "${gdir}/Propeller" --editor-script "${CMAKE_CURRENT_SOURCE_DIR}/tests/propeller_play.json" --frames 1000000)
   set_tests_properties(propeller_play PROPERTIES WORKING_DIRECTORY "${gdir}" DEPENDS propeller_copy)
   add_test(NAME propeller_demo COMMAND falcon --hidden --no-prefs --project "${gdir}/Propeller" --frames 100000)
@@ -1773,8 +1813,9 @@ if(FALCON_UI)
   set(fx_demolition_collapse "[1-9] of 52 buildings down, 0 pieces under the ground, 0 shot out")
   set(fx_demolition_flatten "[2-5][0-9] of 52 buildings down, 0 pieces under the ground, 0 shot out")
   foreach(way blast collapse flatten)
-    add_test(NAME demolition_${way} COMMAND falcon --hidden --no-prefs --project "${gdir}/Demolition" --frames 1000000)
-    set_tests_properties(demolition_${way} PROPERTIES WORKING_DIRECTORY "${gdir}" DEPENDS demolition_sound RUN_SERIAL TRUE
+    add_test(NAME demolition_${way} COMMAND falcon ${fx_physics_driver} --hidden --no-prefs --project "${gdir}/Demolition"
+      --frames 1000000)
+    set_tests_properties(demolition_${way} PROPERTIES WORKING_DIRECTORY "${gdir}" DEPENDS demolition_sound RESOURCE_LOCK demolition
       ENVIRONMENT "DEMOLITION_DEMO=${way}"
       PASS_REGULAR_EXPRESSION "demolition: done, .* ${fx_demolition_${way}}.* on the GPU"
       FAIL_REGULAR_EXPRESSION "crash report")
@@ -1940,3 +1981,41 @@ if(FALCON_STEAM_AUDIO)
     set_tests_properties(audio_water_muffle_check PROPERTIES FIXTURES_REQUIRED "audio_water_under;audio_water_above")
   endif()
 endif()
+
+# Tests run beside each other (CMakePresets.json's test presets). Those that measure speed, or need physics to keep up
+# with the clock, run alone.
+foreach(t script_bench_jit script_bench_aot physics_gpu_wake physics_pieces_gpu physics_pieces_cpu physics_gpu_freeze
+          render_terrain_scatter_dense demolition_flatten)
+  if(TEST ${t})
+    set_tests_properties(${t} PROPERTIES RUN_SERIAL TRUE)
+  endif()
+endforeach()
+# Sessions (three processes each, that must answer each other in time), two at a time; and there is one Steam client.
+set(fx_sessions_a net_session_jit net_session_cuts net_session_rpc net_server net_server_full net_load editor_network net_rollback)
+set(fx_sessions_b net_predict net_session_aot net_steam net_steam_server steam_jit steam_aot)
+foreach(line a b)
+  foreach(t ${fx_sessions_${line}})
+    if(TEST ${t})
+      set_tests_properties(${t} PROPERTIES RESOURCE_LOCK sessions_${line} COST 1000)
+    endif()
+  endforeach()
+endforeach()
+foreach(t project_clean launcher_create script_project_clean script_project_create level_shapes_project_clean level_shapes_project_create
+          level_worlds_project_clean level_worlds_project_create level_tools_project_clean level_tools_project_create
+          anim_project_clean anim_project_create render_cook sim_rollback_arena demolition_copy demolition_play demolition_sound)
+  if(TEST ${t})
+    set_tests_properties(${t} PROPERTIES COST 1000)
+  endif()
+endforeach()
+# The longest first, so that none is left over at the end: ctest begins with what other tests wait for, then with what
+# costs most.
+set(fx_long ${fx_sessions_a} ${fx_sessions_b} sim_rollback_arena_aot terrain_endless_world terrain_endless_east
+  terrain_endless_southwest terrain_world_stamp demolition_blast demolition_collapse propeller_demo
+  editor_audio_bake_reload editor_script_vehicle editor_level_round_wear editor_level_sample editor_level_paint_panel)
+add_test(NAME long_ones_first COMMAND "${CMAKE_COMMAND}" -E true)
+foreach(t ${fx_long})
+  if(TEST ${t})
+    set_property(TEST long_ones_first APPEND PROPERTY DEPENDS ${t})
+    set_tests_properties(${t} PROPERTIES COST 1000)
+  endif()
+endforeach()

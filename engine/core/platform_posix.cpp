@@ -157,6 +157,8 @@ ProcessMemory processMemory()
     return m;
 }
 
+void waitForDisplayFrame() {}
+
 double msSinceProcessStart()
 {
 #if defined(__APPLE__)

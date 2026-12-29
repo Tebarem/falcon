@@ -83,7 +83,7 @@ void rememberPair(uint slot, uint a, uint b)
     for (uint tries = 0; tries <= params.pairMask; ++tries)
     {
         uint was;
-        InterlockedCompareExchange(pairTable[at], 0, slot + 1, was);
+        EXCHANGE_IF(pairTable, at, 0, slot + 1, was);
         if (was == 0)
         {
             uint key = params.pairMask + 1 + 2 * at;

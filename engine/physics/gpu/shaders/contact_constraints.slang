@@ -34,7 +34,7 @@ Contacts unpackContacts(Constraint c, float invMass)
 void anchorsOf(Constraint c, Contacts u, uint i, out float3 rA, out float3 rB)
 {
     float3 even, odd;
-    unpackPair(c.anchors[i >> 1], even, odd);
+    unpackPair(c.anchors(i >> 1), even, odd);
     float3 anchor = (i & 1) != 0 ? odd : even;
     rA = anchor + u.offsetA;
     rB = anchor + u.offsetB;

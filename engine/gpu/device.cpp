@@ -2,6 +2,9 @@
 
 #include "core/boot.h"
 #include "core/log.h"
+#if defined(BOX3D_GPU)
+#include "physics/gpu/gpu_device.h"
+#endif
 
 #include <SDL3/SDL.h>
 #include <vulkan/vulkan_core.h>  // SDL's bundled Khronos headers; only for SDL_GPUVulkanOptions
@@ -28,6 +31,7 @@ ShaderCode codeFor(const ShaderBlob& blob, SDL_GPUShaderFormat format)
     switch (format) {
     case SDL_GPU_SHADERFORMAT_DXIL: return {blob.dxil, blob.dxilSize, blob.dxilEntry};
     case SDL_GPU_SHADERFORMAT_MSL: return {blob.msl, blob.mslSize, blob.mslEntry};
+    case SDL_GPU_SHADERFORMAT_WGSL: return {blob.wgsl, blob.wgslSize, blob.dxilEntry};
     default: return {blob.spirv, blob.spirvSize, "main"};
     }
 }
@@ -73,9 +77,22 @@ void makeWarmDevice()
     IDXGIAdapter1* adapter = nullptr;
     if (createDevice && createFactory && SUCCEEDED(createFactory(__uuidof(IDXGIFactory6), reinterpret_cast<void**>(&factory))) &&
         SUCCEEDED(factory->EnumAdapterByGpuPreference(0, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, __uuidof(IDXGIAdapter1),
-                                                      reinterpret_cast<void**>(&adapter))) &&
-        SUCCEEDED(createDevice(adapter, D3D_FEATURE_LEVEL_11_0, __uuidof(ID3D12Device), reinterpret_cast<void**>(&warm.device))))
-        boot::mark("gpu warm device (worker)");
+                                                      reinterpret_cast<void**>(&adapter)))) {
+        const auto make = [&] {
+            return createDevice(adapter, D3D_FEATURE_LEVEL_11_0, __uuidof(ID3D12Device), reinterpret_cast<void**>(&warm.device));
+        };
+        // With a dozen processes on the GPU (tests beside each other) AMD's driver has no more devices for a moment.
+        // SDL would go on with Vulkan, which then has none either.
+        HRESULT made = make();
+        for (int again = 0; again < 60 && FAILED(made) && made != DXGI_ERROR_UNSUPPORTED && made != E_INVALIDARG && made != E_NOINTERFACE; ++again) {
+            if (again == 0)
+                FX_WARN("gpu: no Direct3D 12 device just now (0x%08lx), trying again", static_cast<unsigned long>(made));
+            Sleep(250);
+            made = make();
+        }
+        if (SUCCEEDED(made))
+            boot::mark("gpu warm device (worker)");
+    }
     if (adapter)
         adapter->Release();
     if (factory)
@@ -115,7 +132,7 @@ void GpuDevice::holdDevice(const GpuConfig& config)
 void GpuDevice::beginCreate(const GpuConfig& config)
 {
     config_ = config;
-    creator_ = std::thread([this] {
+    const auto create = [this] {
         // Vulkan: shaders are SPIR-V 1.5 (needs a 1.2 instance), and the visibility buffer
         // reads SV_PrimitiveID in the fragment stage, which Vulkan gates behind geometryShader.
         // Ignored by the D3D12 backend.
@@ -130,6 +147,12 @@ void GpuDevice::beginCreate(const GpuConfig& config)
         SDL_SetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_SHADERS_SPIRV_BOOLEAN, true);
         SDL_SetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_SHADERS_DXIL_BOOLEAN, true);
         SDL_SetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_SHADERS_MSL_BOOLEAN, true);
+#if defined(__EMSCRIPTEN__)
+        SDL_SetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_SHADERS_WGSL_BOOLEAN, true);
+        SDL_SetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_FEATURE_CLIP_DISTANCE_BOOLEAN, true);  // (vsm_raster)
+        // Uploads go through a copy in memory whatever their size: mapping a buffer waits for the browser.
+        SDL_SetNumberProperty(props, "SDL.internal.gpu.device.create.webgpu.pseudomapsizethreshold", 1 << 30);
+#endif
         SDL_SetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_DEBUGMODE_BOOLEAN, config_.debug);
         SDL_SetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_PREFERLOWPOWER_BOOLEAN, false);
         if (config_.driver)
@@ -142,8 +165,16 @@ void GpuDevice::beginCreate(const GpuConfig& config)
             FX_ERROR("SDL_CreateGPUDevice failed: %s", SDL_GetError());
         else
             boot::mark("gpu device created (worker)");
+#if defined(BOX3D_GPU)
+        gpuUseDeviceOf(device_);  // (the physics' compute, where it has no device of its own)
+#endif
         created_.store(true, std::memory_order_release);
-    });
+    };
+#if defined(__EMSCRIPTEN__)
+    create();  // (WebGPU's objects belong to the thread that made them)
+#else
+    creator_ = std::thread(create);
+#endif
 }
 
 bool GpuDevice::waitForDevice()
@@ -153,18 +184,31 @@ bool GpuDevice::waitForDevice()
     return device_ != nullptr;
 }
 
-bool GpuDevice::attachWindow(SDL_Window* window)
+bool GpuDevice::attachWindow(SDL_Window* window, [[maybe_unused]] bool again)
 {
     if (!waitForDevice())
         return false;
+    bool claimed = SDL_ClaimWindowForGPUDevice(device_, window);
+#if defined(_WIN32) && !defined(FALCON_PORTABLE_PHYSICS)  // (else the physics may have it already)
+    for (int i = 0; i < 20 && !claimed && again; ++i) {
+        FX_WARN("gpu: no window for the device just now (%s), trying another", SDL_GetError());
+        shutdown();
+        SDL_Delay(500);
+        beginCreate(config_);
+        if (!waitForDevice())
+            return false;
+        claimed = SDL_ClaimWindowForGPUDevice(device_, window);
+    }
+#endif
     driverName_ = SDL_GetGPUDeviceDriver(device_);
     const SDL_GPUShaderFormat formats = SDL_GetGPUShaderFormats(device_);
     format_ = (formats & SDL_GPU_SHADERFORMAT_DXIL)  ? SDL_GPU_SHADERFORMAT_DXIL
               : (formats & SDL_GPU_SHADERFORMAT_MSL) ? SDL_GPU_SHADERFORMAT_MSL
-                                                     : SDL_GPU_SHADERFORMAT_SPIRV;
+              : (formats & SDL_GPU_SHADERFORMAT_WGSL) ? SDL_GPU_SHADERFORMAT_WGSL
+                                                      : SDL_GPU_SHADERFORMAT_SPIRV;
     const GpuConfig& config = config_;
 
-    if (!SDL_ClaimWindowForGPUDevice(device_, window)) {
+    if (!claimed) {
         FX_ERROR("SDL_ClaimWindowForGPUDevice failed: %s", SDL_GetError());
         return false;
     }
@@ -175,7 +219,8 @@ bool GpuDevice::attachWindow(SDL_Window* window)
     SDL_SetGPUAllowedFramesInFlight(device_, SDL_clamp(config.framesInFlight, 1u, 3u));
 
     FX_INFO("gpu: driver=%s shaders=%s present=%s frames-in-flight=%u", driverName_,
-            format_ == SDL_GPU_SHADERFORMAT_DXIL ? "dxil" : format_ == SDL_GPU_SHADERFORMAT_MSL ? "msl" : "spirv", presentModeName(mode),
+            format_ == SDL_GPU_SHADERFORMAT_DXIL ? "dxil" : format_ == SDL_GPU_SHADERFORMAT_MSL ? "msl"
+                                                        : format_ == SDL_GPU_SHADERFORMAT_WGSL ? "wgsl" : "spirv", presentModeName(mode),
             SDL_clamp(config.framesInFlight, 1u, 3u));
     FX_INFO("gpu caps: r32uint-rt=%d r32uint-rw=%d rg32uint-rt=%d bc7=%d bc5=%d d32=%d mailbox=%d",
             caps_.r32uintColorTarget, caps_.r32uintStorageRW, caps_.rg32uintColorTarget, caps_.bc7, caps_.bc5,
@@ -218,6 +263,9 @@ void GpuDevice::shutdown()
     SDL_WaitForGPUIdle(device_);
     if (window_)
         SDL_ReleaseWindowFromGPUDevice(device_, window_);
+#if defined(BOX3D_GPU)
+    gpuUseDeviceOf(nullptr);
+#endif
     SDL_DestroyGPUDevice(device_);
     device_ = nullptr;
     window_ = nullptr;

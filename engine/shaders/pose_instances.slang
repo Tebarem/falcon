@@ -3,6 +3,8 @@
 //   cs_pose   one thread per instance; also the sphere round its mesh where it was and is, for the shadow
 //             pages under it (vsm_pages.slang cs_invalidate: negative, a caster that moved before; 0: it stood
 //             still, or casts no shadow: only the nearest do, kInstanceFarMover the others)
+//   cs_advance  a step further: where each was going is where it comes from, and physics' own buffer says where to
+//   cs_patch    those that buffer isn't enough for, each a whole new item
 
 import scene_types;
 
@@ -14,7 +16,7 @@ struct PosedInstance  // (mirrors render/posed_instances.h)
     uint2 fromTurn, toTurn;  // x y z w in 16 bits each
     float3 scale;
     uint casts;  // one of the nearest: it casts a shadow
-    uint pad;
+    uint body;  // its pose in physics' buffer
 };
 struct PoseUniforms
 {
@@ -29,6 +31,40 @@ struct PoseUniforms
 [[vk::binding(1, 1)]] RWByteAddressBuffer previous : register(u1, space1);
 [[vk::binding(2, 1)]] RWByteAddressBuffer spheres : register(u2, space1);
 [[vk::binding(0, 2)]] ConstantBuffer<PoseUniforms> pu : register(b0, space2);
+
+[[vk::binding(0, 1)]] RWByteAddressBuffer posesRW : register(u0, space1);
+uint snorm16(float f)
+{
+    const float v = clamp(f, -1.0, 1.0) * 32767.0;
+    return uint(int(v + (v < 0.0 ? -0.5 : 0.5))) & 0xffff;
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void cs_advance(uint3 id : SV_DispatchThreadID)
+{
+    const uint at = id.x * 64;
+    if (id.x >= pu.count || posesRW.Load(at + 12) == 0xffffffffu)
+        return;
+    const uint result = posesRW.Load(at + 60) * 64;  // (b3GpuPose: turn, place, ...)
+    const float4 q = asfloat(poses.Load4(result));
+    posesRW.Store3(at, posesRW.Load3(at + 16));
+    posesRW.Store3(at + 16, poses.Load3(result + 16));
+    posesRW.Store2(at + 28, posesRW.Load2(at + 36));
+    posesRW.Store2(at + 36, uint2(snorm16(q.x) | snorm16(q.y) << 16, snorm16(q.z) | snorm16(q.w) << 16));
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void cs_patch(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= pu.count)
+        return;
+    const uint from = id.x * 68;
+    const uint at = poses.Load(from) * 64;
+    for (uint i = 0; i < 64; i += 16)
+        posesRW.Store4(at + i, poses.Load4(from + 4 + i));
+}
 
 float4 turn(uint2 q)
 {

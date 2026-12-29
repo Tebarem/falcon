@@ -207,6 +207,7 @@ public static unsafe partial class Network
     private static bool s_assignLocal;  // a client past its scene's start: its own objects get local ids
     private static bool s_refused, s_wasWelcomed;
     private static int s_botsJoined;
+    private static int s_answered;  // clients let in or refused (Status: --net-clients' host counts its frames from there)
     private static NetworkRole s_lastRole;
     private static long s_snapshots;
     private static int s_verifyFrame;
@@ -660,6 +661,7 @@ public static unsafe partial class Network
         {
         case MsgHello when IsHost:
         {
+            ++s_answered;
             uint protocol = r.UInt();
             ulong schema = r.ULong();
             from.Name = r.String();

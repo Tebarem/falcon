@@ -30,6 +30,9 @@ struct GiSettings {
     float gpuBudgetMs = 0.0f;
     // No probe updates this frame; what it would have had goes to the next ones.
     bool hold = false;
+    // All the updates the probes still want in as few frames as they fit, however long those take: for a test or a
+    // capture that waits for the light to settle (some 480 frames at the usual pace).
+    bool settle = false;
     // The BVH's top level rebuilt on a job thread (render/ray_tracing/scene_bvh.h), the probes
     // tracing the last one until it lands. Off where the frames must come out the same.
     bool asyncTopLevel = false;

@@ -167,6 +167,9 @@ public:
     // of the last rendered frame: a converged still frame depends only on the phase.
     uint32_t jitterPhaseCount() const { return jitterPhases_; }
     uint32_t jitterPhase() const { return jitterPhase_; }
+    // Whether this frame is at that phase, of a cycle that begins with the 8 frames sampling noise repeats after
+    // (post_common.slang; with the 18 phases of upscaling by 1.5, pictures at one phase were of several kinds).
+    bool atPhase(uint32_t phase) const { return jitterPhase_ == phase % jitterPhases_ && (frame_ / jitterPhases_ * jitterPhases_) % 8 == 0; }
     // Which upscaler ran in the last frame and at what size ("" when not upscaling).
     const std::string& upscalerStatus() const { return upscalerStatus_; }
     // Instead of render() while the scene view is hidden (the editor's Animator tab): readbacks,

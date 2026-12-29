@@ -11,7 +11,9 @@ namespace fx {
 
 struct GpuConfig {
     const char* driver = nullptr;  // "direct3d12", "vulkan", "metal", or null for SDL's choice (D3D12 first)
-#if defined(__APPLE__)
+#if defined(__EMSCRIPTEN__)
+    SDL_GPUPresentMode presentMode = SDL_GPU_PRESENTMODE_VSYNC;  // (a browser shows a frame when it is ready to)
+#elif defined(__APPLE__)
     // macOS: vsync. Metal's IMMEDIATE (displaySyncEnabled off) ran the launcher and editor
     // uncapped: hundreds of light frames a second, each with its CPU work (the frame loop,
     // the UI's update), so the CPU was busy and the GPU nearly idle.
@@ -23,6 +25,14 @@ struct GpuConfig {
     uint32_t framesInFlight = 2;
     bool debug = false;
 };
+
+// A two-channel texture that a compute shader both reads and writes: WebGPU has no such format, four channels there
+// (falcon_shaderc writes the shaders to match).
+#if defined(__EMSCRIPTEN__)
+inline constexpr SDL_GPUTextureFormat kReadWriteRg16Float = SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT;
+#else
+inline constexpr SDL_GPUTextureFormat kReadWriteRg16Float = SDL_GPU_TEXTUREFORMAT_R16G16_FLOAT;
+#endif
 
 // Capability probe results the renderer design depends on (M0 spikes).
 struct GpuCaps {
@@ -54,8 +64,9 @@ public:
     // Joins device creation (false: there is none). attachWindow does it too; this lets what
     // needs only the device start before the window is claimed (the page, UiLayer::beginPage).
     bool waitForDevice();
-    // Joins device creation, then claims the window on the calling (main) thread.
-    bool attachWindow(SDL_Window* window);
+    // Joins device creation, then claims the window on the calling (main) thread. `again`: nobody uses the device yet, so
+    // when that fails another one may be made, for some seconds (Vulkan's, with a dozen processes on an AMD GPU).
+    bool attachWindow(SDL_Window* window, bool again = false);
     void shutdown();
 
     SDL_GPUDevice* get() const { return device_; }
@@ -67,7 +78,7 @@ public:
     SDL_GPUPresentMode setPresentMode(SDL_GPUPresentMode mode);
     SDL_GPUPresentMode presentMode() const { return presentMode_; }
 
-    // Picks DXIL, MSL or SPIR-V from the embedded blob for the active backend.
+    // Picks DXIL, MSL, WGSL or SPIR-V from the embedded blob for the active backend.
     SDL_GPUShader* createShader(const ShaderBlob& blob) const;
     SDL_GPUComputePipeline* createComputePipeline(const ShaderBlob& blob) const;
 

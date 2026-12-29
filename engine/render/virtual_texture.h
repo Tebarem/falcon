@@ -2,7 +2,8 @@
 
 #include "assets/fpak_format.h"
 
-#include <SDL3/SDL_asyncio.h>
+#include "render/page_file.h"
+
 #include <SDL3/SDL_gpu.h>
 
 #include <cstdint>
@@ -92,9 +93,7 @@ private:
     std::vector<uint32_t> queue_;       // requested, not yet reading
     uint32_t dirtyMin_ = UINT32_MAX, dirtyMax_ = 0;
 
-    SDL_AsyncIO* file_ = nullptr;
-    SDL_AsyncIOQueue* ioQueue_ = nullptr;
-    uint32_t pendingReads_ = 0;  // started reads whose result has not been taken from ioQueue_
+    PageFile file_;
     uint64_t dataOffset_ = 0;
     std::vector<Slot> slots_;
     std::vector<uint32_t> ready_;       // slots with completed reads

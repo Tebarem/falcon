@@ -40,18 +40,13 @@ bool VirtualTextureSystem::init(const GpuDevice& gpu, const ScenePak& pak, const
 
     // Validate the page file; without it every material falls back to its factors.
     if (pageCount_) {
-        SDL_IOStream* io = SDL_IOFromFile(fvtPath, "rb");
         fpak::VtFileHeader vh = {};
-        const bool ok = io && SDL_ReadIO(io, &vh, sizeof(vh)) == sizeof(vh) && !std::memcmp(vh.magic, "FVT1", 4) &&
+        const uint64_t start = 0;
+        const bool ok = file_.open(fvtPath) && file_.read(&vh, &start, 1, sizeof(vh)) && !std::memcmp(vh.magic, "FVT1", 4) &&
                         vh.pageCount == pageCount_ && vh.pageBytes == fpak::kVtPageBytes && vh.sourceHash == h.sourceHash;
-        if (io)
-            SDL_CloseIO(io);
-        if (ok) {
-            dataOffset_ = vh.dataOffset;
-            file_ = SDL_AsyncIOFromFile(fvtPath, "r");
-            ioQueue_ = SDL_CreateAsyncIOQueue();
-        }
-        if (!ok || !file_ || !ioQueue_) {
+        dataOffset_ = vh.dataOffset;
+        if (!ok) {
+            file_.close();
             FX_WARN("vt: %s missing or out of date (re-cook the scene); rendering without textures", fvtPath);
             pageCount_ = 0;
         }
@@ -166,20 +161,15 @@ bool VirtualTextureSystem::loadPinned(const char* path, const std::vector<uint32
     // One page per material, read synchronously at boot (tens of KB each) and never evicted.
     SDL_GPUTransferBufferCreateInfo t = {SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, uint32_t(entries.size()) * fpak::kVtPageBytes, 0};
     SDL_GPUTransferBuffer* staging = gpumem::createTransferBuffer("Virtual Texturing", device_, &t, "vt pinned pages upload");
-    SDL_IOStream* io = SDL_IOFromFile(path, "rb");
-    if (!staging || !io) {
+    if (!staging) {
         FX_ERROR("vt: pinned pages: %s", SDL_GetError());
-        if (io)
-            SDL_CloseIO(io);
-        gpumem::releaseTransferBuffer(device_, staging);
         return false;
     }
     uint8_t* mapped = static_cast<uint8_t*>(SDL_MapGPUTransferBuffer(device_, staging, false));
-    bool ok = mapped != nullptr;
-    for (size_t i = 0; ok && i < entries.size(); ++i)
-        ok = SDL_SeekIO(io, Sint64(dataOffset_ + uint64_t(entries[i]) * fpak::kVtPageBytes), SDL_IO_SEEK_SET) >= 0 &&
-             SDL_ReadIO(io, mapped + i * fpak::kVtPageBytes, fpak::kVtPageBytes) == fpak::kVtPageBytes;
-    SDL_CloseIO(io);
+    std::vector<uint64_t> offsets;
+    for (const uint32_t e : entries)
+        offsets.push_back(dataOffset_ + uint64_t(e) * fpak::kVtPageBytes);
+    const bool ok = mapped && file_.read(mapped, offsets.data(), uint32_t(offsets.size()), fpak::kVtPageBytes);
     if (mapped)
         SDL_UnmapGPUTransferBuffer(device_, staging);
     if (!ok) {
@@ -220,20 +210,7 @@ void VirtualTextureSystem::shutdown()
 {
     if (!device_)
         return;
-    if (ioQueue_) {
-        // Only reads still in flight produce a result. A slot stays busy after its read has
-        // completed until its page is uploaded, so waiting per busy slot can block forever.
-        for (; pendingReads_ > 0; --pendingReads_) {
-            SDL_AsyncIOOutcome o;
-            SDL_WaitAsyncIOResult(ioQueue_, &o, -1);
-        }
-        if (file_) {
-            SDL_CloseAsyncIO(file_, false, ioQueue_, nullptr);
-            SDL_AsyncIOOutcome o;
-            SDL_WaitAsyncIOResult(ioQueue_, &o, -1);
-        }
-        SDL_DestroyAsyncIOQueue(ioQueue_);
-    }
+    file_.close();
     for (SDL_GPUTexture* t : physical_)
         gpumem::releaseTexture(device_, t);
     for (SDL_GPUBuffer* b : {materialData_, feedbackList_, feedbackMask_})
@@ -306,14 +283,12 @@ void VirtualTextureSystem::update(SDL_GPUCommandBuffer* cmd, uint64_t frame)
         return;
 
     // 1. Completed reads.
-    SDL_AsyncIOOutcome o;
-    while (SDL_GetAsyncIOResult(ioQueue_, &o)) {
-        --pendingReads_;
-        const uint32_t s = uint32_t(uintptr_t(o.userdata));
+    uint32_t s = 0;
+    for (bool complete = false; file_.finished(s, complete);) {
         if (s >= slots_.size())
             continue;
         Slot& slot = slots_[s];
-        if (o.result == SDL_ASYNCIO_COMPLETE && o.bytes_transferred == fpak::kVtPageBytes) {
+        if (complete) {
             state_[slot.entry] = kReady;
             ready_.push_back(s);
         } else {
@@ -390,13 +365,11 @@ void VirtualTextureSystem::update(SDL_GPUCommandBuffer* cmd, uint64_t frame)
             break;
         const uint32_t e = queue_.back();
         queue_.pop_back();
-        if (!SDL_ReadAsyncIO(file_, slot.data.data(), dataOffset_ + uint64_t(e) * fpak::kVtPageBytes, fpak::kVtPageBytes,
-                             ioQueue_, reinterpret_cast<void*>(uintptr_t(s)))) {
+        if (!file_.start(slot.data.data(), dataOffset_ + uint64_t(e) * fpak::kVtPageBytes, fpak::kVtPageBytes, s)) {
             FX_WARN("vt: cannot start reading page %u: %s", e, SDL_GetError());
             state_[e] = kIdle;
             continue;
         }
-        ++pendingReads_;
         slot.busy = true;
         slot.entry = e;
         state_[e] = kLoading;

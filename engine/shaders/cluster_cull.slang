@@ -104,15 +104,12 @@ void cs_instances(uint3 tid : SV_DispatchThreadID)
         rwOut.Store2((base + c) * 8, uint2(i, mesh.clusterOffset + c * kClustersPerChunk));
 }
 
-static const uint kCullRow = 512;
-
 [shader("compute")]
 [numthreads(1, 1, 1)]
 void cs_args_cull1(uint3 tid : SV_DispatchThreadID)
 {
     const uint chunks = min(counters.Load(kCtrChunks * 4), cull.limits.y);
-    // In rows: a dispatch holds 65535 groups in one dimension.
-    rwOut.Store3(kArgCull1, uint3(min(chunks, kCullRow), (chunks + kCullRow - 1) / kCullRow, 1));
+    rwOut.Store3(kArgCull1, uint3(groupRows(chunks), 1));
 }
 
 // ---- clusters
@@ -146,7 +143,7 @@ void emitVisible(uint2 item, bool masked, uint pass)
 [numthreads(64, 1, 1)]
 void cs_cull_first(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
 {
-    const uint at = group.y * kCullRow + group.x;
+    const uint at = group.y * kGroupRow + group.x;
     if (at >= min(counters.Load(kCtrChunks * 4), cull.limits.y))
         return;
     const uint2 chunk = workList.Load2(at * 8);  // (instance, first cluster)
@@ -211,7 +208,7 @@ void cs_args_draw1(uint3 tid : SV_DispatchThreadID)
 {
     const VisibleCounts c = loadVisibleCounts(counters, cull.limits.z);
     const uint candidates = min(counters.Load(kCtrCandidates * 4), cull.limits.w);
-    rwOut.Store3(kArgExpand1, uint3(c.opaque1 + c.masked1, 1, 1));
+    rwOut.Store3(kArgExpand1, uint3(groupRows(c.opaque1 + c.masked1), 1));
     rwOut.Store4(kArgDraw1, uint4(c.opaque1 * kIndicesPerCluster, 1, 0, 0));
     rwOut.Store(kArgDraw1 + 16, 0);
     rwOut.Store4(kArgDraw1Masked, uint4(c.masked1 * kIndicesPerCluster, 1, (cull.limits.z - c.masked1) * kIndicesPerCluster, 0));
@@ -266,8 +263,9 @@ void cs_args_draw2(uint3 tid : SV_DispatchThreadID)
     const uint maskedBase = cull.limits.z - c.masked1 - c.masked2;
     // Scalar stores: compiled to SPIR-V, this Store3 also wrote (count, 1, 1) over kArgDraw1,
     // which the MSAA pass reads after pass 2 (D3D12 was fine).
-    rwOut.Store(kArgExpand2, c.opaque2 + c.masked2);
-    rwOut.Store(kArgExpand2 + 4, 1);
+    const uint2 rows = groupRows(c.opaque2 + c.masked2);
+    rwOut.Store(kArgExpand2, rows.x);
+    rwOut.Store(kArgExpand2 + 4, rows.y);
     rwOut.Store(kArgExpand2 + 8, 1);
     rwOut.Store4(kArgDraw2, uint4(c.opaque2 * kIndicesPerCluster, 1, c.opaque1 * kIndicesPerCluster, 0));
     rwOut.Store(kArgDraw2 + 16, 0);

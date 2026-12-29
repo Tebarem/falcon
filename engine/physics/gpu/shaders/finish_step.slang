@@ -8,6 +8,16 @@
 
 static const float TIME_TO_SLEEP = 0.5;
 
+// All of its way, for a body that turns out fast. (apart from finishBodies, which writes to eight buffers as it is:
+// SDL_GPU has no more)
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void startWays(uint i : SV_DispatchThreadID)
+{
+    if (i < push.count)
+        bodyColors[awakeBodies[i]] = asuint(1.0);
+}
+
 [shader("compute")]
 [numthreads(64, 1, 1)]
 void finishBodies(uint i : SV_DispatchThreadID)
@@ -70,7 +80,6 @@ void finishBodies(uint i : SV_DispatchThreadID)
         uint slot;
         InterlockedAdd(counters[COUNTER_FAST_BODIES], 1, slot);
         lists[LIST_FAST_BODIES * params.listStride + slot] = id;
-        bodyColors[id] = asuint(1.0);
     }
 
     body.center += s.dp;

@@ -2,7 +2,7 @@
 
 // What the engine asks of the operating system outside the files that belong to one OS
 // (process_*.cpp, dir_watch_*.cpp, system_stats_*.cpp, freeze_watch_*.cpp):
-// platform_win32.cpp on Windows, platform_posix.cpp on Linux and macOS.
+// platform_win32.cpp on Windows, platform_posix.cpp on Linux and macOS, platform_web.cpp in a browser.
 
 #include <cstdint>
 #include <cstdio>
@@ -45,6 +45,9 @@ struct ProcessMemory {
     uint64_t privateBytes = 0;   // committed and not shared
 };
 ProcessMemory processMemory();
+
+// In a browser: gives the main thread back to it until it is time for the next frame (elsewhere nothing). Main thread.
+void waitForDisplayFrame();
 
 // Milliseconds since this process started.
 double msSinceProcessStart();

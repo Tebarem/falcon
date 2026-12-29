@@ -105,6 +105,8 @@ add_custom_command(
   DEPENDS ${fx_managed_sources} "${fx_samples}/arena/jit/Arena.dll"
   COMMENT "dotnet publish Arena (NativeAOT)"
   VERBATIM)
+# (what the browser build takes from a native one: cmake/FalconWeb.cmake)
+add_custom_target(falcon_script_api DEPENDS "${fx_scripts}/jit/Falcon.Engine.dll")
 add_custom_target(falcon_scripts ALL DEPENDS "${fx_scripts}/jit/Falcon.Engine.dll" "${fx_samples}/jit/Sandbox.dll" "${fx_samples}/aot/Sandbox${fx_aot_ext}"
   "${fx_samples}/bench/jit/Bench.dll" "${fx_samples}/bench/aot/Bench${fx_aot_ext}" "${fx_samples}/arena/jit/Arena.dll"
   "${fx_samples}/arena/aot/Arena${fx_aot_ext}")

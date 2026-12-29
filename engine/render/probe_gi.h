@@ -101,6 +101,7 @@ private:
     void markRegion(const float region[6], Mark mark);
     void schedule();
     void warmUp();
+    void settleAll();
 
     SDL_GPUDevice* device_ = nullptr;
     const ScenePak* pak_ = nullptr;
@@ -123,6 +124,7 @@ private:
     std::vector<uint32_t> scheduled_;
     std::vector<uint32_t> freshQueue_, changedQueue_;  // keys
     size_t freshHead_ = 0;
+    std::vector<uint32_t> batchEnds_;  // where each batch of entries_ ends
     std::vector<uint32_t> entries_, resets_;
     bool pendingRegion_ = false, boostAll_ = false, pendingWake_ = false, warm_ = false;
     float region_[6] = {}, wake_[6] = {};

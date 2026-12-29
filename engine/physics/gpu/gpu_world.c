@@ -65,7 +65,7 @@ void b3RemoveNonTouchingContact( b3World* world, int setIndex, int localIndex );
 #define GPU_BODY_ASLEEP_DYNAMIC ( 1u << 29 )
 #define GPU_BODY_AWAKE ( 1u << 28 )
 #define GPU_BODY_ON_CPU ( 1u << 27 )
-#define POSE_IS_NEWS ( 1u << 26 )  // (of a result: the CPU finished it, the GPU doesn't have it yet)
+#define POSE_IS_NEWS B3_GPU_POSE_IS_NEWS
 #define STATE_TOUCHING 2u
 #define STATE_COLOR_SHIFT 8
 #define OVERFLOW_COLOR 31
@@ -77,6 +77,7 @@ void b3RemoveNonTouchingContact( b3World* world, int setIndex, int localIndex );
 #define MOST_HITS 4096
 #define MOST_MOTIONS 1024
 #define MOST_WAKES 1024
+#define FAST_FETCHED 1024  // (of the bodies the CPU finishes: more are rare, and fetched when known)
 #define POOL_SLOTS 8
 #define LEAST_STEPS_BETWEEN_RESTS 120
 #define MOST_STEPS_BETWEEN_RESTS 3600
@@ -354,6 +355,7 @@ struct b3GpuWorld
     int contactCapacity, poolHigh, poolFree;
     int colorLimit, regionColorLimit, colorRounds;
     int colorSizes[COLOR_COUNT];  // (the last step's)
+    int betweenSizes[COLOR_COUNT];  // (and those solved by color)
 
     // Moving bodies near each other are solved together (solve_regions.slang): who with whom, as of some step.
     bool useRegions, printTimes, neverFreeze;
@@ -1475,6 +1477,7 @@ static bool enter( b3World* world )
     gpu->colorRounds = 24;
     gpu->useRegions = false;
     memset( gpu->colorSizes, 0, sizeof( gpu->colorSizes ) );
+    memset( gpu->betweenSizes, 0, sizeof( gpu->betweenSizes ) );
     gpu->motionSpeed = gpu->slowestMotion;
     gpu->wakeCount = 0;
     // (islands no longer know their contacts)
@@ -1649,6 +1652,7 @@ void b3GpuLeave( b3World* world )
         gpuBindStorage( d, 14, &gpu->keptOut );
         gpuPush( d, (uint32_t)gpu->poolHigh, 0, 0, 0 );
         gpuDispatch( d, KERNEL_storeContacts, groupsOf( (uint32_t)gpu->poolHigh ) );
+        gpuFetch( d, &gpu->keptOut, (uint64_t)count * sizeof( GpuKeptContact ) );
         gpuSubmit( d );
         if ( gpuWait( d ) == false )
         {
@@ -2101,14 +2105,15 @@ static uint64_t uploadRoom( Upload* u, uint64_t bytes )
     return at;
 }
 
-// (kernel over so many things that came at this place of the buffer)
-static void dispatchUpload( GpuDevice* d, GpuKernel kernel, const GpuBuffer* from, uint64_t at, uint32_t count, uint32_t start,
-                            uint32_t a )
+// (kernel over so many things, of so many bytes each, that came at this place of the buffer)
+static void dispatchUpload( GpuDevice* d, GpuKernel kernel, const GpuBuffer* from, uint64_t at, uint32_t count, size_t bytes,
+                            uint32_t start )
 {
     if ( count > 0 )
     {
+        gpuWrote( d, from, at, (uint64_t)count * bytes );
         gpuBindInput( d, 1, from, at );
-        gpuPush( d, count, start, a, 0 );
+        gpuPush( d, count, start, 0, 0 );
         gpuDispatch( d, kernel, groupsOf( count ) );
     }
 }
@@ -2240,20 +2245,20 @@ void b3GpuSubmitCollide( b3World* world, b3StepContext* context )
 
     float paceMs = gpu->paceMs > 0.0f ? gpu->paceMs - b3GetMilliseconds( gpu->paceTicks ) : 0.0f;
     gpuPace( d, paceMs );
-    gpu->paced = paceMs > 0.0f;
+    gpu->paced = paceMs > 0.0f || gpuIsShared( d );
     gpuBegin( d );
     bindWorld( gpu, 0 );
     gpuDispatch( d, KERNEL_clearCounters, COUNTER_COUNT / 64 );
     gpuBindStorage( d, 14, &gpu->hullData );
-    dispatchUpload( d, KERNEL_uploadWords, &gpu->collideUpload, hullsAt, newWords, gpu->hullWordsUploaded, 0 );
+    dispatchUpload( d, KERNEL_uploadWords, &gpu->collideUpload, hullsAt, newWords, 4, gpu->hullWordsUploaded );
     gpu->hullWordsUploaded = gpu->hullWordCount;
     gpuBindStorage( d, 14, &gpu->staticNodes );
-    dispatchUpload( d, KERNEL_uploadWords, &gpu->collideUpload, nodesAt, nodeWords, 0, 0 );
+    dispatchUpload( d, KERNEL_uploadWords, &gpu->collideUpload, nodesAt, nodeWords, 4, 0 );
     gpuBindStorage( d, 14, &gpu->awakeBodies );
-    dispatchUpload( d, KERNEL_uploadWords, &gpu->collideUpload, awakeAt, awakeCount, 0, 0 );
-    dispatchUpload( d, KERNEL_uploadBodyProps, &gpu->propsUpload, 0, (uint32_t)b3AtomicLoadInt( &gpu->propsCount ), 0, 0 );
-    dispatchUpload( d, KERNEL_uploadShapes, &gpu->collideUpload, shapesAt, (uint32_t)shapeCount, 0, 0 );
-    dispatchUpload( d, KERNEL_uploadAabbs, &gpu->collideUpload, boundsAt, (uint32_t)boundsCount, 0, 0 );
+    dispatchUpload( d, KERNEL_uploadWords, &gpu->collideUpload, awakeAt, awakeCount, 4, 0 );
+    dispatchUpload( d, KERNEL_uploadBodyProps, &gpu->propsUpload, 0, (uint32_t)b3AtomicLoadInt( &gpu->propsCount ), sizeof( GpuBodyProps ), 0 );
+    dispatchUpload( d, KERNEL_uploadShapes, &gpu->collideUpload, shapesAt, (uint32_t)shapeCount, sizeof( GpuShape ), 0 );
+    dispatchUpload( d, KERNEL_uploadAabbs, &gpu->collideUpload, boundsAt, (uint32_t)boundsCount, sizeof( GpuAabb ), 0 );
     if ( gpu->resetPool )
     {
         gpuDispatch( d, KERNEL_resetPool, 1 );
@@ -2262,7 +2267,7 @@ void b3GpuSubmitCollide( b3World* world, b3StepContext* context )
     clearBuffer( d, &gpu->pairTable, powerOfTwo( 2 * (uint32_t)gpu->contactCapacity ) );
     clearBuffer( d, &gpu->grid, gridWords( gpu ) );
     gpuBarrier( d );
-    dispatchUpload( d, KERNEL_uploadBodyPoses, &gpu->poseUpload, 0, (uint32_t)b3AtomicLoadInt( &gpu->poseCount ), 0, 0 );
+    dispatchUpload( d, KERNEL_uploadBodyPoses, &gpu->poseUpload, 0, (uint32_t)b3AtomicLoadInt( &gpu->poseCount ), sizeof( GpuBodyPose ), 0 );
     if ( newWords > 0 )
     {
         gpuBarrierToInput( d, &gpu->hullData );
@@ -2284,8 +2289,9 @@ void b3GpuSubmitCollide( b3World* world, b3StepContext* context )
     gpuBarrier( d );
     if ( gpu->seedCount > 0 )
     {
+        gpuWrote( d, &gpu->seedManifoldUpload, 0, (uint64_t)gpu->seedManifoldCount * sizeof( GpuManifold ) );
         gpuBindInput( d, 2, &gpu->seedManifoldUpload, 0 );
-        dispatchUpload( d, KERNEL_seedContacts, &gpu->seedUpload, 0, (uint32_t)gpu->seedCount, 0, 0 );
+        dispatchUpload( d, KERNEL_seedContacts, &gpu->seedUpload, 0, (uint32_t)gpu->seedCount, sizeof( GpuContact ), 0 );
         gpu->seedCount = 0;
         gpu->seedManifoldCount = 0;
     }
@@ -2377,12 +2383,30 @@ static void nothingTask( void* taskContext )
 static void dispatchColors( b3GpuWorld* gpu, GpuKernel kernel, GpuKernel overflowKernel, const ColorRange* cpuColors )
 {
     GpuDevice* d = gpu->device;
-    gpuDispatchIndirect( d, overflowKernel, &gpu->args, 16 * ( ARGS_COLORS + OVERFLOW_COLOR ) );
+    // (as many groups as the last step needed and some more, and each goes on while there are contacts: contact_solver.slang)
+    bool direct = gpuChecksArgs( d );
+    if ( direct )
+    {
+        gpuDispatch( d, overflowKernel, 1 );
+    }
+    else
+    {
+        gpuDispatchIndirect( d, overflowKernel, &gpu->args, 16 * ( ARGS_COLORS + OVERFLOW_COLOR ) );
+    }
     gpuBarrier( d );
     for ( int i = 0; i < gpu->colorLimit; ++i )
     {
-        gpuPush( d, 0, 0, (uint32_t)i, 0 );
-        gpuDispatchIndirect( d, kernel, &gpu->args, 16 * (uint64_t)( ARGS_COLORS + i ) );
+        if ( direct )
+        {
+            uint32_t groups = groupsOf( (uint32_t)gpu->betweenSizes[i] * 9 / 8 ) + 1;
+            gpuPush( d, 64 * groups, 0, (uint32_t)i, 0 );
+            gpuDispatch( d, kernel, groups );
+        }
+        else
+        {
+            gpuPush( d, 0, 0, (uint32_t)i, 0 );
+            gpuDispatchIndirect( d, kernel, &gpu->args, 16 * (uint64_t)( ARGS_COLORS + i ) );
+        }
         if ( cpuColors[i].count > 0 )
         {
             gpuPush( d, cpuColors[i].count, cpuColors[i].start, 0, 1 );
@@ -2607,10 +2631,10 @@ bool b3GpuBeginSolve( b3World* world, b3StepContext* context )
     if ( lateBodies > 0 )
     {
         gpuBindStorage( d, 14, &gpu->awakeBodies );
-        dispatchUpload( d, KERNEL_uploadWords, &gpu->solveUpload, lateAwakeAt, lateAwakeCount, 0, 0 );
-        dispatchUpload( d, KERNEL_uploadBodyProps, &gpu->solveUpload, latePropsAt, (uint32_t)lateBodies, 0, 0 );
+        dispatchUpload( d, KERNEL_uploadWords, &gpu->solveUpload, lateAwakeAt, lateAwakeCount, 4, 0 );
+        dispatchUpload( d, KERNEL_uploadBodyProps, &gpu->solveUpload, latePropsAt, (uint32_t)lateBodies, sizeof( GpuBodyProps ), 0 );
         gpuBarrier( d );
-        dispatchUpload( d, KERNEL_uploadBodyPoses, &gpu->solveUpload, latePosesAt, (uint32_t)lateBodies, 0, 0 );
+        dispatchUpload( d, KERNEL_uploadBodyPoses, &gpu->solveUpload, latePosesAt, (uint32_t)lateBodies, sizeof( GpuBodyPose ), 0 );
     }
     if ( sort )
     {
@@ -2623,6 +2647,8 @@ bool b3GpuBeginSolve( b3World* world, b3StepContext* context )
     clearBuffer( d, &gpu->unpushed, SIZE_UNPUSHED / 4 * ( (uint32_t)gpu->regionCount * REGION_SIZE + allBodies ) );
     gpuBarrier( d );
 
+    gpuWrote( d, &gpu->solveUpload, cpuContactsAt, (uint64_t)cpuCount * sizeof( GpuCpuContact ) );
+    gpuWrote( d, &gpu->solveUpload, cpuManifoldsAt, (uint64_t)cpuManifoldCount * sizeof( GpuManifold ) );
     gpuBindInput( d, 3, &gpu->solveUpload, cpuContactsAt );
     gpuBindInput( d, 4, &gpu->solveUpload, cpuManifoldsAt );
     gpuBindStorage( d, 13, &gpu->args );
@@ -2715,6 +2741,7 @@ bool b3GpuBeginSolve( b3World* world, b3StepContext* context )
     gpuBindStorage( d, 14, &gpu->results[1 - gpu->current] );
     gpuBindStorage( d, 15, &gpu->fastOut );
     gpuPush( d, bodyCount, 0, 0, 0 );
+    gpuDispatch( d, KERNEL_startWays, groupsOf( bodyCount ) );
     gpuDispatch( d, KERNEL_finishBodies, groupsOf( bodyCount ) );
     gpuBarrier( d );
     gpuBindStorage( d, 14, &gpu->boxesOut );
@@ -2761,6 +2788,16 @@ bool b3GpuBeginSolve( b3World* world, b3StepContext* context )
     gpuBindStorage( d, 14, &gpu->countersOut );
     gpuDispatch( d, KERNEL_storeCounters, COUNTER_COUNT / 64 );
     gpuMark( d, "islands" );
+    gpuFetch( d, &gpu->countersOut, COUNTER_COUNT * 4 );
+    gpuFetchStamped( d, &gpu->results[1 - gpu->current], (uint64_t)allBodies * sizeof( b3GpuPose ), sizeof( b3GpuPose ),
+                     offsetof( b3GpuPose, step ), gpu->step );
+    gpuFetchStamped( d, &gpu->boxesOut, (uint64_t)allShapes * sizeof( GpuAabb ), sizeof( GpuAabb ), offsetof( GpuAabb, moved ),
+                     gpu->step + 1 );
+    gpuFetch( d, &gpu->fastOut, (uint64_t)b3MinInt( awakeBodyCount, FAST_FETCHED ) * sizeof( GpuFastBody ) );
+    gpuFetch( d, &gpu->hitsOut, MOST_HITS * sizeof( GpuHit ) );
+    gpuFetch( d, &gpu->motionsOut, MOST_MOTIONS * sizeof( GpuMotion ) );
+    gpuFetch( d, &gpu->wakesOut, MOST_WAKES * 4 );
+    gpuFetch( d, &gpu->impulsesOut, (uint64_t)cpuManifoldCount * sizeof( GpuCpuImpulse ) );
     gpuSubmit( d );
 
     world->profile.solverSetup = b3GetMilliseconds( setupTicks );
@@ -2905,6 +2942,11 @@ void b3GpuFinishSolve( b3World* world, b3StepContext* context )
     const uint32_t* counters = gpu->countersOut.mapped;
     gpu->hitCount = b3MinInt( (int)counters[COUNTER_HITS], MOST_HITS );
     gpu->fastCount = (int)counters[COUNTER_FAST];
+    if ( gpu->fastCount > FAST_FETCHED && gpuFetchNow( gpu->device, &gpu->fastOut, (uint64_t)gpu->fastCount * sizeof( GpuFastBody ) ) == false )
+    {
+        gpu->fastCount = FAST_FETCHED;
+        gpu->lost = true;
+    }
     gpu->restingCount = (int)counters[COUNTER_RESTING];
     gpu->movingCount = (int)counters[COUNTER_MOVING];
     gpu->restfulCount = (int)counters[COUNTER_RESTFUL];
@@ -2924,6 +2966,7 @@ void b3GpuFinishSolve( b3World* world, b3StepContext* context )
     for ( int i = 0; i < COLOR_COUNT; ++i )
     {
         gpu->colorSizes[i] = (int)counters[COUNTER_COLOR_SIZE + i];
+        gpu->betweenSizes[i] = (int)counters[COUNTER_BETWEEN_SIZE + i];
     }
     for ( int i = 0; i < OVERFLOW_COLOR; ++i )
     {
@@ -3191,6 +3234,16 @@ b3GpuPoses b3World_GetGpuPoses( b3WorldId worldId )
         poses.count = b3MinInt( world->bodies.count, (int)( gpu->results[0].size / sizeof( b3GpuPose ) ) );
     }
     return poses;
+}
+
+void* b3World_ShareGpuPoses( b3WorldId worldId )
+{
+    b3World* world = b3GetUnlockedWorldFromId( worldId );
+    if ( world == NULL || world->gpu == NULL || world->gpu->active == false || world->gpu->stats.active == false )
+    {
+        return NULL;
+    }
+    return gpuShare( world->gpu->device, &world->gpu->results[world->gpu->current] );
 }
 
 // --- making and unmaking ---

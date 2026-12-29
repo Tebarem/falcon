@@ -330,9 +330,9 @@ public sealed class ArenaGame : Game, INetworkListener
         if (_levelCuts != null && _levelCheck != null)
         {
             // A door and a hole before the clients are up, a window once they play.
-            if (Time.Frame == 30)
+            if (Time.Frame == 2)
                 _levelCuts.Cut(CutOp.Box(WallAt + new Vector3(-1f, -0.5f, 0f), new Vector3(1f, 2.2f, 1f)));
-            if (Time.Frame == 60)
+            if (Time.Frame == 4)
                 _levelCuts.Cut(CutOp.Damage(WallAt + new Vector3(1f, 0.6f, 0f), 0.9f, 7));
             if (Time.Frame == 1500)
                 _levelCuts.Cut(CutOp.Box(WallAt + new Vector3(0.6f, -0.6f, 0f), new Vector3(0.6f, 0.6f, 1f)));

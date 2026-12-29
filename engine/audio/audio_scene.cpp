@@ -1829,7 +1829,7 @@ bool AudioScene::active() const { return false; }
 void AudioScene::attach(ScenePak*, Scene*, MaterialLibrary*, const Terrain*) {}
 void AudioScene::syncScatter(const std::vector<ScatterCellBodies>&, const std::vector<uint64_t>&) {}
 void AudioScene::materialsChanged() {}
-void AudioScene::update(float3, const ListenerPose&) {}
+void AudioScene::update(float3, const ListenerPose&, bool) {}
 uint32_t AudioScene::addSource(bool) { return 0; }
 void AudioScene::removeSource(uint32_t) {}
 void AudioScene::setSource(uint32_t, float3, bool, bool, bool, bool) {}

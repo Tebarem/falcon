@@ -44,6 +44,10 @@ public static const uint kArgDrawTransparent = 224;    // indexed draw
 public static const uint kArgBytes = 256;
 
 public static const uint kClustersPerChunk = 64;
+// Work counted on the GPU is dispatched in rows of groups: a dispatch holds 65535 groups in one dimension (WebGPU
+// leaves out one with more). A group's item: group.y * kGroupRow + group.x; the last row's groups may be past the end.
+public static const uint kGroupRow = 512;
+public uint2 groupRows(uint count) { return uint2(min(count, kGroupRow), (count + kGroupRow - 1) / kGroupRow); }
 public static const uint kIndicesPerCluster = 128 * 3;
 public static const uint kVisibleSecondPassBit = 0x80000000u;  // set on VisibleCluster.instance
 

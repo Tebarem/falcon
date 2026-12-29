@@ -1,0 +1,119 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Falcon</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #101214; overflow: hidden; }
+  #canvas { display: block; width: 100vw; height: 100vh; outline: none; }
+  #status {
+    position: fixed; inset: 0; display: grid; place-content: center; gap: 12px; padding: 24px; text-align: center;
+    background: #101214; color: #d5dade; font: 15px/1.5 system-ui, sans-serif;
+  }
+  #status[hidden] { display: none; }
+  #bar { width: min(320px, 70vw); height: 4px; margin: 0 auto; border-radius: 2px; background: #2a2f34; overflow: hidden; }
+  #bar i { display: block; height: 100%; width: 0; background: #e8883a; }
+</style>
+</head>
+<body>
+<canvas id="canvas" tabindex="0"></canvas>
+<div id="status" role="status"><div id="text">Loading</div><div id="bar"><i></i></div></div>
+<script>
+// The page's address may give the program arguments and environment variables: ?arg=--frames&arg=600&env.DEMOLITION_DEMO=blast
+const query = [...new URLSearchParams(location.search)];
+const status = document.getElementById("status"), text = document.getElementById("text"), bar = document.querySelector("#bar i");
+
+function fail(message) {
+  status.hidden = false;
+  text.textContent = message;
+  bar.parentElement.hidden = true;
+}
+
+// A host that doesn't isolate the page (GitHub Pages): a service worker does, from the next load on.
+async function isolate() {
+  const tried = sessionStorage.getItem("isolating");
+  sessionStorage.removeItem("isolating");  // (the visitor's next reload tries again)
+  if (tried) return false;
+  await navigator.serviceWorker.register("isolate.js");
+  await navigator.serviceWorker.ready;
+  sessionStorage.setItem("isolating", "1");
+  location.reload();
+  return true;
+}
+if (window.crossOriginIsolated) sessionStorage.removeItem("isolating");
+
+const missing = !window.isSecureContext ? "This page needs https (or localhost)."
+  : !window.crossOriginIsolated ? "The server doesn't isolate this page (COOP and COEP headers), so it has no threads."
+  : !navigator.gpu ? "This browser has no WebGPU."
+  : !WebAssembly.Suspending ? "This browser's WebAssembly can't wait for the GPU (JavaScript Promise Integration). Chrome and Edge can."
+  : null;
+
+const sizes = {}, got = {};
+async function download(url) {
+  const reply = await fetch(url);
+  if (!reply.ok) throw new Error(`${url}: ${reply.status}`);
+  sizes[url] = Number(reply.headers.get("Content-Length")) || 0;
+  const parts = [];
+  got[url] = 0;
+  for (const reader = reply.body.getReader(); ;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    parts.push(value);
+    got[url] += value.length;
+    const sum = (o) => Object.values(o).reduce((a, b) => a + b, 0);
+    bar.style.width = `${Math.min(100, (100 * sum(got)) / Math.max(1, sum(sizes)))}%`;
+  }
+  return new Uint8Array(await new Blob(parts).arrayBuffer());
+}
+
+function unpack(pack) {
+  const length = new DataView(pack.buffer).getUint32(0, true);
+  let at = 4 + length;
+  for (const [name, bytes] of JSON.parse(new TextDecoder().decode(pack.subarray(4, at)))) {
+    const path = `/Game/${name}`, slash = path.lastIndexOf("/");
+    FS.mkdirTree(path.slice(0, slash));
+    FS.writeFile(path, pack.subarray(at, at + bytes), { canOwn: true });
+    at += bytes;
+  }
+}
+
+var Module = {
+  canvas: document.getElementById("canvas"),
+  arguments: ["--project", "/Game", ...query.filter(([k]) => k === "arg").map(([, v]) => v)],
+  print: (line) => console.log(line),
+  printErr: (line) => console.warn(line),
+  onAbort: (what) => fail(`The game stopped: ${what}`),
+  onExit: (code) => fail(code ? `The game ended with an error (${code}): see the browser's console.` : "The game ended."),
+  onFirstFrame: () => { status.hidden = true; Module.canvas.focus(); },
+};
+
+if (missing) {
+  if (window.isSecureContext && !window.crossOriginIsolated && navigator.serviceWorker)
+    isolate().then((reloads) => reloads || fail(missing), () => fail(missing));
+  else
+    fail(missing);
+} else {
+  Promise.all([download("game.pack"), download("falcon_web.wasm")]).then(([pack, wasm]) => {
+    text.textContent = "Starting";
+    Module.preRun = [() => {
+      unpack(pack);
+      pack = null;
+      for (const [k, v] of query) if (k.startsWith("env.")) ENV[k.slice(4)] = v;
+    }];
+    Module.instantiateWasm = (imports, done) => {
+      WebAssembly.instantiate(wasm, imports).then((r) => done(r.instance, r.module), (e) => fail(String(e)));
+      return {};
+    };
+    const script = document.createElement("script");
+    script.src = "falcon_web.js";
+    script.onerror = () => fail("falcon_web.js did not load");
+    document.body.append(script);
+  }).catch((error) => fail(String(error)));
+}
+// The right button is the game's (a drag that turns the camera), not the browser's menu ("Copy image").
+window.addEventListener("contextmenu", (e) => e.preventDefault());
+window.addEventListener("unhandledrejection", (e) => { if (e.reason && String(e.reason) !== "unwind") fail(`The game stopped: ${e.reason}`); });
+</script>
+</body>
+</html>

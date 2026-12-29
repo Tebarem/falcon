@@ -76,11 +76,16 @@ void cs_sort_transparent(uint3 thread : SV_GroupThreadID)
     for (uint i = t; i < size; i += 1024)
         gsKeys[i] = i < n ? workList.Load2(i * 16 + 8) : uint2(0xffffffffu, 0xffffffffu);
     GroupMemoryBarrierWithGroupSync();
-    for (uint k = 2; k <= size; k <<= 1)
+#ifdef FALCON_WGSL
+    const uint last = kMaxTransparent;  // (WGSL wants barriers in loops no buffer decides the length of)
+#else
+    const uint last = size;
+#endif
+    for (uint k = 2; k <= last; k <<= 1)
     {
         for (uint j = k >> 1; j > 0; j >>= 1)
         {
-            for (uint i = t; i < size; i += 1024)
+            for (uint i = t; i < size && k <= size; i += 1024)
             {
                 const uint l = i ^ j;
                 if (l > i)

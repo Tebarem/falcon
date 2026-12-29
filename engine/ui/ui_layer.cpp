@@ -1319,6 +1319,7 @@ bool UiLayer::init(SDL_Window*, const char*)
     return false;
 }
 
+void UiLayer::beginPage(SDL_GPUDevice*) {}
 bool UiLayer::attach(const GpuDevice&) { return false; }
 void UiLayer::setLiveReload(bool) {}
 void UiLayer::shutdown() {}

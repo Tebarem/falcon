@@ -1,6 +1,6 @@
 find_package(slang CONFIG REQUIRED PATHS "${FALCON_SLANG_ROOT}/cmake" "${FALCON_SLANG_ROOT}/lib/cmake/slang" NO_DEFAULT_PATH)
 
-add_executable(falcon_shaderc main.cpp)
+add_executable(falcon_shaderc main.cpp kernels.cpp wgsl.cpp)
 target_link_libraries(falcon_shaderc PRIVATE slang::slang spirv-cross-msl)
 set_target_properties(falcon_shaderc PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/tools")
 falcon_compile_options(falcon_shaderc)

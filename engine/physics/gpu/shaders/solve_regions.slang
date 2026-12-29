@@ -9,6 +9,14 @@ groupshared uint starts[COLOR_COUNT + 1];
 
 static const uint THREADS = 64;
 
+// (WGSL has a barrier only where all threads of the group are sure to come, so what decides that has to be the same for
+// all by its rules, too: this load makes it so)
+#ifdef FALCON_WGSL
+#define START_OF(color) fxUniformLoad(starts[color])
+#else
+#define START_OF(color) starts[color]
+#endif
+
 uint bodyAt(uint place)
 {
     return bodyColors[4 * params.bodyStride + place];
@@ -49,10 +57,10 @@ void storeBodies(Constraint c, State a, State b)
 #define FOR_REGION(wanted, solve)                                                                                              \
     for (uint color = 0; color < params.regionColorLimit; ++color)                                                     \
     {                                                                                                                  \
-        uint end = starts[color + 1];                                                                                  \
-        if (starts[color] == end)                                                                                      \
+        uint begin = START_OF(color), end = START_OF(color + 1);                                                       \
+        if (begin == end)                                                                                              \
             continue;                                                                                                  \
-        for (uint index = starts[color] + thread; index < end; index += THREADS)                                       \
+        for (uint index = begin + thread; index < end; index += THREADS)                                               \
         {                                                                                                              \
             if (!(wanted))                                                                                             \
                 continue;                                                                                              \

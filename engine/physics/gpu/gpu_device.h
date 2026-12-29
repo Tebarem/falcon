@@ -1,7 +1,8 @@
 // The compute device that Box3D's GPU step runs on: buffers, one command list recording at a time (another may
-// still be running), and a fence.
-// gpu_device_d3d12.cpp has its own queue, apart from the renderer's, so that a step doesn't wait behind a
-// frame. Not thread-safe: a world has its own.
+// still be running), and a fence. Not thread-safe: a world has its own.
+// - gpu_device_d3d12.cpp, on Windows: its own queue, apart from the renderer's, so that a step doesn't wait behind a frame.
+// - gpu_device_sdl.cpp, for Vulkan and Metal, and gpu_device_webgpu.cpp, in a browser: on the renderer's device. (both
+//   by way of gpu_device_recorded.cpp)
 #pragma once
 
 #include <stdbool.h>
@@ -73,6 +74,7 @@ extern "C" {
     X(contact_solver, storeCpuImpulses)                                                                                \
     X(solve_regions, solveRegions)                                                                                     \
     X(solve_regions, restituteRegions)                                                                                 \
+    X(finish_step, startWays)                                                                                          \
     X(finish_step, finishBodies)                                                                                       \
     X(finish_step, finishShapes)                                                                                       \
     X(sweep_bodies, writeSweepArgs)                                                                                    \
@@ -110,6 +112,14 @@ typedef struct GpuBuffer
 
 typedef struct GpuDevice GpuDevice;
 
+// The renderer's device (an SDL_GPUDevice), for those that share it; null before it goes. D3D12's makes its own.
+void gpuUseDeviceOf(void* sdlDevice);
+// In a browser, on the page's main thread: does what steps on other threads have for the GPU, and gives the thread back to
+// the browser, for so long or until there is something new (gpuWakeYielding, from any thread). Who waits for a step there
+// has to, as it needs both. Elsewhere it does nothing.
+void gpuYield(float ms);
+void gpuWakeYielding(void);
+
 // Null (and why, in error) when the machine has no GPU for it.
 GpuDevice* gpuCreateDevice(char* error, int errorCapacity);
 void gpuDestroyDevice(GpuDevice* device);
@@ -119,6 +129,16 @@ const char* gpuDeviceName(const GpuDevice* device);
 // No commands may be recording; a buffer that grows waits for those submitted. False when out of memory.
 bool gpuReserve(GpuDevice* device, GpuBuffer* buffer, GpuBufferKind kind, uint64_t size, bool keep);
 void gpuFreeBuffer(GpuDevice* device, GpuBuffer* buffer);
+
+// Not every device's buffers are where both the CPU and shaders see them. The CPU has written this part of an upload
+// buffer, for the next list submitted (what is bound at an offset has to be told as a part of its own);
+void gpuWrote(GpuDevice* device, const GpuBuffer* buffer, uint64_t offset, uint64_t size);
+// and it wants the first so many bytes of a readback buffer as they are after the list that is being recorded;
+void gpuFetch(GpuDevice* device, const GpuBuffer* buffer, uint64_t size);
+// of an array of things of `stride` bytes, only those with this stamp (a uint at stampAt): the others may be newer here;
+void gpuFetchStamped(GpuDevice* device, const GpuBuffer* buffer, uint64_t size, uint32_t stride, uint32_t stampAt, uint32_t stamp);
+// or now. (nothing recording, or submitted)
+bool gpuFetchNow(GpuDevice* device, const GpuBuffer* buffer, uint64_t size);
 
 void gpuBegin(GpuDevice* device);
 void gpuBindParams(GpuDevice* device, const GpuBuffer* buffer);
@@ -146,6 +166,13 @@ void gpuCut(GpuDevice* device);
 void gpuHurry(GpuDevice* device, bool on);
 // gpuWait hurries them; this doesn't, and sleeps meanwhile.
 bool gpuWaitPaced(GpuDevice* device);
+// Whether the renderer's work is on the same queue: a wait takes longer than our own does.
+bool gpuIsShared(const GpuDevice* device);
+// Whether an indirect dispatch costs a second one that checks its arguments, as in a browser.
+bool gpuChecksArgs(const GpuDevice* device);
+// The buffer as the renderer's (an SDL_GPUBuffer), to read what lists left in it; null when it isn't on the renderer's
+// device. It stays until the next one is asked for, also when it is freed. Not while lists are recorded.
+void* gpuShare(GpuDevice* device, const GpuBuffer* buffer);
 // How long the GPU had nothing of ours to do between the lists waited for since the last call, ms.
 float gpuTakeIdle(GpuDevice* device);
 // Until the last submitted commands are done. False when the device was lost.

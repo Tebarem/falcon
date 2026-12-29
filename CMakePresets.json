@@ -48,6 +48,19 @@
         "CMAKE_EXPORT_COMPILE_COMMANDS": "ON"
       },
       "condition": { "type": "equals", "lhs": "${hostSystemName}", "rhs": "Darwin" }
+    },
+    {
+      "name": "web",
+      "displayName": "Browsers (Emscripten from $EMSDK, WebGPU; build.ps1 -Preset web)",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/${presetName}",
+      "toolchainFile": "$env{EMSDK}/upstream/emscripten/cmake/Modules/Platform/Emscripten.cmake",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_EXPORT_COMPILE_COMMANDS": "ON",
+        "FALCON_HOST_TOOLS": "${sourceDir}/build/release/tools",
+        "FALCON_HOST_SCRIPTS": "${sourceDir}/build/release/bin/scripts/jit"
+      }
     }
   ],
   "buildPresets": [
@@ -55,6 +68,18 @@
     { "name": "profile", "configurePreset": "profile" },
     { "name": "release", "configurePreset": "release" },
     { "name": "linux", "configurePreset": "linux" },
-    { "name": "macos", "configurePreset": "macos" }
+    { "name": "macos", "configurePreset": "macos" },
+    { "name": "web", "configurePreset": "web" }
+  ],
+  "testPresets": [
+    {
+      "name": "side-by-side",
+      "hidden": true,
+      "output": { "shortProgress": true, "outputOnFailure": true },
+      "execution": { "jobs": 6, "timeout": 300 }
+    },
+    { "name": "debug", "inherits": "side-by-side", "configurePreset": "debug" },
+    { "name": "profile", "inherits": "side-by-side", "configurePreset": "profile" },
+    { "name": "release", "inherits": "side-by-side", "configurePreset": "release" }
   ]
 }

@@ -4,6 +4,9 @@
 // them. A frame then costs the CPU the same for ten bodies or forty thousand: no rows made, compared and
 // uploaded, no shadow bounds, no ray tracing refit on the CPU (SceneBvh::setPosed).
 //
+// The poses stay on the GPU where physics steps on the renderer's device (PosedStep::results): a step then sends up
+// only those that began or ended moving, or that the CPU finished. Else, and after a step no frame showed, all go up.
+//
 // Only the nearest of them cast shadows (setCasters): each caster's shadow is drawn again every frame it
 // moves, over every page it touches, and that for all of a crowd is most of a frame.
 //
@@ -33,7 +36,7 @@ struct PosedInstance {
     uint32_t toTurn[2];
     float scale[3];
     uint32_t casts;         // (the renderer's: one of the nearest, see setCasters)
-    uint32_t pad;
+    uint32_t body;          // its pose in PosedStep::results
 };
 static_assert(sizeof(PosedInstance) == 64);
 
@@ -45,7 +48,12 @@ struct PosedStep {
     static constexpr uint32_t kNoSlot = 0xffffffffu;
     std::vector<PosedInstance> items;
     float bounds[6] = {0, 0, 0, 0, 0, 0};    // round all of them (min, max)
-    uint64_t revision = 0;                   // another step, another number
+    uint64_t revision = 0;                   // another step, or one gone since: another number
+    uint64_t step = 0;                       // counts the steps
+    // Physics' own buffer of poses, when it is on the renderer's device (null: it isn't), and the items it is not
+    // enough for: all others were there after the step before, and are now where it says.
+    SDL_GPUBuffer* results = nullptr;
+    std::vector<uint32_t> changed;
 };
 
 class PosedInstances {
@@ -53,7 +61,12 @@ public:
     bool init(const GpuDevice& gpu, const ScenePak& pak);
     void shutdown();
     // The poses from now on (null: none), and how far between the two of each this frame is (0 .. 1).
-    void set(const PosedStep* step, float alpha) { step_ = step, alpha_ = alpha; }
+    void set(const PosedStep* step, float alpha)
+    {
+        step_ = step, alpha_ = alpha;
+        if (!step)
+            taken_ = 0;
+    }
     const PosedStep* step() const { return step_; }
     // How many cast shadows, the nearest to `eye`: chosen again with each step, and when the eye moved.
     // After set(), before moved().
@@ -67,17 +80,26 @@ public:
 
 private:
     bool reserve(uint32_t count);
+    bool upload(SDL_GPUCommandBuffer* cmd);
+    void gather(uint32_t from);
+    bool casts(const PosedInstance& p) const { return p.slot < casting_.size() && casting_[p.slot]; }
 
     SDL_GPUDevice* device_ = nullptr;
     const ScenePak* pak_ = nullptr;
     SDL_GPUComputePipeline* pass_ = nullptr;
+    SDL_GPUComputePipeline *advance_ = nullptr, *patch_ = nullptr;
     SDL_GPUBuffer* poses_ = nullptr;
+    SDL_GPUBuffer* patches_ = nullptr;
     SDL_GPUBuffer* spheres_ = nullptr;
     SDL_GPUTransferBuffer* upload_ = nullptr;
     uint32_t capacity_ = 0;
     const PosedStep* step_ = nullptr;
     float alpha_ = 1.0f;
     uint64_t uploaded_ = 0;      // the revision in poses_
+    uint64_t taken_ = 0;         // the step in poses_ (0: none)
+    size_t changedSeen_ = 0;     // of that step's
+    std::vector<uint8_t> uploadedCasts_;             // per item
+    std::vector<std::vector<uint32_t>> stale_;       // the items to go up one by one
     uint64_t drawnRevision_ = 0;  // what the last frame showed, and for how many frames
     float drawnAlpha_ = -1.0f;
     uint32_t drawnFor_ = 0;

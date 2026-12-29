@@ -77,6 +77,7 @@ typedef struct b3GpuPose
     b3Vec3 w;
     uint32_t flags;
 } b3GpuPose;
+#define B3_GPU_POSE_IS_NEWS ( 1u << 26 )  // (of its flags: the CPU finished it, the GPU doesn't have it yet)
 typedef struct b3GpuPoses
 {
     // By b3BodyId.index1 - 1, for bodies that were awake: last[i].step is step then, before[i].step the one before.
@@ -88,6 +89,8 @@ typedef struct b3GpuPoses
 // All bodies at once, as the last step and the one before left them: without what was changed since, and good until
 // the world steps. Empty when the last step ran on the CPU.
 b3GpuPoses b3World_GetGpuPoses(b3WorldId worldId);
+// The GPU's own copy of `last`, as the renderer's buffer (gpuShare), but for those that are news. Null when it has none.
+void* b3World_ShareGpuPoses(b3WorldId worldId);
 
 // A touching contact whose surfaces pass each other, or that has a ball rolling.
 typedef struct b3GpuMotion

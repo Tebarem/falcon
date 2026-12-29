@@ -15,7 +15,7 @@
   {"type": "test.expect", "hud": "GPU"},
   {"type": "test.expect", "hud": "VRAM"},
   {"type": "test.wait", "frames": 10, "ms": 1500},
-  {"type": "test.expect", "hud": "% system"},
+  {"type": "test.expect", "hud": "% system", "within": 15},
   {"type": "test.expect", "hud": " committed)"},
   {"type": "test.capture", "path": "scripts_hud.png"},
   {"type": "editor.stop"},

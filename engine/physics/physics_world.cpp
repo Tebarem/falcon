@@ -11,7 +11,12 @@
 #include "water/water_system.h"
 
 #if defined(BOX3D_GPU)
+#include "physics/gpu/gpu_device.h"
 #include "physics/gpu/gpu_world.h"
+#endif
+
+#if defined(__EMSCRIPTEN__)
+#include <emscripten/threading.h>
 #endif
 
 #include <TaskScheduler.h>
@@ -181,7 +186,7 @@ struct PhysicsWorld::StepThread {
     std::mutex mutex;
     std::condition_variable wake;
     bool begin = false, quit = false;
-    std::atomic<bool> busy{false};
+    std::atomic<uint32_t> busy{0};
     std::atomic<int> ready{0};  // 1: a thread of the job system (it gives Box3D's tasks to it), -1: it has no room for one
     std::thread thread;
 
@@ -226,6 +231,12 @@ struct PhysicsWorld::StepThread {
             step();
             busy.store(false);
             busy.notify_all();
+#if defined(__EMSCRIPTEN__)
+            emscripten_futex_wake(&busy, INT_MAX);
+#if defined(BOX3D_GPU)
+            gpuWakeYielding();
+#endif
+#endif
         }
         if (registered)
             jobs::scheduler().DeRegisterExternalTaskThread();
@@ -245,6 +256,10 @@ struct PhysicsWorld::GpuMaking {
     }};
     ::GpuDevice* take()  // (waits for it)
     {
+#if defined(__EMSCRIPTEN__)
+        while (!done.load())
+            gpuYield(4.0f);  // (it needs this thread, and the browser)
+#endif
         if (thread.joinable())
             thread.join();
         return std::exchange(device, nullptr);
@@ -281,8 +296,16 @@ void PhysicsWorld::waitForStep() const
 #if defined(BOX3D_GPU)
         if (gpuMade_)
             b3World_HurryGpu(world_);
+#if defined(__EMSCRIPTEN__)
+        while (gpuMade_ && stepThread_->busy.load())
+            gpuYield(4.0f);
 #endif
-        stepThread_->busy.wait(true);
+#endif
+#if defined(__EMSCRIPTEN__)
+        while (stepThread_->busy.load())  // (std::atomic's own wait sleeps for up to 8 ms at a time here, and looks)
+            emscripten_futex_wait(&stepThread_->busy, 1, 1.0);
+#endif
+        stepThread_->busy.wait(1);
         waitedMs_.fetch_add(double(SDL_GetTicksNS() - t0) * 1e-6);
     }
     takeWoken(wakingNow_);
@@ -422,7 +445,7 @@ bool PhysicsWorld::init(ScenePak& pak, Scene& scene, const PhysicsConfig& config
         return false;
     }
     totalMs_ = 0.0;
-    gpuMade_ = gpuWanted_ = false;
+    gpuMade_ = behind_ = false;
     background_ = config.background;
     pace_ = config.paced;
     gravity_ = {def.gravity.x, def.gravity.y, def.gravity.z};
@@ -1080,6 +1103,7 @@ void PhysicsWorld::shutdown()
     active_.clear();
     posedBodies_.clear();
     posedStep_.items.clear();
+    posedStep_.results = nullptr;
     ++posedStep_.revision;
     left_.clear();
     staticBodies_.clear();
@@ -1410,6 +1434,7 @@ void PhysicsWorld::unpose(Body& b)
     left_.push_back({b.slot, row(b, b.curr)});
     if (b.posed <= posedStep_.items.size() && posedStep_.items[b.posed - 1].slot == b.slot) {
         posedStep_.items[b.posed - 1].slot = PosedStep::kNoSlot;
+        posedStep_.changed.push_back(b.posed - 1);
         ++posedStep_.revision;
     }
     b.posed = 0;
@@ -1863,10 +1888,33 @@ void PhysicsWorld::publish(StepResults& r, double mainMs)
     const bool posing = poseAllowed_ && (poseAlways_ || (pending_ && r.moveCount >= (posedBodies_.empty() ? 1024u : 512u)));
     posedBefore_.swap(posedBodies_);
     posedBodies_.assign(posing ? moves : 0, kNoBody);
+    const uint32_t itemsBefore = uint32_t(posedStep_.items.size());
     if (posing || !posedBefore_.empty()) {
         posedStep_.items.resize(posedBodies_.size());
         ++posedStep_.revision;
     }
+    ++posedStep_.step;
+    posedStep_.changed.clear();
+    posedStep_.results = nullptr;
+#if defined(BOX3D_GPU)
+    if (posing && onGpu)
+        posedStep_.results = static_cast<SDL_GPUBuffer*>(b3World_ShareGpuPoses(world_));
+#endif
+    // Whether the renderer's copy of an item comes to this one by itself (PosedStep::results).
+    const auto follows = [&](uint32_t i, const PosedInstance& was) {
+        const PosedInstance& p = posedStep_.items[i];
+        if (i >= itemsBefore || (p.slot == PosedStep::kNoSlot) != (was.slot == PosedStep::kNoSlot))
+            return false;
+        if (p.slot == PosedStep::kNoSlot)
+            return true;
+#if defined(BOX3D_GPU)
+        return i < onGpu && !(poses.last[p.body].flags & B3_GPU_POSE_IS_NEWS) && p.slot == was.slot && p.body == was.body &&
+               !std::memcmp(p.from, was.to, sizeof(p.from)) && !std::memcmp(p.fromTurn, was.toTurn, sizeof(p.fromTurn)) &&
+               !std::memcmp(p.scale, was.scale, sizeof(p.scale));
+#else
+        return false;
+#endif
+    };
     // The ECS mirror (per step, not interpolated) is written in place. Nearly all are in one table; each table
     // is told once, by its first.
     ecs_world_t* const world = scene_->world().c_ptr();
@@ -1915,18 +1963,18 @@ void PhysicsWorld::publish(StepResults& r, double mainMs)
         if (lowKnown_)
             low_[block].clear();
         float from[3] = {1e30f, 1e30f, 1e30f}, to[3] = {-1e30f, -1e30f, -1e30f};
-        for (uint32_t i = block * kBlock; i < std::min((block + 1) * kBlock, moves); ++i) {
+        const auto one = [&](uint32_t i) {
             const BodyMove m = moveOf(i);
             if (posing)
                 posedStep_.items[i].slot = PosedStep::kNoSlot;
             if (m.what >= bodies_.size())  // (none, or an entity's)
-                continue;
+                return;
             Body& b = bodies_[m.what];
             if (!b.live || !B3_ID_EQUALS(b.id, m.id) || b.placed == launched)
-                continue;
+                return;
             if (float(m.to.p.y) < killY_) {
                 moveKinds_[i] = Move::Fell;
-                continue;
+                return;
             }
             b.movedAt = stepIndex_;
             if (lowKnown_ && float(m.to.p.y) - length(b.half) <= waterTop_ + 1.0f)  // (the sea may rise until it is asked)
@@ -1934,12 +1982,12 @@ void PhysicsWorld::publish(StepResults& r, double mainMs)
             const bool pose = posing && !b.fresh && !b.hidden;
             if (!pose && (b.posed || !b.active)) {
                 moveKinds_[i] = Move::Stream;
-                continue;
+                return;
             }
             moveKinds_[i] = Move::Done;
             place(i, b, m.to);
             if (!pose)
-                continue;
+                return;
             b.posed = i + 1;
             posedBodies_[i] = m.what;
             PosedInstance& p = posedStep_.items[i];
@@ -1957,8 +2005,17 @@ void PhysicsWorld::publish(StepResults& r, double mainMs)
             packTurn(q0, p.fromTurn);
             packTurn(q1, p.toTurn);
             p.scale[0] = b.scale.x, p.scale[1] = b.scale.y, p.scale[2] = b.scale.z;
+            p.body = uint32_t(b.id.index1 - 1);
+        };
+        std::vector<uint32_t> changed;
+        for (uint32_t i = block * kBlock; i < std::min((block + 1) * kBlock, moves); ++i) {
+            const PosedInstance was = posing ? posedStep_.items[i] : PosedInstance{};
+            one(i);
+            if (posedStep_.results && !follows(i, was))
+                changed.push_back(i);
         }
         std::lock_guard<std::mutex> lock(mutex);
+        posedStep_.changed.insert(posedStep_.changed.end(), changed.begin(), changed.end());
         for (int a = 0; a < 3; ++a) {
             lo[a] = std::min(lo[a], from[a]);
             hi[a] = std::max(hi[a], to[a]);
@@ -2047,7 +2104,7 @@ void PhysicsWorld::setRollbackWindow(uint32_t steps)
     settle();
 #if defined(BOX3D_GPU)
     if (steps && valid())  // (a tick simulated again must come out the same)
-        b3World_DisableGpu(world_), gpuMade_ = gpuWanted_ = false;
+        b3World_DisableGpu(world_), gpuMade_ = behind_ = false, posedStep_.results = nullptr;
 #endif
     if (steps)
         gpuMaking_.reset(), gpuLater_ = -1;
@@ -2337,6 +2394,13 @@ bool PhysicsWorld::setGpuContacts(int contacts)
 #if defined(BOX3D_GPU)
     if (!kept_.empty())  // (setRollbackWindow)
         return contacts < 0;
+#if defined(__EMSCRIPTEN__)
+    // (Its shaders take the browser seconds: the CPU goes on until they are there. useGpuWhenBig)
+    if (!gpuMade_ && !(gpuMaking_ && gpuMaking_->done.load())) {
+        gpuLater_ = contacts;
+        return true;
+    }
+#endif
     char error[256] = "";
     if (gpuMaking_) {
         if (::GpuDevice* const device = gpuMaking_->take())
@@ -2350,7 +2414,7 @@ bool PhysicsWorld::setGpuContacts(int contacts)
     if (!gpuMade_)
         FX_INFO("physics: steps with %d contacts or more run on %s", contacts, b3World_GetGpuStats(world_).device);
     gpuMade_ = true;
-    gpuWanted_ = contacts >= 0;
+    behind_ = contacts >= 0;
     b3World_SetGpuMotionSpeed(world_, kSlowestMotion);
     b3World_KeepGpuHits(world_, true);
     b3SetGpuWaitCallback([](bool begin) {
@@ -2362,7 +2426,9 @@ bool PhysicsWorld::setGpuContacts(int contacts)
     });
     return true;
 #else
-    FX_WARN("physics: the GPU step is for Windows only");
+    FX_INFO("physics: on the CPU (this build has no GPU step)");
+    behind_ = false;
+    gpuLater_ = contacts;  // (from which on they go on behind the frames: useGpuWhenBig)
     return false;
 #endif
 }
@@ -2370,23 +2436,35 @@ bool PhysicsWorld::setGpuContacts(int contacts)
 // Most worlds stay small, where the CPU is faster: they never pay for the GPU's side.
 void PhysicsWorld::useGpuWhenBig()
 {
-#if defined(BOX3D_GPU)
     if (gpuLater_ < 0 || !kept_.empty())
         return;
-    if (!gpuMaking_) {
+#if defined(BOX3D_GPU)
+#if defined(__EMSCRIPTEN__)
+    // (After the first frames: they wait for the renderer's shaders, which the browser would compile along with these.)
+    const bool may = updates_ > 3;
+#else
+    const bool may = true;
+#endif
+    if (!gpuMaking_ && !gpuFailed_) {
+        if (!may)
+            return;
         if (int64_t(bodies_.size()) * 5 >= gpuLater_ || int64_t(fxAwakeContacts(world_)) * 2 >= gpuLater_)
             gpuMaking_ = std::make_unique<GpuMaking>();
-        return;
-    }
-    if (!gpuMaking_->done.load())
-        return;
-    if (gpuMaking_->device)
-        setGpuContacts(gpuLater_);
-    else
+    } else if (gpuMaking_ && gpuMaking_->done.load()) {
+        if (gpuMaking_->device) {
+            setGpuContacts(gpuLater_);
+            return;
+        }
         FX_INFO("physics: not on the GPU (%s)", gpuMaking_->error);
-    gpuMaking_.reset();
-    gpuLater_ = -1;
+        gpuMaking_.reset();
+        gpuFailed_ = true;
+    }
 #endif
+    // (No GPU to step on, or not yet: once a big world's steps take longer than the time they are for, they go
+    // on behind the frames, which would wait for several in a row. Shorter ones are better waited for: behind the
+    // frames one that is done late in a frame is taken up in the next, and time runs slower.)
+    if (!behind_ && stepMs_ > 900.0f * kStep && int64_t(fxAwakeContacts(world_)) * 2 >= gpuLater_)
+        behind_ = true;
 }
 
 // Locks are kept in Box3D itself (a snapshot has them): all three turns as its fixed rotation, anything
@@ -3224,6 +3302,16 @@ void PhysicsWorld::updateInBackground(float dt, uint32_t maxSteps)
     sinceResults_ += dt;
     const float usual = std::min({dt, before_[0], before_[1]});  // a frame's length
     before_[1] = std::exchange(before_[0], dt);
+#if defined(__EMSCRIPTEN__) && defined(BOX3D_GPU)
+    // What the GPU answers comes while this thread is the browser's, else only between frames. And a step that is due is
+    // waited for a little: it shares the GPU's one queue with the frames, which would run ahead of it, and time slow down.
+    if (gpuMade_ && stepThread_->busy.load()) {
+        const uint64_t until = now + (accumulator_ >= kStep ? 6'000'000 : 0);
+        do
+            gpuYield(std::max(float(int64_t(until - SDL_GetTicksNS())) * 1e-6f, 0.0f));
+        while (stepThread_->busy.load() && SDL_GetTicksNS() < until);
+    }
+#endif
     for (uint32_t steps = 0; accumulator_ >= kStep && steps < maxSteps; ++steps) {
         // Not done: the frames go on, and time stands still until it is. Unless frames are long and steps
         // short (half of one): then several to a frame. One long frame is none of those: to wait for a
@@ -3266,6 +3354,7 @@ void PhysicsWorld::updateInBackground(float dt, uint32_t maxSteps)
 
 void PhysicsWorld::update(float dt, bool fixedStep, uint32_t maxSteps)
 {
+    ++updates_;
     if (!b3World_IsValid(world_))
         return;
     impacts_.clear();  // (this update's steps': motions and stirs stay as of the last step)
@@ -3273,7 +3362,7 @@ void PhysicsWorld::update(float dt, bool fixedStep, uint32_t maxSteps)
     waterEntries_.clear();
     if (!fixedStep && gpuLater_ >= 0)
         useGpuWhenBig();
-    if (!fixedStep && background_ && gpuWanted_ && kept_.empty() && (!stepThread_ || stepThread_->ready.load() > 0)) {
+    if (!fixedStep && background_ && behind_ && kept_.empty() && (!stepThread_ || stepThread_->ready.load() > 0)) {
         updateInBackground(dt, maxSteps);
         return;
     }

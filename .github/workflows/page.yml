@@ -1,0 +1,38 @@
+# Publishes samples/Demolition's page (docs/building.md, "In a browser") at https://tebarem.github.io/falcon/.
+# The page is built on a PC: its scene is cooked by the desktop's editor, on a GPU. page.zip is on the release "web-demo";
+# this workflow puts it on GitHub Pages. After a new page.zip: run it again.
+name: Page
+
+on:
+  push:
+    branches: [webgpu]
+    paths: ['.github/workflows/page.yml']
+  workflow_dispatch:
+
+concurrency: page
+
+jobs:
+  publish:
+    if: github.repository == 'Tebarem/falcon'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - name: Fetch the page
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download web-demo --repo "$GITHUB_REPOSITORY" --pattern page.zip
+          unzip -q page.zip -d page
+          test -f page/index.html
+          du -sh page
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: page
+      - id: deploy
+        uses: actions/deploy-pages@v5

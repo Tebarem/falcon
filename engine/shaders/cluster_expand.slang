@@ -34,6 +34,9 @@ struct ExpandUniforms
 [[vk::binding(0, 2)]] ConstantBuffer<ExpandUniforms> expand : register(b0, space2);
 
 groupshared uint gsFirst;
+#ifdef FALCON_WGSL
+groupshared VisibleCounts gsCounts;
+#endif
 
 // World position of a cluster-local vertex, as the raster's vertex stage places it.
 float3 worldVertex(InstanceGpu inst, MeshGpu mesh, ClusterGpu cl, uint local)
@@ -46,19 +49,31 @@ float3 worldVertex(InstanceGpu inst, MeshGpu mesh, ClusterGpu cl, uint local)
 void cs_expand(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
 {
     // Group -> visible slot: opaque clusters first, then the masked range (stored top-down).
+#ifdef FALCON_WGSL
+    // (WGSL reads what others count in only with atomicLoad, which is an atomic operation on D3D12: by every thread it
+    // took thirty times as long as all else here.)
+    if (thread.x == 0)
+        gsCounts = loadVisibleCounts(counters, expand.maxVisible);
+    GroupMemoryBarrierWithGroupSync();
+    const VisibleCounts c = gsCounts;
+#else
     const VisibleCounts c = loadVisibleCounts(counters, expand.maxVisible);
+#endif
     const uint opaque = expand.pass == 0 ? c.opaque1 : c.opaque2;
-    const bool masked = group.x >= opaque;
-    const uint vis = !masked ? (expand.pass == 0 ? 0 : c.opaque1) + group.x
-                             : expand.maxVisible - 1 - (expand.pass == 0 ? 0 : c.masked1) - (group.x - opaque);
+    const uint at = group.y * kGroupRow + group.x;
+    const bool exists = at < opaque + (expand.pass == 0 ? c.masked1 : c.masked2);  // (the last row's end: no cluster)
+    const bool masked = exists && at >= opaque;
+    const uint vis = !exists  ? 0
+                     : !masked ? (expand.pass == 0 ? 0 : c.opaque1) + at
+                               : expand.maxVisible - 1 - (expand.pass == 0 ? 0 : c.masked1) - (at - opaque);
     // The draw's first index (as cs_args_draw1/2 give it), in clusters.
     const uint drawStart = !masked ? (expand.pass == 0 ? 0 : c.opaque1)
                                    : expand.maxVisible - c.masked1 - (expand.pass == 0 ? 0 : c.masked2);
     const uint2 item = visible.Load2(vis * 8);
     const ClusterGpu cl = loadCluster(scene, item.y);
-    const uint triCount = clusterTriangleCount(cl);
+    const uint triCount = exists ? clusterTriangleCount(cl) : 0;
     const uint t = thread.x;
-    if (t == 0)
+    if (t == 0 && exists)
     {
         uint first;
         counters.InterlockedAdd((kCtrPacked + expand.pass * 2 + (masked ? 1 : 0)) * 4, triCount, first);

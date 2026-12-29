@@ -239,7 +239,7 @@ public static unsafe partial class Physics
     /// <summary>(API v52) Runs the steps with at least this many awake contacts on the GPU (finding,
     /// colliding and solving their contacts; -1: none). By itself it does so from 25000 on, about where the GPU starts
     /// to win: smaller scenes are faster on the CPU. Its
-    /// results are not the same bit for bit from one GPU to another. False: no GPU does it here (Windows only), or
+    /// results are not the same bit for bit from one GPU to another. False: no GPU does it here, or
     /// the session rolls back. Steps then run in the background of the frames: bodies' entities and events are a step
     /// (1/60 s) later, and reading or changing a body or casting a ray from OnUpdate may wait for the step (in
     /// OnFixedUpdate none runs). The first call takes a fraction of a second: make it in OnStart. The project's own number is in

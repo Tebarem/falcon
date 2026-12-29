@@ -555,6 +555,9 @@ float3 pageClip(float3 wp, uint e)
 groupshared float3 expandClip[128];
 groupshared uint expandKept[4];  // which triangles are drawn from the records' own list
 groupshared uint expandAt;
+#ifdef FALCON_WGSL
+groupshared uint4 expandRecord;  // the static records, the moving ones, the group's record, whether it is drawn
+#endif
 
 // Each record draws its cluster into one page. Most of a cluster spread over several pages lies
 // outside any one of them, and many of a detailed mesh's triangles fall between the texel centres
@@ -578,14 +581,31 @@ static const uint kMaxCrossing = 1u << 20;  // triangles in the crossing list (h
 [numthreads(128, 1, 1)]
 void cs_expand(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
 {
+#ifdef FALCON_WGSL
+    // (one thread reads the counters and the page for all: cluster_expand.slang)
+    if (thread.x == 0)
+    {
+        uint statics, movings;
+        recordCounts(statics, movings);
+        const uint at = group.x < statics ? group.x : vsm.config2.y - movings + (group.x - statics);
+        const uint state0 = state.Load(ro0.Load4(at * 16).z * 4);
+        const bool draws = (state0 & kAllocated) != 0 && (state.Load(pageFlagsAddr(vsm, state0 & 0xffff)) & kPageFailed) == 0;
+        expandRecord = uint4(statics, movings, at, draws ? 1 : 0);
+    }
+    GroupMemoryBarrierWithGroupSync();
+    const uint s = expandRecord.x, d = expandRecord.y, r = expandRecord.z;
+    const uint4 record = ro0.Load4(r * 16);
+    const bool drawn = expandRecord.w != 0;
+#else
     uint s, d;
     recordCounts(s, d);
     const uint r = group.x < s ? group.x : vsm.config2.y - d + (group.x - s);  // the static records, then the moving ones
     const uint4 record = ro0.Load4(r * 16);
-    const InstanceGpu inst = loadInstance(scene, record.x);
-    const ClusterGpu cl = loadCluster(scene, record.y);
     const uint st = state.Load(record.z * 4);  // (its page may not be rendered after all)
     const bool drawn = (st & kAllocated) != 0 && (state.Load(pageFlagsAddr(vsm, st & 0xffff)) & kPageFailed) == 0;
+#endif
+    const InstanceGpu inst = loadInstance(scene, record.x);
+    const ClusterGpu cl = loadCluster(scene, record.y);
     if (drawn && thread.x < clusterVertexCount(cl))
     {
         const DecodedVertex v = loadInstanceVertex(scene, skin, inst, loadMesh(scene, inst.mesh), loadClusterVertex(scene, cl, thread.x));

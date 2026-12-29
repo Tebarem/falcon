@@ -44,6 +44,7 @@ public static partial class Network
             w.WriteNumber("objects", Count);
             w.WriteNumber("sendRate", SendRate);
             w.WriteNumber("bandwidthKbps", ClientBandwidth / 1000);
+            w.WriteNumber("answered", s_answered);
             w.WriteStartArray("players");
             foreach (Connection c in Connections)
             {

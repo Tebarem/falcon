@@ -75,6 +75,8 @@ add_custom_target(falcon_schema DEPENDS "${fx_schema_h}" "${fx_schema_cs}")
 if(WIN32)
   add_library(falcon_platform STATIC core/platform_win32.cpp core/bundle.cpp)
   target_link_libraries(falcon_platform PRIVATE psapi shell32 ole32)
+elseif(EMSCRIPTEN)
+  add_library(falcon_platform STATIC core/platform_web.cpp core/bundle.cpp)
 else()
   add_library(falcon_platform STATIC core/platform_posix.cpp core/bundle.cpp)
   target_link_libraries(falcon_platform PUBLIC ${CMAKE_DL_LIBS} Threads::Threads)
@@ -182,6 +184,7 @@ add_library(falcon_engine STATIC
   render/dlss_upscaler.cpp
   render/virtual_shadow_map.cpp
   render/virtual_texture.cpp
+  render/page_file.cpp
   render/shader_file.cpp
   render/probe_gi.cpp
   render/probe_lights.cpp
@@ -256,12 +259,16 @@ add_dependencies(falcon_engine falcon_schema)
 if(WIN32)
   target_sources(falcon_engine PRIVATE app/process_win32.cpp core/dir_watch_win32.cpp
     core/system_stats_win32.cpp core/freeze_watch_win32.cpp)
+elseif(EMSCRIPTEN)
+  target_sources(falcon_engine PRIVATE app/system_web.cpp)
 else()
   target_sources(falcon_engine PRIVATE app/process_posix.cpp core/dir_watch_posix.cpp
     core/system_stats_posix.cpp core/freeze_watch_posix.cpp)
 endif()
 
-# .NET hosting (nethost + hostfxr headers) from the installed SDK's apphost pack for this OS.
+# .NET hosting (nethost + hostfxr headers) from the installed SDK's apphost pack for this OS. (In a
+# browser the scripts are linked into the program: runtime/web.)
+if(NOT EMSCRIPTEN)
 if(WIN32)
   set(fx_dotnet_rid win-x64)
   set(fx_dotnet_roots "$ENV{ProgramFiles}/dotnet")
@@ -304,6 +311,7 @@ endif()
 message(STATUS "nethost: ${FALCON_NETHOST_DIR}")
 target_include_directories(falcon_engine PRIVATE "${FALCON_NETHOST_DIR}")
 target_link_libraries(falcon_engine PRIVATE "${FALCON_NETHOST_DIR}/${fx_nethost_lib}")
+endif()
 target_include_directories(falcon_engine PRIVATE "${FX_SDL_ROOT}/SDL/src/video/khronos")
 target_link_libraries(falcon_engine PUBLIC SDL3::SDL3 Tracy::TracyClient flecs::flecs_static falcon_shaders box3d enkiTS falcon_net)
 # meshoptimizer: the terrain's tile codec.
@@ -340,7 +348,7 @@ endif()
 # material library every project's Project panel shows as Falcon) next to falcon.exe as
 # bin/content/; the editor puts it into projects (level/prototype_materials.cpp, project/asset_library.cpp).
 # With FALCON_EMBED_DATA, falcon.exe carries it instead (runtime/CMakeLists.txt).
-if(NOT FALCON_EMBED_DATA)
+if(NOT FALCON_EMBED_DATA AND NOT EMSCRIPTEN)
   file(GLOB_RECURSE fx_content_files CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/content/*")
   set(fx_content_stamp "${CMAKE_BINARY_DIR}/_deps/falcon-content.stamp")
   add_custom_command(OUTPUT "${fx_content_stamp}"

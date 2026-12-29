@@ -1,6 +1,6 @@
 diff --git a/SDL/include/SDL3/SDL_falcon_native.h b/SDL/include/SDL3/SDL_falcon_native.h
 new file mode 100644
-index 0000000..10453f7
+index 000000000..10453f7a6
 --- /dev/null
 +++ b/SDL/include/SDL3/SDL_falcon_native.h
 @@ -0,0 +1,55 @@
@@ -61,7 +61,7 @@ index 0000000..10453f7
 +#endif /* SDL_falcon_native_h_ */
 diff --git a/SDL/src/gpu/SDL_falcon_native.c b/SDL/src/gpu/SDL_falcon_native.c
 new file mode 100644
-index 0000000..f3b57e5
+index 000000000..f3b57e5da
 --- /dev/null
 +++ b/SDL/src/gpu/SDL_falcon_native.c
 @@ -0,0 +1,83 @@
@@ -149,10 +149,10 @@ index 0000000..f3b57e5
 +    }
 +}
 diff --git a/SDL/src/gpu/SDL_sysgpu.h b/SDL/src/gpu/SDL_sysgpu.h
-index f4fe878..b62e414 100644
+index 8eb0fe56a..e8155cdbf 100644
 --- a/SDL/src/gpu/SDL_sysgpu.h
 +++ b/SDL/src/gpu/SDL_sysgpu.h
-@@ -1119,6 +1119,13 @@ struct SDL_GPUDevice
+@@ -1217,6 +1217,13 @@ struct SDL_GPUDevice
      void (*FalconWriteTimestamp)(SDL_GPUCommandBuffer *commandBuffer, SDL_FalconTimestamps *timestamps, Uint32 index);
      void (*FalconResolveTimestamps)(SDL_GPUCommandBuffer *commandBuffer, SDL_FalconTimestamps *timestamps, Uint32 count);
      bool (*FalconReadTimestamps)(SDL_GPURenderer *driverData, SDL_FalconTimestamps *timestamps, Uint32 count, Uint64 *ticks);
@@ -167,10 +167,10 @@ index f4fe878..b62e414 100644
  
  #define ASSIGN_DRIVER_FUNC(func, name) \
 diff --git a/SDL/src/gpu/d3d12/SDL_gpu_d3d12.c b/SDL/src/gpu/d3d12/SDL_gpu_d3d12.c
-index f6cacfc..ab92f4a 100644
+index 08e9ef4e4..54a353d72 100644
 --- a/SDL/src/gpu/d3d12/SDL_gpu_d3d12.c
 +++ b/SDL/src/gpu/d3d12/SDL_gpu_d3d12.c
-@@ -9284,6 +9284,65 @@ static bool D3D12_FalconReadTimestamps(SDL_GPURenderer *driverData, SDL_FalconTi
+@@ -10794,6 +10794,65 @@ static bool D3D12_FalconReadTimestamps(SDL_GPURenderer *driverData, SDL_FalconTi
      return true;
  }
  
@@ -236,7 +236,7 @@ index f6cacfc..ab92f4a 100644
  static SDL_GPUDevice *D3D12_CreateDevice(bool debugMode, bool preferLowPower, SDL_PropertiesID props)
  {
      SDL_GPUDevice *result;
-@@ -9952,6 +10011,10 @@ static SDL_GPUDevice *D3D12_CreateDevice(bool debugMode, bool preferLowPower, SD
+@@ -11529,6 +11588,10 @@ static SDL_GPUDevice *D3D12_CreateDevice(bool debugMode, bool preferLowPower, SD
      result->FalconWriteTimestamp = D3D12_FalconWriteTimestamp;
      result->FalconResolveTimestamps = D3D12_FalconResolveTimestamps;
      result->FalconReadTimestamps = D3D12_FalconReadTimestamps;

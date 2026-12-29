@@ -2,11 +2,12 @@ cmake_minimum_required(VERSION 3.25)
 
 project(falcon_engine LANGUAGES C CXX)
 
-# Windows (D3D12, Vulkan), Linux (Vulkan) and macOS on Apple silicon (Metal).
+# Windows (D3D12, Vulkan), Linux (Vulkan), macOS on Apple silicon (Metal) and browsers (WebGPU, built
+# with Emscripten: a game, without the editor; cmake/FalconWeb.cmake).
 if(APPLE)
   enable_language(OBJC OBJCXX)
-elseif(NOT WIN32 AND NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
-  message(FATAL_ERROR "Falcon builds on Windows, Linux and macOS")
+elseif(NOT WIN32 AND NOT EMSCRIPTEN AND NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  message(FATAL_ERROR "Falcon builds on Windows, Linux, macOS and for browsers with Emscripten")
 endif()
 
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
@@ -44,10 +45,16 @@ set(CMAKE_LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lib")
 
 include(FalconCompiler)
+if(EMSCRIPTEN)
+  include(FalconWeb)
+endif()
 set(THREADS_PREFER_PTHREAD_FLAG ON)
 find_package(Threads REQUIRED)
 include(FalconSDL)
 include(FalconDeps)
+if(EMSCRIPTEN)
+  falcon_web_fix_dependencies()
+endif()
 include(FalconShaders)
 falcon_box3d_gpu()
 include(FalconUi)
@@ -56,6 +63,14 @@ include(FalconDlss)
 include(FalconSteamAudio)
 include(FalconMsQuic)
 include(FalconSteamworks)
+
+if(EMSCRIPTEN)
+  # (the tools that run while building are the host's: cmake/FalconWeb.cmake)
+  add_subdirectory(tools/cook)
+  add_subdirectory(engine)
+  add_subdirectory(runtime/web)
+  return()
+endif()
 
 enable_testing()
 

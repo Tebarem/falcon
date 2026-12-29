@@ -96,7 +96,7 @@ struct FastBody
     uint flags;
     float4 dq;
     uint id;
-    uint3 pad2;
+    uint pad2[3];
 };
 
 // A body's velocities in a substep before its contacts do anything (floats). Before the first one: what the impulses
@@ -175,10 +175,22 @@ struct Shape
     float fastMotion;  // moving further than this in a step it may pass through something
 };
 
+// (Three numbers in a row that don't start at a multiple of 16 bytes are three single ones, here and below: in SPIR-V and
+// WGSL a float3 would be put further on.)
 struct TreeNode  // (b3TreeNode)
 {
-    float3 lower;
-    float3 upper;
+    float lowers[3];
+    property float3 lower
+    {
+        get { return float3(lowers[0], lowers[1], lowers[2]); }
+        set { lowers[0] = newValue.x; lowers[1] = newValue.y; lowers[2] = newValue.z; }
+    }
+    float uppers[3];
+    property float3 upper
+    {
+        get { return float3(uppers[0], uppers[1], uppers[2]); }
+        set { uppers[0] = newValue.x; uppers[1] = newValue.y; uppers[2] = newValue.z; }
+    }
     uint flagIndex;
     uint shape;
 };
@@ -221,7 +233,12 @@ struct ContactState
 
 struct ManifoldPoint
 {
-    float3 anchorA;
+    float anchorAs[3];
+    property float3 anchorA
+    {
+        get { return float3(anchorAs[0], anchorAs[1], anchorAs[2]); }
+        set { anchorAs[0] = newValue.x; anchorAs[1] = newValue.y; anchorAs[2] = newValue.z; }
+    }
     float separation;
     float baseSeparation;
     uint featureId;
@@ -304,7 +321,16 @@ struct Constraint
     uint bodyA, bodyB;
     uint info;    // the points, CONSTRAINT_* and how many more manifolds of the same contact follow
     uint normal;  // (see packNormal)
-    uint3 anchors[2];  // (two points in each)
+    uint anchorWords[6];
+    uint3 anchors(uint pair)  // (two points in each)
+    {
+        return uint3(anchorWords[3 * pair], anchorWords[3 * pair + 1], anchorWords[3 * pair + 2]);
+    }
+    [mutating] void setAnchors(uint pair, uint3 value)
+    {
+        for (uint i = 0; i < 3; ++i)
+            anchorWords[3 * pair + i] = value[i];
+    }
     uint2 separation;
     uint2 normalMass;
     uint2 offset;
@@ -396,7 +422,11 @@ struct Push
     uint count, start, a, b;
 };
 
+#ifdef FALCON_PORTABLE  // (falcon_shaderc --kernels: neither WebGPU nor SDL_GPU has push constants)
+[[vk::binding(1, 1)]] ConstantBuffer<Push> push : register(b0);
+#else
 [[vk::push_constant]] ConstantBuffer<Push> push : register(b0);
+#endif
 [[vk::binding(0, 1)]] ConstantBuffer<StepParams> params : register(b1);
 
 [[vk::binding(0, 0)]] RWStructuredBuffer<Body> bodies : register(u0);
@@ -422,6 +452,12 @@ struct Push
 // (once contacts have their colors, in the claims' place)
 [[vk::binding(25, 0)]] RWStructuredBuffer<State> solverStates : register(u20);
 [[vk::binding(27, 0)]] RWStructuredBuffer<Unpushed> unpushed : register(u22);
+#ifdef FALCON_WGSL
+[[vk::binding(27, 0)]] RWStructuredBuffer<uint> unpushedWords : register(u22);  // (its atomics are on plain words)
+#define EXCHANGE_IF(buffer, index, expected, value, was) buffer.fxExchangeIf(index, expected, value, was)
+#else
+#define EXCHANGE_IF(buffer, index, expected, value, was) InterlockedCompareExchange(buffer[index], expected, value, was)
+#endif
 [[vk::binding(28, 0)]] RWStructuredBuffer<Impulses> impulses : register(u23);
 
 // (hulls: see gpu_world.c's packHull)

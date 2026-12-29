@@ -7993,6 +7993,26 @@ void EditorBridge::handle(const Json& m, const CameraState& camera)
                     why += " scatter nowhere";
             }
         }
+        // "within": seconds in which it may still come true (a busy machine's page or game is late), checked again and
+        // again, the page asked anew (without rects: test.mouse needs a test.probe of its own after this).
+        const uint64_t now = SDL_GetTicksNS();
+        if (!why.empty() && m.get("within") && scriptNext_ > 0) {
+            if (scriptRetryUntilNs_ == 0)
+                scriptRetryUntilNs_ = now + uint64_t(m.getNumber("within", 0) * 1e9);
+            if (now < scriptRetryUntilNs_) {
+                --scriptNext_;
+                scriptWait_ = 5;
+                scriptWaitUntilNs_ = now + 200'000'000ull;
+                if (m.get("probe")) {
+                    scriptWaitProbe_ = 600;
+                    JsonWriter w;
+                    w.beginObject().value("type", "editor.probe").beginArray("rects").endArray().value("reveal", false).endObject();
+                    ui_->send(w.str());
+                }
+                return;
+            }
+        }
+        scriptRetryUntilNs_ = 0;
         if (!why.empty()) {
             FX_ERROR("editor test: expectation failed:%s", why.c_str());
             testFailed_ = true;
@@ -9051,6 +9071,13 @@ void EditorBridge::update(const CameraState& camera)
     } else if (scriptWait_ > 0 || SDL_GetTicksNS() < scriptWaitUntilNs_) {
         if (scriptWait_ > 0)
             --scriptWait_;
+        else if (scriptFrameNs_) {
+            // (Only time is waited for: 30 frames a second do, and leave the machine to the tests beside this one.)
+            const uint64_t now = SDL_GetTicksNS(), next = std::min(scriptFrameNs_ + SDL_NS_PER_SECOND / 30, scriptWaitUntilNs_);
+            if (now < next)
+                SDL_DelayNS(next - now);
+        }
+        scriptFrameNs_ = SDL_GetTicksNS();
     } else if (connected_ && SDL_GetTicksNS() - connectedNs_ > 500'000'000ull && scriptNext_ < script_.size()) {
         if (scriptWaitGi_) {  // (its frames ran out first: what comes next sees the light still changing)
             FX_WARN("editor test: the GI probes were still updating when test.wait's frames ran out");

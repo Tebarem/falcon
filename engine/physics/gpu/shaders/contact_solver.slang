@@ -135,12 +135,20 @@ int3 toWarmUnits(float3 v)
 void addWarmStart(uint body, float3 v, float3 w)
 {
     int3 dv = toWarmUnits(v), dw = toWarmUnits(w);
+#ifdef FALCON_WGSL
+    for (uint k = 0; k < 3; ++k)
+    {
+        InterlockedAdd(unpushedWords[8 * body + k], asuint(dv[k]));
+        InterlockedAdd(unpushedWords[8 * body + 4 + k], asuint(dw[k]));
+    }
+#else
     InterlockedAdd(unpushed[body].v.x, dv.x);
     InterlockedAdd(unpushed[body].v.y, dv.y);
     InterlockedAdd(unpushed[body].v.z, dv.z);
     InterlockedAdd(unpushed[body].w.x, dw.x);
     InterlockedAdd(unpushed[body].w.y, dw.y);
     InterlockedAdd(unpushed[body].w.z, dw.z);
+#endif
 }
 
 // What is the same for all manifolds of a contact.
@@ -214,8 +222,8 @@ void prepareManifold(uint index, Manifold m, ContactMix c, uint more, Body a, Bo
         separations[i] = max(deepest, separation > -2 * slop ? max(separation, separationFloor) : separation);
         s.normal[i] = warm * m.normalImpulse[i];
     }
-    r.anchors[0] = packPair(anchors[0], anchors[1]);
-    r.anchors[1] = packPair(anchors[2], anchors[3]);
+    r.setAnchors(0, packPair(anchors[0], anchors[1]));
+    r.setAnchors(1, packPair(anchors[2], anchors[3]));
     r.separation = packHalves(separations);
 
     // (all with the rounded anchors: those are what the solver has)
@@ -333,14 +341,25 @@ bool findConstraint(uint i, out uint index)
                   : params.cpuManifoldCount + counters[COUNTER_COLOR_START + push.a] + i;
     return true;
 }
+// Where a color is dispatched by the last step's count (gpuChecksArgs) this one may have more: push.count threads go
+// round again then, which they may, the contacts of a color share no body.
+#ifdef FALCON_PORTABLE
+#define NEXT_ROUND(i) (push.b == 0 && push.count > 0 && (i += push.count) >= push.count)
+#else
+#define NEXT_ROUND(i) false
+#endif
 #define BY_COLOR(name, solve)                                                                                          \
     [shader("compute")]                                                                                                \
     [numthreads(64, 1, 1)]                                                                                             \
     void name(uint i : SV_DispatchThreadID)                                                                            \
     {                                                                                                                  \
         uint index;                                                                                                    \
-        if (findConstraint(i, index))                                                                                  \
+        do                                                                                                             \
+        {                                                                                                              \
+            if (!findConstraint(i, index))                                                                             \
+                break;                                                                                                 \
             solve(index);                                                                                              \
+        } while (NEXT_ROUND(i));                                                                                       \
     }
 BY_COLOR(pushContacts, pushConstraint)
 BY_COLOR(relaxContacts, relaxConstraint)
@@ -350,8 +369,12 @@ BY_COLOR(relaxContacts, relaxConstraint)
 void restituteContacts(uint i : SV_DispatchThreadID)
 {
     uint index;
-    if (findConstraint(i, index))
+    do
+    {
+        if (!findConstraint(i, index))
+            break;
         restituteConstraint(index);
+    } while (NEXT_ROUND(i));
 }
 
 // The overflow color, whose constraints do share bodies: the CPU's, then the GPU's.

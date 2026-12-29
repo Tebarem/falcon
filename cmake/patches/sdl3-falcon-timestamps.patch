@@ -1,6 +1,6 @@
 diff --git a/SDL/include/SDL3/SDL_falcon_timestamps.h b/SDL/include/SDL3/SDL_falcon_timestamps.h
 new file mode 100644
-index 0000000..1e2b505
+index 000000000..1e2b505fc
 --- /dev/null
 +++ b/SDL/include/SDL3/SDL_falcon_timestamps.h
 @@ -0,0 +1,55 @@
@@ -61,7 +61,7 @@ index 0000000..1e2b505
 +#endif /* SDL_falcon_timestamps_h_ */
 diff --git a/SDL/src/gpu/SDL_falcon_timestamps.c b/SDL/src/gpu/SDL_falcon_timestamps.c
 new file mode 100644
-index 0000000..7f8ddea
+index 000000000..7f8ddea0d
 --- /dev/null
 +++ b/SDL/src/gpu/SDL_falcon_timestamps.c
 @@ -0,0 +1,91 @@
@@ -157,7 +157,7 @@ index 0000000..7f8ddea
 +    return device->FalconReadTimestamps(device->driverData, timestamps, count, ticks);
 +}
 diff --git a/SDL/src/gpu/SDL_sysgpu.h b/SDL/src/gpu/SDL_sysgpu.h
-index 52d8e94..f4fe878 100644
+index 5b7246e8e..8eb0fe56a 100644
 --- a/SDL/src/gpu/SDL_sysgpu.h
 +++ b/SDL/src/gpu/SDL_sysgpu.h
 @@ -21,6 +21,7 @@
@@ -168,10 +168,10 @@ index 52d8e94..f4fe878 100644
  
  #ifndef SDL_GPU_DRIVER_H
  #define SDL_GPU_DRIVER_H
-@@ -1108,6 +1109,16 @@ struct SDL_GPUDevice
+@@ -1206,6 +1207,16 @@ struct SDL_GPUDevice
+     bool validate_feature_depth_clamp_disabled;
      bool validate_feature_anisotropy_disabled;
-     Uint32 max_viewport_width;
-     Uint32 max_viewport_height;
+     bool validate_feature_vertex_storage_write_disabled;
 +
 +    // Falcon timestamp queries (SDL_falcon_timestamps.h): set by the D3D12 and Vulkan
 +    // backends after ASSIGN_DRIVER, NULL elsewhere.
@@ -186,10 +186,10 @@ index 52d8e94..f4fe878 100644
  
  #define ASSIGN_DRIVER_FUNC(func, name) \
 diff --git a/SDL/src/gpu/d3d12/SDL_gpu_d3d12.c b/SDL/src/gpu/d3d12/SDL_gpu_d3d12.c
-index 14b67c3..f6cacfc 100644
+index 9ebbaa274..08e9ef4e4 100644
 --- a/SDL/src/gpu/d3d12/SDL_gpu_d3d12.c
 +++ b/SDL/src/gpu/d3d12/SDL_gpu_d3d12.c
-@@ -170,6 +170,7 @@ static const IID D3D_IID_ID3D12CommandAllocator = { 0x6102dee4, 0xaf59, 0x4b09,
+@@ -179,13 +179,13 @@ static const IID D3D_IID_ID3D12CommandAllocator = { 0x6102dee4, 0xaf59, 0x4b09,
  static const IID D3D_IID_ID3D12CommandList = { 0x7116d91c, 0xe7e4, 0x47ce, { 0xb8, 0xc6, 0xec, 0x81, 0x68, 0xf4, 0x37, 0xe5 } };
  static const IID D3D_IID_ID3D12GraphicsCommandList = { 0x5b160d0f, 0xac1b, 0x4185, { 0x8b, 0xa8, 0xb3, 0xae, 0x42, 0xa5, 0xa4, 0x55 } };
  static const IID D3D_IID_ID3D12Fence = { 0x0a753dcf, 0xc4d8, 0x4b91, { 0xad, 0xf6, 0xbe, 0x5a, 0x60, 0xd9, 0x5a, 0x76 } };
@@ -197,9 +197,16 @@ index 14b67c3..f6cacfc 100644
  static const IID D3D_IID_ID3D12RootSignature = { 0xc54a6b66, 0x72df, 0x4ee8, { 0x8b, 0xe5, 0xa9, 0x46, 0xa1, 0x42, 0x92, 0x14 } };
  static const IID D3D_IID_ID3D12CommandSignature = { 0xc36a797c, 0xec80, 0x4f0a, { 0x89, 0x85, 0xa7, 0xb2, 0x47, 0x50, 0x82, 0xd1 } };
  static const IID D3D_IID_ID3D12PipelineState = { 0x765a30f3, 0xf624, 0x4c6f, { 0xa8, 0x28, 0xac, 0xe9, 0x48, 0x62, 0x24, 0x45 } };
-@@ -9149,6 +9150,140 @@ static void D3D12_INTERNAL_DrainInfoQueueMessages(D3D12Renderer *renderer)
- }
+ static const IID D3D_IID_ID3D12Debug = { 0x344488b7, 0x6846, 0x474b, { 0xb9, 0x89, 0xf0, 0x27, 0x44, 0x82, 0x45, 0xe0 } };
+ static const IID D3D_IID_ID3D12InfoQueue = { 0x0742a90b, 0xc387, 0x483f, { 0xb9, 0x46, 0x30, 0xa7, 0xe4, 0xe6, 0x14, 0x58 } };
+ static const IID D3D_IID_ID3D12InfoQueue1 = { 0x2852dd88, 0xb484, 0x4c0c, { 0xb6, 0xb1, 0x67, 0x16, 0x85, 0x00, 0xe6, 0x00 } };
+-static const IID D3D_IID_ID3D12QueryHeap = { 0x0d9658ae, 0xed45, 0x469e, {0xa6, 0x1d, 0x97, 0x0e, 0xc5, 0x83, 0xca, 0xb4 } };
+ 
+ static const GUID D3D_CLSID_ID3D12SDKConfiguration = { 0x7cda6aca, 0xa03e, 0x49c8, { 0x94, 0x58, 0x03, 0x34, 0xd2, 0x0e, 0x07, 0xce } };
+ static const GUID D3D_CLSID_ID3D12Debug = { 0xf2352aeb, 0xdd84, 0x49fe, { 0xb9, 0x7b, 0xa9, 0xdc, 0xfd, 0xcc, 0x1b, 0x4f } };
+@@ -10660,6 +10660,140 @@ static XrResult D3D12_CreateXRSession(
  #endif
+ }
  
 +// Falcon timestamp queries (SDL_falcon_timestamps.h): a timestamp query heap resolved into a
 +// readback buffer that stays in COPY_DEST, so no barriers are needed.
@@ -338,7 +345,7 @@ index 14b67c3..f6cacfc 100644
  static SDL_GPUDevice *D3D12_CreateDevice(bool debugMode, bool preferLowPower, SDL_PropertiesID props)
  {
      SDL_GPUDevice *result;
-@@ -9810,6 +9945,13 @@ static SDL_GPUDevice *D3D12_CreateDevice(bool debugMode, bool preferLowPower, SD
+@@ -11388,6 +11522,13 @@ static SDL_GPUDevice *D3D12_CreateDevice(bool debugMode, bool preferLowPower, SD
      }
  
      ASSIGN_DRIVER(D3D12)
@@ -353,11 +360,11 @@ index 14b67c3..f6cacfc 100644
      result->shader_formats = shaderFormats;
      result->debug_mode = debugMode;
 diff --git a/SDL/src/gpu/vulkan/SDL_gpu_vulkan.c b/SDL/src/gpu/vulkan/SDL_gpu_vulkan.c
-index 4a1f6b6..d1a8668 100644
+index f5c7dc1d8..425c633a5 100644
 --- a/SDL/src/gpu/vulkan/SDL_gpu_vulkan.c
 +++ b/SDL/src/gpu/vulkan/SDL_gpu_vulkan.c
-@@ -12790,6 +12790,112 @@ static bool VULKAN_PrepareDriver(SDL_VideoDevice *_this, SDL_PropertiesID props)
-     return result;
+@@ -14210,6 +14210,112 @@ static XrResult VULKAN_CreateXRSession(
+ #endif
  }
  
 +// Falcon timestamp queries (SDL_falcon_timestamps.h): a timestamp query pool, reset in the
@@ -469,7 +476,7 @@ index 4a1f6b6..d1a8668 100644
  static SDL_GPUDevice *VULKAN_CreateDevice(bool debugMode, bool preferLowPower, SDL_PropertiesID props)
  {
      VulkanRenderer *renderer;
-@@ -12935,6 +13041,13 @@ static SDL_GPUDevice *VULKAN_CreateDevice(bool debugMode, bool preferLowPower, S
+@@ -14444,6 +14550,13 @@ static SDL_GPUDevice *VULKAN_CreateDevice(bool debugMode, bool preferLowPower, S
      // FIXME: just move this into this function
      result = (SDL_GPUDevice *)SDL_calloc(1, sizeof(SDL_GPUDevice));
      ASSIGN_DRIVER(VULKAN)
@@ -484,35 +491,10 @@ index 4a1f6b6..d1a8668 100644
      result->driverData = (SDL_GPURenderer *)renderer;
      result->shader_formats = SDL_GPU_SHADERFORMAT_SPIRV;
 diff --git a/SDL/src/gpu/vulkan/SDL_gpu_vulkan_vkfuncs.h b/SDL/src/gpu/vulkan/SDL_gpu_vulkan_vkfuncs.h
-index a56beff..92e1577 100644
+index 518523311..57e41a5ba 100644
 --- a/SDL/src/gpu/vulkan/SDL_gpu_vulkan_vkfuncs.h
 +++ b/SDL/src/gpu/vulkan/SDL_gpu_vulkan_vkfuncs.h
-@@ -90,6 +90,8 @@ VULKAN_DEVICE_FUNCTION(vkCmdBindDescriptorSets)
- VULKAN_DEVICE_FUNCTION(vkCmdBindIndexBuffer)
- VULKAN_DEVICE_FUNCTION(vkCmdBindPipeline)
- VULKAN_DEVICE_FUNCTION(vkCmdBindVertexBuffers)
-+VULKAN_DEVICE_FUNCTION(vkCmdResetQueryPool)
-+VULKAN_DEVICE_FUNCTION(vkCmdWriteTimestamp)
- VULKAN_DEVICE_FUNCTION(vkCmdBlitImage)
- VULKAN_DEVICE_FUNCTION(vkCmdClearAttachments)
- VULKAN_DEVICE_FUNCTION(vkCmdClearColorImage)
-@@ -118,6 +120,7 @@ VULKAN_DEVICE_FUNCTION(vkCreateDescriptorPool)
- VULKAN_DEVICE_FUNCTION(vkCreateDescriptorSetLayout)
- VULKAN_DEVICE_FUNCTION(vkCreateFence)
- VULKAN_DEVICE_FUNCTION(vkCreateFramebuffer)
-+VULKAN_DEVICE_FUNCTION(vkCreateQueryPool)
- VULKAN_DEVICE_FUNCTION(vkCreateComputePipelines)
- VULKAN_DEVICE_FUNCTION(vkCreateGraphicsPipelines)
- VULKAN_DEVICE_FUNCTION(vkCreateImage)
-@@ -138,6 +141,7 @@ VULKAN_DEVICE_FUNCTION(vkDestroyFramebuffer)
- VULKAN_DEVICE_FUNCTION(vkDestroyImage)
- VULKAN_DEVICE_FUNCTION(vkDestroyImageView)
- VULKAN_DEVICE_FUNCTION(vkDestroyPipeline)
-+VULKAN_DEVICE_FUNCTION(vkDestroyQueryPool)
- VULKAN_DEVICE_FUNCTION(vkDestroyPipelineCache)
- VULKAN_DEVICE_FUNCTION(vkDestroyPipelineLayout)
- VULKAN_DEVICE_FUNCTION(vkDestroyRenderPass)
-@@ -151,6 +155,7 @@ VULKAN_DEVICE_FUNCTION(vkFreeMemory)
+@@ -158,6 +158,7 @@ VULKAN_DEVICE_FUNCTION(vkFreeMemory)
  VULKAN_DEVICE_FUNCTION(vkGetDeviceQueue)
  VULKAN_DEVICE_FUNCTION(vkGetPipelineCacheData)
  VULKAN_DEVICE_FUNCTION(vkGetFenceStatus)

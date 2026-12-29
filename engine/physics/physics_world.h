@@ -35,7 +35,7 @@ struct PhysicsConfig {
     uint32_t maxBodies = 4096;  // dynamic bodies (boxes and spheres); the oldest is recycled
     int maxSpheres = -1;        // of those, the spheres (-1: half)
     uint32_t workers = 0;       // Box3D workers on the job system (0 = all job threads)
-    // Steps with at least so many awake contacts run on the GPU (Windows; -1: never). Not the same bit
+    // Steps with at least so many awake contacts run on the GPU (-1: never). Not the same bit
     // for bit as the CPU's, nor between GPUs: not for rollback, nor by itself with a fixed step (update).
     int gpuContacts = kGpuContacts;
     static constexpr int kGpuContacts = 25000;  // (about where the GPU starts to win)
@@ -486,7 +486,7 @@ private:
     Counts counts_;            // of the last one published
     uint64_t launch_ = 0;      // background steps begun
     bool pending_ = false;     // one begun is not published yet
-    bool background_ = true, gpuWanted_ = false;
+    bool background_ = true, behind_ = false;
     // Between two background steps' results: the render's time since the last ones, and how long that
     // takes (a step's time, or longer where they can't keep up: the bodies still move every frame then).
     float before_[2] = {};  // the last frames' lengths
@@ -609,6 +609,8 @@ private:
     std::vector<b3BodyId> lockedBodies_;  // that had locks at some time (setBodyLocks)
     void holdLocks();
     bool gpuMade_ = false;
+    uint32_t updates_ = 0;
+    bool gpuFailed_ = false;  // (useGpuWhenBig: there is none here)
     int gpuLater_ = -1;  // the contacts from which the GPU steps, once there is a world big enough for it (-1: not by itself)
     struct GpuMaking;
     std::unique_ptr<GpuMaking> gpuMaking_;  // (its device, made on a thread of its own)

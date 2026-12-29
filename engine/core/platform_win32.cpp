@@ -176,6 +176,8 @@ ProcessMemory processMemory()
     return m;
 }
 
+void waitForDisplayFrame() {}
+
 double msSinceProcessStart()
 {
     FILETIME creation, exit, kernel, user, now;

@@ -81,7 +81,7 @@ public sealed class BenchGame : Game
     {
         ulong frame = Time.Frame;
         Steady((float)Time.Total);
-        if (frame == 300 || frame == 600)
+        if (frame >= 300 && frame < 700 && frame % 30 == 0)  // (the best counts: a core's clock and who shares it vary by 1.6)
             TimeCalls();
         if (frame == 700)
             _allocStart = Performance.ManagedAllocatedBytes;

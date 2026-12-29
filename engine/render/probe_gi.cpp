@@ -59,7 +59,7 @@ bool ProbeGi::init(const GpuDevice& gpu, const ScenePak& pak, VirtualTextureSyst
     pak_ = &pak;
     vt_ = &vt;
     const SDL_GPUTextureUsageFlags usage = SDL_GPU_TEXTUREUSAGE_SAMPLER | SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_SIMULTANEOUS_READ_WRITE;
-    for (SDL_GPUTextureFormat f : {SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT, SDL_GPU_TEXTUREFORMAT_R16G16_FLOAT})
+    for (SDL_GPUTextureFormat f : {SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT, kReadWriteRg16Float})
         if (!SDL_GPUTextureSupportsFormat(device_, f, SDL_GPU_TEXTURETYPE_2D, usage)) {
             FX_WARN("probe gi: the GPU can't read and write 16-bit float storage textures in one pass; no probe GI");
             return false;
@@ -84,7 +84,7 @@ bool ProbeGi::init(const GpuDevice& gpu, const ScenePak& pak, VirtualTextureSyst
     };
     irradiance_ = texture(SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT, kTilesX * kIrradianceTile, kTilesY * kIrradianceTile,
                           "probe irradiance");
-    distance_ = texture(SDL_GPU_TEXTUREFORMAT_R16G16_FLOAT, kTilesX * kDistanceTile, kTilesY * kDistanceTile, "probe distance");
+    distance_ = texture(kReadWriteRg16Float, kTilesX * kDistanceTile, kTilesY * kDistanceTile, "probe distance");
     data_ = texture(SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT, kTilesX, kTilesY, "probe data");
     SDL_GPUBufferCreateInfo b = {SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ | SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_WRITE,
                                  kMaxEntries * kRays * 16, 0};
@@ -371,6 +371,35 @@ void ProbeGi::warmUp()
     changedQueue_.clear();
 }
 
+// Up to kWarmRounds updates of every awake probe, each round after the one before it.
+void ProbeGi::settleAll()
+{
+    entries_.clear();
+    for (uint32_t r = 0; r < kWarmRounds && awake_ > 0; ++r) {
+        for (uint32_t p = 0; p < kAllProbes; ++p) {
+            if (age_[p] >= kSleepAge)
+                continue;
+            uint32_t entry = key(p / kProbes, p % kProbes);
+            if (fresh_[p]) {
+                fresh_[p] = 0;
+                setAge(p, 0);
+                entry |= kEntryFresh;
+            }
+            entries_.push_back(entry | uint32_t(age_[p]) << kEntryAgeShift);
+            setAge(p, age_[p] + 1u);
+            if (entries_.size() - (batchEnds_.empty() ? 0 : batchEnds_.back()) == kMaxEntries)
+                batchEnds_.push_back(uint32_t(entries_.size()));
+        }
+        if (!entries_.empty() && (batchEnds_.empty() || batchEnds_.back() != entries_.size()))
+            batchEnds_.push_back(uint32_t(entries_.size()));  // (a probe once a batch)
+    }
+    std::fill(boost_.begin(), boost_.end(), uint8_t(0));
+    std::fill(queued_.begin(), queued_.end(), uint8_t(0));
+    freshQueue_.clear();
+    freshHead_ = 0;
+    changedQueue_.clear();
+}
+
 void ProbeGi::update(SDL_GPUCommandBuffer* cmd, const SceneBvh& bvh, const LightSystem& lights, const GiSettings& settings)
 {
     ready_ = false;
@@ -410,6 +439,7 @@ void ProbeGi::update(SDL_GPUCommandBuffer* cmd, const SceneBvh& bvh, const Light
     for (uint32_t c = 0; c < kCascades; ++c)
         place(c);
     const bool warm = warm_;
+    batchEnds_.clear();
     if (warm) {
         warmUp();
         boostAll_ = pendingRegion_ = pendingWake_ = false;
@@ -461,9 +491,14 @@ void ProbeGi::update(SDL_GPUCommandBuffer* cmd, const SceneBvh& bvh, const Light
         }
         if (settings.hold)
             entries_.clear();
+        else if (settings.settle)
+            settleAll();
         else
             schedule();
     }
+    if (batchEnds_.empty())
+        for (uint32_t end = 0; end < entries_.size();)
+            batchEnds_.push_back(end = std::min(end + kMaxEntries, uint32_t(entries_.size())));
     lastUpdates_ = uint32_t(entries_.size());
 
     for (uint32_t c = 0; c < kCascades; ++c) {
@@ -504,7 +539,7 @@ void ProbeGi::update(SDL_GPUCommandBuffer* cmd, const SceneBvh& bvh, const Light
     u.memory[2] = kMinFrontFace;
 
     FX_GPU_SECTION(cmd, "probe GI");
-    u.params[0] = std::min(entries, kMaxEntries);
+    u.params[0] = batchEnds_.empty() ? 0 : batchEnds_[0];
     SDL_PushGPUComputeUniformData(cmd, 0, &u, sizeof(u));
     if (resets > 0) {
         FX_GPU_PASS(cmd, "probe reset");
@@ -516,9 +551,9 @@ void ProbeGi::update(SDL_GPUCommandBuffer* cmd, const SceneBvh& bvh, const Light
         SDL_DispatchGPUCompute(pass, (resets + 63) / 64, 1, 1);
         SDL_EndGPUComputePass(pass);
     }
-    // Batches of kMaxEntries (more than one only in a warm-up), each after the previous one's light.
-    for (uint32_t first = 0; first < entries; first += kMaxEntries) {
-        const uint32_t n = std::min(entries - first, kMaxEntries);
+    // Batches of kMaxEntries at most (one, but in a warm-up or to settle), each after the previous one's light.
+    for (size_t b = 0; b < batchEnds_.size(); ++b) {
+        const uint32_t first = b ? batchEnds_[b - 1] : 0, n = batchEnds_[b] - first;
         if (first > 0) {
             u.params[0] = n;
             u.batch[0] = first;

@@ -38,9 +38,11 @@
 #include <flecs.h>
 
 #define NETHOST_USE_AS_STATIC
+#if !defined(__EMSCRIPTEN__)
 #include <coreclr_delegates.h>
 #include <hostfxr.h>
 #include <nethost.h>
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -2412,6 +2414,7 @@ bool isManagedImage(const std::string& path)
     return read(directories + 14 * 8, &clrHeader, 4) && clrHeader != 0;
 }
 
+#if !defined(__EMSCRIPTEN__)
 // hostfxr's strings: UTF-16 on Windows, UTF-8 elsewhere (char_t), as the OS names files.
 std::basic_string<char_t> hostString(const std::filesystem::path& p) { return p.native(); }
 // A literal in hostfxr's strings (wide on Windows, UTF-8 elsewhere).
@@ -2419,6 +2422,7 @@ std::basic_string<char_t> hostString(const std::filesystem::path& p) { return p.
 #define FX_HOST_STR(s) L##s
 #else
 #define FX_HOST_STR(s) s
+#endif
 #endif
 
 }  // namespace
@@ -2629,7 +2633,7 @@ bool ScriptHost::beginLoad(const char* gamePath, bool hotReload)
 
     // Runtime start (JIT) or image load (AOT), then Falcon.Engine's Initialize (loads and
     // registers the game): all of it off the main thread.
-    loader_ = std::thread([this] {
+    const auto load = [this] {
         loadOk_ = jit_ ? loadJit() : loadAot();
         if (!loadOk_)
             return;
@@ -2641,7 +2645,12 @@ bool ScriptHost::beginLoad(const char* gamePath, bool hotReload)
             return;
         }
         FX_INFO("script: game code loaded (%.1f ms)", double(SDL_GetTicksNS() - t0) * 1e-6);
-    });
+    };
+#if defined(__EMSCRIPTEN__)
+    load();  // (NativeAOT's runtime for WebAssembly runs on one thread: this one, which calls the game)
+#else
+    loader_ = std::thread(load);
+#endif
     return true;
 }
 
@@ -2666,6 +2675,10 @@ bool ScriptHost::loadAot()
 
 bool ScriptHost::loadJit()
 {
+#if defined(__EMSCRIPTEN__)
+    FX_ERROR("script: a browser has no .NET runtime to host");
+    return false;
+#else
     FX_ZONE_CAT("ScriptHost::loadJit", Scripts);
     const uint64_t t0 = SDL_GetTicksNS();
     // Falcon.Engine is loaded from a shadow copy: a loaded assembly file stays locked, and the
@@ -2724,6 +2737,7 @@ bool ScriptHost::loadJit()
     }
     FX_INFO("script: CoreCLR up, %s (%.1f ms)", engineDll.string().c_str(), double(SDL_GetTicksNS() - t0) * 1e-6);
     return true;
+#endif
 }
 
 void ScriptHost::addScripts(uint64_t entity, const std::vector<ScriptEntry>& scripts)
@@ -2908,8 +2922,9 @@ std::string ScriptHost::netStatus()
         return {};
     std::string buffer(4096, '\0');
     int32_t n = managed_.netStatus(buffer.data(), int32_t(buffer.size()));
-    if (n < 0) {
-        buffer.resize(size_t(-n));
+    // (Written anew each time, with longer numbers perhaps: some room to spare.)
+    for (int i = 0; i < 4 && n < 0; ++i) {
+        buffer.resize(size_t(-n) + size_t(-n) / 4);
         n = managed_.netStatus(buffer.data(), int32_t(buffer.size()));
     }
     return n > 0 ? buffer.substr(0, size_t(n)) : std::string();

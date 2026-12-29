@@ -1,4 +1,4 @@
-# SDL_GPU notes (SDL 3.4.18 + the external-texture patch)
+# SDL_GPU notes (the SDL fork, Tebarem/SDL)
 
 Facts verified against SDL source or measured on hardware (AMD RX 9060 XT, Windows 11).
 The renderer design depends on them.
@@ -64,6 +64,40 @@ Not yet run on Apple hardware: compiled by Apple's `metal` in CI (`metal-shaders
   (`newLibraryWithSource`, default options); the entry point is SPIRV-Cross's `main0`.
 - Limits on Apple GPUs to keep in mind: 16 samplers per stage (SDL_GPU's own limit everywhere),
   31 buffers per stage including vertex buffers from 14, 2048 texture array layers.
+
+## WebGPU
+
+The fork's backend, with `cmake/patches/sdl3-falcon-webgpu.patch`. Shaders are WGSL, which `falcon_shaderc` has Slang
+make and then puts right (`tools/shaderc/wgsl.cpp`): SDL's bindings, and what WGSL is stricter about.
+
+- Bindings: a compute shader has its sampled textures (texture 2k, sampler 2k + 1), read-only storage textures and
+  buffers in group 0, what it writes in group 1 and uniforms in group 2; a vertex shader has groups 0 and 1, a
+  fragment shader 2 and 3.
+- A storage texture can be read and written in one shader only as r32 (float, uint) without the tier 2 formats, and
+  never as rg16float. `gpu::kReadWriteRg16Float` is rgba16float there.
+- At most 8 storage textures a stage, 256 bytes to a row of a texture copy, 4 to a buffer copy's offsets.
+- Vertex outputs and fragment inputs are matched by location, so a fragment shader that leaves one out still counts it.
+- A pipeline is made with bind group layouts, which depend on what is bound (does the format filter?). The backend
+  takes them from the shader's WGSL and has the browser compile the pipeline as it is created, beside the
+  others; one whose bindings turn out different is made again at its first use. Made at first use, all of
+  them, the first explosion took 1.3 s.
+- A buffer that a shader has atomics on is read with `atomicLoad`, and on D3D12 that is itself an atomic operation. Four of
+  them by each thread of `cs_expand`, all on the same counters, took 2.9 ms instead of 0.1: one thread of a group reads
+  such counters for all (`#ifdef FALCON_WGSL` in `cluster_expand.slang`, `vsm_pages.slang`).
+- The device belongs to the browser's main thread, and so does everything that uses it.
+- The canvas' texture is gone once the thread is given back to the browser, which any wait does. A frame is drawn to a
+  texture of the backend's own and copied to the canvas as it is submitted.
+- A fence is signalled only while the browser has the thread: waiting for one gives it back (JSPI), and sleeps
+  (`wgpuInstanceWaitAny` with a timeout) rather than ask again and again. The backend's submitted command buffers are in
+  no order, so a wait for a free frame is for any of them: for the first of the list it left one frame in flight.
+- What a frame costs there is mostly commands: Chrome's GPU process checks and translates each, one after the other.
+  An indirect dispatch costs a second one that checks its arguments (`gpuChecksArgs`: the physics solver dispatches its
+  colors directly, by the last step's counts), and a buffer write a copy of its own (pushed uniforms go up in one).
+- A dispatch of more than 65535 groups in one dimension is left out without an error: `groupRows` in `culling.slang`.
+- The physics' compute (`engine/physics/gpu/gpu_device_webgpu.cpp`) doesn't go through SDL: its kernels use up to 13
+  storage buffers. Its lists go to the main thread, and `std::atomic`'s `wait` is no way to wait for one there:
+  Emscripten's sleeps for up to 8 ms at a time (`emscripten_futex_wait` doesn't). The backend gives
+  it the `WGPUDevice` as the property `SDL.gpu.device.webgpu.device`.
 
 ## Synchronization
 

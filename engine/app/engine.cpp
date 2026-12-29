@@ -1017,6 +1017,8 @@ struct Process {
     std::string preloadedPath;            // (its path: the pak borrows it)
     SimRecorder sim;                      // --sim-record / --sim-replay / --sim-input-demo
     std::vector<void*> netClients;        // --net-clients' processes (and the editor's Play's)
+    uint64_t netClientsIn = 0;            // the frame by which the host had answered them all (--frames counts from there)
+    bool netClientsMet = false;
     // The game's network as the command line has it (setNetwork's): the editor's Play with clients
     // replaces it for that play, and puts it back after.
     net::Conditions netConditions;
@@ -1422,6 +1424,8 @@ int runScene(Process& p, const EngineConfig& config, ScenePak& pak, const bool h
             pc.maxSpheres = config.maxSpheres;
             pc.gpuContacts = config.simRecord || config.simReplay ? -1 : config.gpuContacts;  // (their runs are the same bit for bit)
             pc.gpuNow = config.gpuContactsSet;
+            if (pc.gpuNow && pc.gpuContacts >= 0 && !config.server)
+                gpu.waitForDevice();  // (steps on the GPU may run on the renderer's)
             pc.background = config.backgroundPhysics;
             pc.paced = config.pacedPhysics;
             if (!physics.init(pak, scene, pc))
@@ -1620,7 +1624,12 @@ int runScene(Process& p, const EngineConfig& config, ScenePak& pak, const bool h
             settings.reflections = uint32_t(config.audioReflections);
         audio.applySettings(settings);
         ac.synchronousReflections = ac.nullDevice && config.fixedTimestep;
-        audioStart = std::async(std::launch::async, [&audio, ac] { return audio.init(ac); });
+#if defined(__EMSCRIPTEN__)
+        constexpr std::launch how = std::launch::deferred;  // (the page's audio belongs to the main thread)
+#else
+        constexpr std::launch how = std::launch::async;
+#endif
+        audioStart = std::async(how, [&audio, ac] { return audio.init(ac); });
     }
     const bool server = config.server;
     if (firstScene && !server) {
@@ -1629,7 +1638,7 @@ int runScene(Process& p, const EngineConfig& config, ScenePak& pak, const bool h
             return 1;
         if (ui.active())
             ui.beginPage(gpu.get());
-        if (!gpu.attachWindow(window))
+        if (!gpu.attachWindow(window, config.hidden && !ui.active()))
             return 1;
         boot::mark("gpu attached");
         if (ui.active())
@@ -2117,7 +2126,13 @@ int runScene(Process& p, const EngineConfig& config, ScenePak& pak, const bool h
     std::vector<InstanceUpdate> instanceRows;
     std::vector<float3> simFocus;  // the view's position and the game's characters' (terrain loads around them)
     // A server's frames: at most one per tick (nothing to draw: it waits for the next tick).
-    uint64_t serverNextNs = SDL_GetTicksNS();
+    uint64_t nextFrameNs = SDL_GetTicksNS();
+    const auto paceTo60 = [&] {
+        const uint64_t tickNs = 1'000'000'000ull / 60;
+        nextFrameNs = std::max(nextFrameNs + tickNs, SDL_GetTicksNS() - tickNs);
+        if (const uint64_t now = SDL_GetTicksNS(); nextFrameNs > now && !config.fixedTimestep)
+            SDL_DelayPrecise(nextFrameNs - now);
+    };
 
     // The view: the main camera entity in Play, on the Game tab and in the game; else the fly camera.
     bool mainCameraView = false;
@@ -2130,6 +2145,7 @@ int runScene(Process& p, const EngineConfig& config, ScenePak& pak, const bool h
     };
     std::unordered_map<flecs::entity_t, WorldTransform> movedLights;  // --moving-lights: where each started
     while (running) {
+        platform::waitForDisplayFrame();
         {
             float world[3][4];
             CameraComponent c;
@@ -2217,6 +2233,11 @@ int runScene(Process& p, const EngineConfig& config, ScenePak& pak, const bool h
         // (Nor what a probe costs on this GPU, unless asked for: --gi-budget.)
         settings.gi.gpuBudgetMs = config.giBudgetMs >= 0.0f ? config.giBudgetMs
                                   : config.fixedTimestep || config.editorScript || usePreview ? 0.0f : 2.0f;
+        // A picture's scene stands still while the light settles, and nobody watches: in some frames, not hundreds.
+        // (Not with --capture-shadows: a game's camera takes the usual wait to come to rest, and pictures are compared.)
+        // Not before the textures are there: the probes' rays see them.
+        settings.gi.settle = settings.gi.gpuBudgetMs == 0.0f && hasScene && vt.idle() && !(terrain.valid() && terrain.loading()) &&
+                             ((config.capturePath && !config.captureSequence && !config.captureShadows && frame > config.captureFrame) || (useEditor && editor.waitsForGi()));
         settings.gi.asyncTopLevel = settings.gi.gpuBudgetMs > 0.0f;  // (paced GI: frames that need not repeat)
         if (!config.fixedTimestep) {
             if ((ui.gameKeyboard() || useEditor) && !mainCameraView)  // the editor camera only flies while right-dragging
@@ -2578,11 +2599,10 @@ int runScene(Process& p, const EngineConfig& config, ScenePak& pak, const bool h
                     terrain.stream(simFocus, config.terrainRadius);
                 }
             }
-            const uint64_t tickNs = 1'000'000'000ull / 60;
-            serverNextNs = std::max(serverNextNs + tickNs, SDL_GetTicksNS() - tickNs);
-            if (const uint64_t now = SDL_GetTicksNS(); serverNextNs > now && !config.fixedTimestep)
-                SDL_DelayPrecise(serverNextNs - now);
+            paceTo60();
         } else {
+        if (config.hidden && config.netChild)  // (a test's client, that nobody sees: not as fast as it can)
+            paceTo60();
         if (config.hidden) {
             // Hidden (tests): no swapchain image (Vulkan has none for a hidden window), so the
             // frame goes to an offscreen texture of the same format and size, and waiting for
@@ -2793,7 +2813,7 @@ int runScene(Process& p, const EngineConfig& config, ScenePak& pak, const bool h
                                (settings.post.taa || settings.post.upscaler != Upscaler::Off);
         const uint32_t idleNeeded = taaActive ? std::max(64u, 4 * renderer.jitterPhaseCount()) : 8;
         const bool settled = streamingIdleFrames >= idleNeeded &&
-                             (!taaActive || renderer.jitterPhase() == config.capturePhase % renderer.jitterPhaseCount());
+                             (!taaActive || renderer.atPhase(config.capturePhase));
         if (useScripts)  // (a game's loading screen waits on these)
             scripts.setStreaming((terrainIdle ? 0u : 1u) | (vt.idle() ? 0u : 2u) |
                                  (naive || !hasScene || renderer.shadowsSettled() ? 0u : 4u) | (naive || !hasScene || renderer.giSettled() ? 0u : 8u));
@@ -3160,7 +3180,15 @@ int runScene(Process& p, const EngineConfig& config, ScenePak& pak, const bool h
                 exitCode = 1;
             }
         }
-        if (config.exitAfterFrames && frame >= config.exitAfterFrames) {
+        // A host's --frames begin when its client processes are in (or refused): on a busy machine one may take half a
+        // minute to start, and would find the host gone.
+        if (config.netClients && config.exitAfterFrames && !p.netClientsMet && frame % 30 == 0) {
+            const std::string status = scripts.netStatus();
+            p.netClientsIn = frame;
+            p.netClientsMet = (!status.empty() && Json::parse(status).getNumber("answered", 0) >= config.netClients) ||
+                              SDL_GetTicksNS() - p.startTicks > 90'000'000'000ull;
+        }
+        if (config.exitAfterFrames && frame >= config.exitAfterFrames + p.netClientsIn && (!config.netClients || p.netClientsMet)) {
             p.nextScene.clear();
             running = false;
             if (config.terrainCheck && terrain.valid() && terrain.endless()) {
@@ -3771,10 +3799,12 @@ int runEngine(const EngineConfig& config)
             // a progress window when it isn't.
             const std::string relative = std::filesystem::path(scene).lexically_relative(project.dir).generic_string();
             boot::mark("project read");
+#if !defined(__EMSCRIPTEN__)  // (a page has its scenes cooked, and not what they were cooked from)
             if (!cookSceneWithProgress(project, relative, c.hidden, error)) {
                 FX_ERROR("%s", error.c_str());
                 return 1;
             }
+#endif
             boot::mark("scene cook checked");
             c.scenePath = scene.c_str();
             c.projectPath = project.dir.c_str();

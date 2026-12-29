@@ -2,6 +2,8 @@
 
 #include "anim/anim_tasks.h"
 
+#include <algorithm>
+
 namespace fx::anim {
 
 void TaskSystem::init(const Skeleton* skeleton)

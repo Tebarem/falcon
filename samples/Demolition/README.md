@@ -11,6 +11,8 @@ build\profile\bin\falcon.exe --editor --project samples\Demolition
 
 Then press Play. Once the editor has opened it, it also runs on its own (without `--editor`).
 
+It runs in a browser too, with WebGPU (`./build.ps1 -Preset web -Run`; "In a browser" in `docs/building.md`).
+
 | Key | |
 |---|---|
 | Left mouse button | a charge where it points |

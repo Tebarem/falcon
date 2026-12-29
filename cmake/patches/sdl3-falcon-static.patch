@@ -1,5 +1,5 @@
 diff --git a/SDL/include/SDL3/SDL_falcon_gpu.h b/SDL/include/SDL3/SDL_falcon_gpu.h
-index d62506a..59a40c3 100644
+index d62506a4a..59a40c37d 100644
 --- a/SDL/include/SDL3/SDL_falcon_gpu.h
 +++ b/SDL/include/SDL3/SDL_falcon_gpu.h
 @@ -19,7 +19,9 @@ extern "C" {
@@ -14,7 +14,7 @@ index d62506a..59a40c3 100644
  #elif defined(_WIN32)
  #define SDL_FALCON_GPU_API __declspec(dllimport)
 diff --git a/SDL/include/SDL3/SDL_falcon_timestamps.h b/SDL/include/SDL3/SDL_falcon_timestamps.h
-index 1e2b505..b95f057 100644
+index 1e2b505fc..b95f05701 100644
 --- a/SDL/include/SDL3/SDL_falcon_timestamps.h
 +++ b/SDL/include/SDL3/SDL_falcon_timestamps.h
 @@ -19,7 +19,9 @@ extern "C" {

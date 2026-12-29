@@ -272,7 +272,7 @@ void WaterRenderer::stepRipples(SDL_GPUCommandBuffer* cmd, const CameraState& ca
     if (!rippleState_[0]) {
         SDL_GPUTextureCreateInfo info = {};
         info.type = SDL_GPU_TEXTURETYPE_2D;
-        info.format = SDL_GPU_TEXTUREFORMAT_R16G16_FLOAT;
+        info.format = kReadWriteRg16Float;
         info.usage = SDL_GPU_TEXTUREUSAGE_SAMPLER | SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_READ | SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_WRITE;
         info.width = info.height = rippleN_;
         info.layer_count_or_depth = 1;

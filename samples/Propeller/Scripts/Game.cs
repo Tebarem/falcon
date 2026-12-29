@@ -72,7 +72,7 @@ public sealed class PropellerGame : Game
             Add(Batch);
             _hold = -0.25f;
         }
-        else if (Input.IsDown(Key.Space) && (_hold += dt) >= 0.1f)
+        else if (Input.IsDown(Key.Space) && (_hold += Math.Min(dt, 0.05f)) >= 0.1f)  // (a slow frame is no long press)
         {
             Add(Batch);
             _hold = 0f;

@@ -1,0 +1,34 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- A project's C# scripts as a static library for the page (runtime/web), by NativeAOT-LLVM. CMake publishes a copy of this in
+       the build tree, with FalconProject (the project's folder), FalconScripts (the native build's scripts/jit) and
+       CppCompiler (bitcode_clang.py: the package's own call stops at a newer Emscripten's clang) set. -->
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <OutputType>Library</OutputType>
+    <LangVersion>latest</LangVersion>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <NoWarn>CA2255</NoWarn>
+    <EnableDefaultItems>false</EnableDefaultItems>
+    <InterceptorsNamespaces>Falcon.Generated</InterceptorsNamespaces>
+    <RuntimeIdentifier>browser-wasm</RuntimeIdentifier>
+    <SelfContained>true</SelfContained>
+    <NativeLib>Static</NativeLib>
+    <PublishTrimmed>true</PublishTrimmed>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <MSBuildEnableWorkloadResolver>false</MSBuildEnableWorkloadResolver>
+    <UseAppHost>false</UseAppHost>
+    <IlcVersion>10.0.0-rc.1.26357.1</IlcVersion>
+    <IlcHost Condition="$([MSBuild]::IsOSPlatform('Windows'))">win-x64</IlcHost>
+    <IlcHost Condition="'$(IlcHost)' == ''">linux-x64</IlcHost>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="$(FalconProject)/Scripts/**/*.cs" Exclude="$(FalconProject)/Scripts/**/obj/**;$(FalconProject)/Scripts/**/bin/**;$(FalconProject)/Scripts/**/Editor/**" />
+    <Compile Include="$(FalconScripts)/AotEntry.cs" />
+    <Reference Include="$(FalconScripts)/Falcon.Engine.dll" />
+    <Analyzer Include="$(FalconScripts)/Falcon.Engine.Generators.dll" />
+    <PackageReference Include="Microsoft.DotNet.ILCompiler.LLVM" Version="$(IlcVersion)" />
+    <PackageReference Include="runtime.$(IlcHost).Microsoft.DotNet.ILCompiler.LLVM" Version="$(IlcVersion)" />
+  </ItemGroup>
+</Project>

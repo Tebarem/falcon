@@ -58,3 +58,28 @@ Box3D (pinned alpha), driven by the job system (enkiTS; Box3D's task callbacks).
     primitives get cooked hulls.
   - Large bodies against dense static meshes hit Box3D's 256-triangle contact buffer (it
     logs a warning).
+
+## Steps on the GPU
+
+From 25000 awake contacts on (`--gpu-physics`, a script's `Physics.SetGpu`), Box3D's step is a solver of compute shaders:
+`engine/physics/gpu`. `gpu_world.c` is the solver's CPU side and the same everywhere; `gpu_device.h` is what it needs of
+a GPU, and has three implementations:
+
+| | runs on | shaders |
+|---|---|---|
+| `gpu_device_d3d12.cpp` | Windows: a compute queue of its own, beside the renderer's (also when that is Vulkan) | DXIL, by `slangc` |
+| `gpu_device_sdl.cpp` | Linux, macOS: the renderer's SDL_GPU device | SPIR-V and MSL, by `falcon_shaderc --kernels` |
+| `gpu_device_webgpu.cpp` | a browser: the renderer's WebGPU device, called from the page's main thread | WGSL, by `falcon_shaderc --kernels` |
+
+- The last two share `gpu_device_recorded.cpp`: a list of commands is recorded and then run as a whole. The CPU has
+  copies of its own of what goes up or comes back, so the solver says which parts do (`gpuWrote`, `gpuFetch`).
+- They are on the renderer's device, so its table of moving bodies takes a step's poses from the step's own buffer
+  (`gpuShare`, `PosedStep::results`, `pose_instances.slang`). Only bodies that began or ended moving go up, and those the
+  CPU finished: some hundred of 78,000. After steps on the CPU, on D3D12, or when no frame showed the step before, all do.
+- They have one queue with the renderer: a step waits for the frame before it, and isn't spread over the frames
+  as on Windows.
+- A kernel reads and writes at most 8 buffers each for SDL_GPU, and uses at most 16 in all for WebGPU (which says so when a
+  device has fewer: physics stays on the CPU). A `float3` in a buffer's struct starts at a multiple of 16 bytes in
+  SPIR-V and WGSL, not in DXIL: three floats where that doesn't fit (`TreeNode`).
+- To try the SDL_GPU one on Windows: `-DFALCON_PORTABLE_PHYSICS=ON` and `--driver vulkan`. The `physics_gpu*`,
+  `physics_pieces_gpu` tests do so in such a build.

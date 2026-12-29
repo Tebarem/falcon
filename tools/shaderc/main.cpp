@@ -11,6 +11,8 @@
 // entry's MSL as <DIR>/<file>.<entry>.metal (CI compiles them with Apple's compiler).
 // --no-dxil 1: no DXIL (Linux and macOS have no DXC, nor D3D12 to run it); the register checks
 // against DXIL are then skipped (Windows builds keep them).
+// --wgsl 1: for the browser build: WGSL (wgsl.h) and no other code. The SPIR-V is still made: what an
+// entry uses, and the checks, come from it.
 //
 // SDL_GPU binding model (HLSL space == SPIR-V set):
 //   vertex   space0: [samplers][storage textures][storage buffers]   space1: uniforms
@@ -26,6 +28,9 @@
 //   [[sampler]] one per sampled texture, at its index
 //   [[buffer]]  uniform buffers, read-only storage buffers, read-write storage buffers
 //   (vertex buffers from [[buffer(14)]]: the vertex stage's [[stage_in]])
+
+#include "kernels.h"
+#include "wgsl.h"
 
 #include <slang-com-ptr.h>
 #include <slang.h>
@@ -49,7 +54,8 @@ namespace {
 
 struct Args {
     std::string root, source, outDir, dxc, depfile, blob, mslDir;
-    bool dxil = true;
+    bool dxil = true, wgsl = false;
+    std::string kernels;
     std::vector<std::string> includes;
 };
 
@@ -86,7 +92,7 @@ struct Entry {
     std::string name, symbol;
     SlangStage stage;
     std::vector<uint8_t> spirv, dxil;
-    std::string msl, mslEntry;
+    std::string msl, mslEntry, wgsl;
     unsigned counts[6] = {};
     SlangUInt threads[3] = {0, 0, 0};
     std::vector<UniformField> uniforms;
@@ -419,15 +425,18 @@ int main(int argc, char** argv)
         else if (k == "--blob") args.blob = v;
         else if (k == "--msl-dir") args.mslDir = v;
         else if (k == "--no-dxil") args.dxil = std::strcmp(v, "0") == 0;
+        else if (k == "--wgsl") args.wgsl = std::strcmp(v, "0") != 0;
+        else if (k == "--kernels") args.kernels = v;
         else if (k == "--include") args.includes.push_back(v);
         else {
             std::fprintf(stderr, "falcon_shaderc: unknown option %s\n", k.c_str());
             return 2;
         }
     }
-    if (args.root.empty() || args.source.empty() || (args.outDir.empty() && args.blob.empty())) {
-        std::fprintf(stderr, "usage: falcon_shaderc --root DIR --source REL.slang (--out-dir DIR | --blob F.fshader) [--dxc DIR] "
-                             "[--include DIR]... [--depfile F] [--msl-dir DIR] [--no-dxil 1]\n");
+    args.dxil = args.dxil && !args.wgsl && args.kernels.empty();
+    if (args.root.empty() || args.source.empty() || (args.outDir.empty() && args.blob.empty() && args.kernels.empty())) {
+        std::fprintf(stderr, "usage: falcon_shaderc --root DIR --source REL.slang (--out-dir DIR | --blob F.fshader | --kernels F.h) [--dxc DIR] "
+                             "[--include DIR]... [--depfile F] [--msl-dir DIR] [--no-dxil 1] [--wgsl 1]\n");
         return 2;
     }
 
@@ -474,6 +483,13 @@ int main(int argc, char** argv)
     sessionDesc.compilerOptionEntries = options;
     sessionDesc.compilerOptionEntryCount = 1;
 
+    // (kernels: a dispatch's own few numbers are a uniform, not push constants)
+    const slang::PreprocessorMacroDesc portable = {"FALCON_PORTABLE", "1"};
+    if (!args.kernels.empty()) {
+        sessionDesc.preprocessorMacros = &portable;
+        sessionDesc.preprocessorMacroCount = 1;
+    }
+
     ComPtr<slang::ISession> session;
     if (SLANG_FAILED(global->createSession(sessionDesc, session.writeRef()))) {
         error(src, "failed to create Slang session");
@@ -487,7 +503,43 @@ int main(int argc, char** argv)
     if (!module)
         return 1;
 
+    // WGSL has a session of its own: it is given the source with macros and other storage formats.
+    ComPtr<slang::ISession> wgslSession;
+    slang::IModule* wgslModule = nullptr;
+    fxwgsl::Hints wgslHints;
+    if (args.wgsl) {
+        slang::TargetDesc target = {};
+        target.format = SLANG_WGSL;
+        std::vector<slang::PreprocessorMacroDesc> macros;
+        for (const fxwgsl::Macro& m : fxwgsl::macros())
+            macros.push_back({m.name, m.value});
+        if (!args.kernels.empty())
+            macros.push_back(portable);
+        sessionDesc.targets = &target;
+        sessionDesc.targetCount = 1;
+        sessionDesc.preprocessorMacros = macros.data();
+        sessionDesc.preprocessorMacroCount = SlangInt(macros.size());
+        if (SLANG_FAILED(global->createSession(sessionDesc, wgslSession.writeRef()))) {
+            error(src, "failed to create Slang's WGSL session");
+            return 1;
+        }
+        diag = nullptr;
+        if (!wgslSession->loadModuleFromSourceString(fxwgsl::kAtomicsModuleName, "fx_wgsl_atomics.slang", fxwgsl::kAtomicsModule,
+                                                     diag.writeRef())) {
+            printDiag(diag);
+            return 1;
+        }
+        diag = nullptr;
+        wgslModule = wgslSession->loadModuleFromSourceString(stem.c_str(), srcPath.string().c_str(),
+                                                             fxwgsl::source(sourceText, wgslHints, !args.kernels.empty()).c_str(), diag.writeRef());
+        if (!wgslModule) {
+            printDiag(diag);
+            return 1;
+        }
+    }
+
     std::vector<Entry> entries;
+    std::vector<fxkernels::Kernel> kernels;
     for (SlangInt32 e = 0; e < module->getDefinedEntryPointCount(); ++e) {
         ComPtr<slang::IEntryPoint> ep;
         module->getDefinedEntryPoint(e, ep.writeRef());
@@ -539,6 +591,46 @@ int main(int argc, char** argv)
             printDiag(diag);
             auto* p = (const uint8_t*)code->getBufferPointer();
             (t == kSpirv ? entry.spirv : entry.dxil).assign(p, p + code->getBufferSize());
+        }
+
+        if (!args.kernels.empty()) {
+            fxkernels::Kernel kernel;
+            kernel.name = entry.name;
+            kernel.threads = unsigned(entry.threads[0]);
+            std::string why;
+            if (args.wgsl) {
+                ComPtr<slang::IEntryPoint> wgslEntry;
+                wgslModule->findEntryPointByName(entry.name.c_str(), wgslEntry.writeRef());
+                slang::IComponentType* wgslParts[] = {wgslModule, wgslEntry.get()};
+                ComPtr<slang::IComponentType> wgslComposite, wgslLinked;
+                ComPtr<slang::IBlob> code;
+                diag = nullptr;
+                if (!wgslEntry || SLANG_FAILED(wgslSession->createCompositeComponentType(wgslParts, 2, wgslComposite.writeRef(), diag.writeRef())) ||
+                    SLANG_FAILED(wgslComposite->link(wgslLinked.writeRef(), diag.writeRef())) ||
+                    SLANG_FAILED(wgslLinked->getEntryPointCode(0, 0, code.writeRef(), diag.writeRef()))) {
+                    printDiag(diag);
+                    error(src, entry.name + ": WGSL compilation failed");
+                    continue;
+                }
+                kernel.wgsl.assign((const char*)code->getBufferPointer(), code->getBufferSize());
+                while (!kernel.wgsl.empty() && kernel.wgsl.back() == '\0')
+                    kernel.wgsl.pop_back();
+                wgslHints.slots.clear();
+                if (!fxwgsl::fix(kernel.wgsl, wgslHints, ~0u, 0, false, why) || !fxkernels::readWgsl(kernel, why)) {
+                    error(src, entry.name + ": WGSL: " + why);
+                    if (const char* f = std::getenv("FALCON_WGSL_FAILED"))
+                        std::ofstream(f, std::ios::binary) << kernel.wgsl;
+                    continue;
+                }
+            } else {
+                kernel.spirv = entry.spirv;
+                if (!fxkernels::bindForSdl(kernel, why)) {
+                    error(src, entry.name + ": " + why);
+                    continue;
+                }
+            }
+            kernels.push_back(std::move(kernel));
+            continue;
         }
 
         ComPtr<slang::IMetadata> metadata;
@@ -659,13 +751,71 @@ int main(int argc, char** argv)
                 prev = p;
             }
         }
-        if (!entry.spirv.empty())
+        if (args.wgsl) {
+            ComPtr<slang::IEntryPoint> wgslEntry;
+            wgslModule->getDefinedEntryPoint(e, wgslEntry.writeRef());
+            slang::IComponentType* wgslParts[] = {wgslModule, wgslEntry.get()};
+            ComPtr<slang::IComponentType> wgslComposite, wgslLinked;
+            ComPtr<slang::IBlob> code;
+            diag = nullptr;
+            if (SLANG_FAILED(wgslSession->createCompositeComponentType(wgslParts, 2, wgslComposite.writeRef(), diag.writeRef())) ||
+                SLANG_FAILED(wgslComposite->link(wgslLinked.writeRef(), diag.writeRef())) ||
+                SLANG_FAILED(wgslLinked->getEntryPointCode(0, 0, code.writeRef(), diag.writeRef()))) {
+                printDiag(diag);
+                error(src, entry.name + ": WGSL compilation failed");
+            } else {
+                entry.wgsl.assign((const char*)code->getBufferPointer(), code->getBufferSize());
+                while (!entry.wgsl.empty() && entry.wgsl.back() == '\0')
+                    entry.wgsl.pop_back();
+                std::string why;
+                wgslHints.slots.clear();
+                for (const Param& p : params)
+                    if (p.set == sets.resourceSet)
+                        wgslHints.slots.emplace_back(p.name, p.index);
+                if (!fxwgsl::fix(entry.wgsl, wgslHints, sets.resourceSet, entry.counts[(int)Cls::Sampler],
+                                 entry.stage == SLANG_STAGE_FRAGMENT, why)) {
+                    error(src, entry.name + ": WGSL: " + why);
+                    if (const char* f = std::getenv("FALCON_WGSL_FAILED"))
+                        std::ofstream(f, std::ios::binary) << entry.wgsl;
+                }
+            }
+            entry.spirv.clear();
+        } else if (!entry.spirv.empty()) {
             toMsl(src, entry, params);
+        }
         entries.push_back(std::move(entry));
     }
 
     if (g_errors)
         return 1;
+    const auto writeDepfile = [&](const fs::path& target) {
+        if (args.depfile.empty())
+            return;
+        std::set<std::string> deps;
+        deps.insert(fs::absolute(srcPath).generic_string());
+        for (SlangInt32 i = 0; i < module->getDependencyFileCount(); ++i)
+            if (const char* d = module->getDependencyFilePath(i))
+                deps.insert(fs::absolute(d).generic_string());
+        std::ostringstream d;
+        d << depEscape(fs::absolute(target).generic_string()) << ":";
+        for (const auto& dep : deps)
+            d << " \\\n  " << depEscape(dep);
+        d << "\n";
+        writeIfChanged(args.depfile, d.str());
+    };
+    if (!args.kernels.empty()) {
+        fs::create_directories(fs::path(args.kernels).parent_path());
+        if (kernels.empty() || !writeIfChanged(args.kernels, fxkernels::header(args.source, kernels))) {
+            error(src, "failed to write " + args.kernels);
+            return 1;
+        }
+        if (!args.mslDir.empty())  // (for xcrun metal to try: CI)
+            for (const fxkernels::Kernel& k : kernels)
+                if (!k.msl.empty() && (fs::create_directories(args.mslDir), !writeIfChanged(fs::path(args.mslDir) / (k.name + ".metal"), k.msl)))
+                    error(src, "failed to write " + k.name + ".metal");
+        writeDepfile(args.kernels);
+        return 0;
+    }
     if (entries.empty()) {
         error(src, "no entry points (mark them with [shader(\"vertex\")] etc.)");
         return 1;
@@ -673,9 +823,10 @@ int main(int argc, char** argv)
 
     if (!args.mslDir.empty()) {
         fs::create_directories(args.mslDir);
+        const char* extension = args.wgsl ? ".wgsl" : ".metal";
         for (const Entry& e : entries)
-            if (!writeIfChanged(fs::path(args.mslDir) / (stem + "." + e.name + ".metal"), e.msl))
-                error(src, "failed to write " + e.name + ".metal");
+            if (!writeIfChanged(fs::path(args.mslDir) / (stem + "." + e.name + extension), args.wgsl ? e.wgsl : e.msl))
+                error(src, "failed to write " + e.name + extension);
     }
 
     if (!args.blob.empty()) {
@@ -695,27 +846,31 @@ int main(int argc, char** argv)
       << ".shader.h\"\n\nnamespace fx::shaders {\nnamespace {\n";
     for (const Entry& e : entries) {
         h << "extern const ShaderBlob " << e.symbol << ";\n";
-        c << "alignas(4) const uint8_t " << e.symbol << "_spirv[] = {";
-        emitBytes(c, e.spirv);
-        c << "\n};\n";
-        if (!e.dxil.empty()) {
-            c << "alignas(4) const uint8_t " << e.symbol << "_dxil[] = {";
-            emitBytes(c, e.dxil);
+        // (an array per format the build makes; a table entry without one is null. WGSL ends with a zero: SDL copies it as a string)
+        const auto code = [&](const char* format, const char* align, std::vector<uint8_t> bytes) {
+            if (bytes.empty())
+                return;
+            c << align << "const uint8_t " << e.symbol << format << "[] = {";
+            emitBytes(c, bytes);
             c << "\n};\n";
-        }
-        c << "const uint8_t " << e.symbol << "_msl[] = {";
-        emitBytes(c, std::vector<uint8_t>(e.msl.begin(), e.msl.end()));
-        c << "\n};\n";
+        };
+        code("_spirv", "alignas(4) ", e.spirv);
+        code("_dxil", "alignas(4) ", e.dxil);
+        code("_msl", "", std::vector<uint8_t>(e.msl.begin(), e.msl.end()));
+        if (!e.wgsl.empty())
+            code("_wgsl", "", std::vector<uint8_t>(e.wgsl.c_str(), e.wgsl.c_str() + e.wgsl.size() + 1));
     }
     c << "}  // namespace\n\n";
     for (const Entry& e : entries) {
         const char* stage = e.stage == SLANG_STAGE_VERTEX     ? "ShaderStage::Vertex"
                             : e.stage == SLANG_STAGE_FRAGMENT ? "ShaderStage::Fragment"
                                                               : "ShaderStage::Compute";
-        c << "const ShaderBlob " << e.symbol << " = {\"" << stem << "." << e.name << "\", " << stage << ", " << e.symbol
-          << "_spirv, " << e.spirv.size() << ", " << (e.dxil.empty() ? std::string("nullptr") : e.symbol + "_dxil") << ", "
-          << e.dxil.size() << ", \"" << e.name << "\", "
-          << e.symbol << "_msl, " << e.msl.size() << ", \"" << e.mslEntry << "\", "
+        const auto array = [&](const char* format, size_t size) {
+            return (size ? e.symbol + format : std::string("nullptr")) + ", " + std::to_string(size) + ", ";
+        };
+        c << "const ShaderBlob " << e.symbol << " = {\"" << stem << "." << e.name << "\", " << stage << ", "
+          << array("_spirv", e.spirv.size()) << array("_dxil", e.dxil.size()) << "\"" << e.name << "\", "
+          << array("_msl", e.msl.size()) << "\"" << e.mslEntry << "\", " << array("_wgsl", e.wgsl.size())
           << e.counts[(int)Cls::Sampler] << ", " << e.counts[(int)Cls::StorageTex] << ", "
           << e.counts[(int)Cls::StorageBuf] << ", " << e.counts[(int)Cls::Uniform] << ", "
           << e.counts[(int)Cls::RwStorageTex] << ", " << e.counts[(int)Cls::RwStorageBuf] << ", " << e.threads[0] << ", "
@@ -732,18 +887,6 @@ int main(int argc, char** argv)
         return 1;
     }
 
-    if (!args.depfile.empty()) {
-        std::set<std::string> deps;
-        deps.insert(fs::absolute(srcPath).generic_string());
-        for (SlangInt32 i = 0; i < module->getDependencyFileCount(); ++i)
-            if (const char* d = module->getDependencyFilePath(i))
-                deps.insert(fs::absolute(d).generic_string());
-        std::ostringstream d;
-        d << depEscape(fs::absolute(cppPath).generic_string()) << ":";
-        for (const auto& dep : deps)
-            d << " \\\n  " << depEscape(dep);
-        d << "\n";
-        writeIfChanged(args.depfile, d.str());
-    }
+    writeDepfile(cppPath);
     return 0;
 }

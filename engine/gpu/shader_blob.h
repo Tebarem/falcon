@@ -19,6 +19,8 @@ struct ShaderBlob {
     const uint8_t* msl;  // Metal Shading Language source (not NUL-terminated)
     uint32_t mslSize;
     const char* mslEntry;
+    const uint8_t* wgsl;  // the browser build's only code (its entry point is dxilEntry); the others have none
+    uint32_t wgslSize;    // without the zero at its end
     uint32_t numSamplers;
     uint32_t numStorageTextures;  // read-only
     uint32_t numStorageBuffers;   // read-only

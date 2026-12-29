@@ -74,17 +74,20 @@ licensed as they are, and `shaderc/` and `scripts/` are programs and assemblies 
 Build-time tools (`falcon_shaderc`, `falcon_schemagen`) and the test tools `falcon_imgdiff` and
 `falcon_wavdiff` go to `tools/`, not `bin/`.
 
-The first configure copies SDL into the build tree and applies four patches there; the
-submodule itself stays pristine:
-- `cmake/patches/sdl3-falcon-external-texture.patch` (from cef-lite, which the UI used to be:
-  the patches below were made on top of it);
+SDL is the fork [Tebarem/SDL](https://github.com/Tebarem/SDL) (SDL's main branch with textures shared between
+devices and a WebGPU backend for SDL_GPU). The first configure copies it into the build tree and applies
+patches there; the submodule itself stays pristine:
 - `cmake/patches/sdl3-falcon-timestamps.patch`: GPU timestamp queries for D3D12 and Vulkan
   (`SDL3/SDL_falcon_timestamps.h`), which the profiler uses. This is a local patch, not meant
   for upstream SDL;
 - `cmake/patches/sdl3-falcon-static.patch`: the two extensions' API macros drop
   `dllimport` / `dllexport`, since SDL is a static library here;
 - `cmake/patches/sdl3-falcon-native.patch`: native Direct3D 12 access (device, command list,
-  textures; `SDL3/SDL_falcon_native.h`) for AMD FSR. Also local only.
+  textures; `SDL3/SDL_falcon_native.h`) for AMD FSR. Also local only;
+- `cmake/patches/sdl3-falcon-descriptor-heaps.patch` and `sdl3-falcon-fence-refs.patch`: descriptor heaps and
+  fence reference counts of the D3D12 backend;
+- `cmake/patches/sdl3-falcon-webgpu.patch`: the fork's WebGPU backend as the engine needs it (see WebGPU in
+  `docs/sdl_gpu_notes.md`).
 
 AMD FSR needs a few files from the AMD FSR SDK v2.3.0 (headers and the signed
 `amd_fidelityfx_loader_dx12.dll` / `amd_fidelityfx_upscaler_dx12.dll`, about 29 MB):
@@ -134,3 +137,60 @@ The level tools use four more submodules, built static with the engine (`cmake/F
 
 `falcon.exe` must not be marked CET compatible (never link it `/CETCOMPAT`): see the
 renderer-crash note under UI and editor.
+
+## The tests
+
+```
+ctest --preset profile              # all of them, 6 beside each other: 12 to 13 minutes
+ctest --preset profile -R ^render_  # some
+```
+
+One after another (`ctest` in the build folder) they take an hour. What makes them fit beside each other:
+- each works in a folder of its own, or waits for those before it in the same one. The editor's script tests are five such
+  lanes (`fx_lanes` in `runtime/CMakeLists.txt`), each with a project of its own: a new one goes at the end of a lane, and
+  one alone may miss what those before it made;
+- none may count on something being done after a fixed time: a script's `test.expect` with `"within": 10` is checked again
+  for up to 10 seconds, and `test.wait` can wait for builds, previews, the light and more (`editor_bridge.cpp`);
+- those that measure speed, or need physics to keep up with the clock, are `RUN_SERIAL`; network sessions run two at a time;
+- the longest go first (`long_ones_first`);
+- a capture's light settles in a few frames, not some 480 (`GiSettings::settle`), an editor script that only waits for time
+  draws 30 frames a second, and a session's hidden clients 60;
+- with a dozen processes on the GPU the driver has no more devices for a moment: the engine tries again
+  (`GpuDevice`, "no Direct3D 12 device just now" in the log).
+
+## In a browser
+
+**Try it: https://tebarem.github.io/falcon/** (Chrome or Edge on a PC with a graphics card; some 45 MB to load).
+
+`samples/Demolition` also runs as a page, drawing with WebGPU. It is the engine itself as WebAssembly, not
+another renderer: the same scene, scripts, physics and shaders (as WGSL). The editor and Ember's UI are not in it.
+
+It needs, besides what the native build does:
+- [Emscripten](https://emscripten.org/docs/getting_started/downloads.html) 7.0.5: `emsdk install 7.0.5`,
+  `emsdk activate 7.0.5`, then `emsdk_env.ps1` in the shell that builds (it sets `EMSDK`);
+- the .NET 10 SDK and Python, as for the native build. The scripts are compiled by NativeAOT-LLVM, an experimental
+  package that NuGet fetches (`tools/web/WebGame.csproj` pins its version).
+
+```powershell
+./build.ps1 -Preset web -Run
+```
+
+(once the desktop's editor has opened the project, which cooks its scene) builds the shader compiler and the script API natively first (in `build/release`), then the page in
+`build/web/bin`, and serves it at http://localhost:8060. The page needs a browser with WebGPU and JSPI
+(WebAssembly's stack switching): Chrome or Edge, 137 or later. Threads need the two cross-origin isolation headers,
+which `tools/web/serve.mjs` sends; where a server can't (GitHub Pages), a service worker adds them
+(`runtime/web/isolate.js`; `serve.mjs --plain` is such a server). It has to answer range requests: the virtual
+textures are read page by page, from parts of 8 MB.
+
+`.github/workflows/page.yml` publishes the page. The scene needs a GPU to cook, so it is built on a PC: `build/web/bin`
+without `wgsl/`, zipped as `page.zip`, goes onto the release `web-demo`, then the workflow runs.
+
+`?arg=--profile&env.DEMOLITION_DEMO=flatten` after the address gives the program an argument and an environment
+variable. The log is the browser's console. Another project: `-DFALCON_WEB_PROJECT=<folder>`.
+
+What differs from the desktop:
+- physics runs on the GPU as on the desktop, but takes turns with the renderer there. With two buildings coming down
+  it makes some 49 steps a second, with all of the city some 45, so time runs slower then. A big world's first seconds
+  are stepped on the CPU, while the browser compiles the physics shaders;
+- no FSR, DLSS, Steam Audio (sounds are panned), networking or Steam;
+- C# runs on the main thread only.

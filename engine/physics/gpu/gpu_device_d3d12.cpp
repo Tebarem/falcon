@@ -516,6 +516,31 @@ void gpuFreeBuffer(GpuDevice*, GpuBuffer* buffer)
     *buffer = {};
 }
 
+void gpuUseDeviceOf(void*) {}
+void gpuYield(float) {}
+void gpuWakeYielding(void) {}
+
+bool gpuChecksArgs(const GpuDevice*)
+{
+    return false;
+}
+
+void* gpuShare(GpuDevice*, const GpuBuffer*)
+{
+    return nullptr;
+}
+
+bool gpuIsShared(const GpuDevice*)
+{
+    return false;
+}
+
+// (upload and readback heaps are the same memory for both)
+void gpuWrote(GpuDevice*, const GpuBuffer*, uint64_t, uint64_t) {}
+void gpuFetch(GpuDevice*, const GpuBuffer*, uint64_t) {}
+void gpuFetchStamped(GpuDevice*, const GpuBuffer*, uint64_t, uint32_t, uint32_t, uint32_t) {}
+bool gpuFetchNow(GpuDevice*, const GpuBuffer*, uint64_t) { return true; }
+
 static void beginList(GpuDevice* d)
 {
     d->now = (d->now + 1) % kLists;
