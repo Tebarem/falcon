@@ -85,6 +85,8 @@ void PosedInstances::setCasters(uint32_t most, float3 eye)
     constexpr float kEyeMoved = 0.25f;
     if (!step_ || (chosenRevision_ == step_->revision && length(eye - chosenFrom_) < kEyeMoved))
         return;
+    if (step_->results && step_->items.size() > 16384)
+        return;
     FX_ZONE_CAT("PosedInstances::setCasters", Rendering);
     chosenRevision_ = step_->revision;
     chosenFrom_ = eye;

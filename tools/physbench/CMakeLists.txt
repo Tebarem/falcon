@@ -1,0 +1,8 @@
+add_executable(falcon_physbench main.cpp)
+target_include_directories(falcon_physbench PRIVATE "${CMAKE_SOURCE_DIR}/engine")
+target_link_libraries(falcon_physbench PRIVATE box3d enkiTS Threads::Threads)
+if(FALCON_PORTABLE_PHYSICS)
+  target_link_libraries(falcon_physbench PRIVATE SDL3::SDL3)
+endif()
+falcon_compile_options(falcon_physbench)
+set_target_properties(falcon_physbench PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")

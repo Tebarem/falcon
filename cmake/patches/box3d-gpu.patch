@@ -231,7 +231,7 @@ new file mode 100644
 index 0000000..5ae67cc
 --- /dev/null
 +++ b/src/gpu_hooks.h
-@@ -0,0 +1,149 @@
+@@ -0,0 +1,150 @@
 +// What Box3D tells a GPU step linked in with BOX3D_GPU (its gpu_world.c). Without it these do nothing.
 +#pragma once
 +
@@ -255,6 +255,7 @@ index 0000000..5ae67cc
 +	// The other way round: bodies that the GPU has moved since the CPU had them, trees that don't have the
 +	// boxes it made fatter, move events that aren't written. Who needs them gets them first (B3_GPU_SYNC_*).
 +	b3AtomicInt* stale;
++	int gpuEpoch;
 +	b3AtomicInt treesStale;
 +	bool eventsDue;
 +} b3GpuTouched;
@@ -292,7 +293,7 @@ index 0000000..5ae67cc
 +// shapes' boxes. (From any thread.)
 +void b3GpuSyncBody( b3World* world, int bodyId );
 +#define B3_GPU_SYNC_BODY( world, id )                                                                                            \
-+	if ( ( world )->gpuTouched.stale != NULL && b3AtomicLoadInt( ( world )->gpuTouched.stale + ( id ) ) != 0 )                   \
++	if ( ( world )->gpuTouched.stale != NULL && b3AtomicLoadInt( ( world )->gpuTouched.stale + ( id ) ) != ( world )->gpuTouched.gpuEpoch ) \
 +	b3GpuSyncBody( world, id )
 +// The same for one that may be changed: it goes up again, if it was.
 +#define B3_GPU_USE_BODY( world, id )                                                                                             \

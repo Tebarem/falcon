@@ -13,6 +13,9 @@
 #include <d3d12.h>
 #include <dxgi1_6.h>
 #include <windows.h>
+#if defined(BOX3D_GPU)
+#include <SDL3/SDL_falcon_native.h>
+#endif
 #endif
 
 namespace fx {
@@ -166,6 +169,54 @@ void GpuDevice::beginCreate(const GpuConfig& config)
         else
             boot::mark("gpu device created (worker)");
 #if defined(BOX3D_GPU)
+#if defined(_WIN32)
+        if (device_) {
+            static const GpuD3D12HostHooks kHooks = {
+                [](void* sdl) -> void* { return SDL_FalconD3D12Device(static_cast<SDL_GPUDevice*>(sdl)); },
+                [](void* sdl) -> void* { return SDL_FalconD3D12Queue(static_cast<SDL_GPUDevice*>(sdl)); },
+                [](void* sdl, uint64_t size, void** outRes, uint32_t* outState) -> void* {
+                    SDL_GPUDevice* dev = static_cast<SDL_GPUDevice*>(sdl);
+                    SDL_GPUBufferCreateInfo info = {};
+                    info.usage = SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ;
+                    info.size = uint32_t(size);
+                    SDL_GPUBuffer* buf = SDL_CreateGPUBuffer(dev, &info);
+                    if (!buf)
+                        return nullptr;
+                    // Prime SDL3's internal `transitioned` flag once on the main thread so the buffer
+                    // stays permanently in D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.
+                    SDL_GPUTransferBufferCreateInfo tbInfo = {};
+                    tbInfo.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
+                    tbInfo.size = 4;
+                    if (SDL_GPUTransferBuffer* tb = SDL_CreateGPUTransferBuffer(dev, &tbInfo)) {
+                        if (void* mapped = SDL_MapGPUTransferBuffer(dev, tb, false)) {
+                            *static_cast<uint32_t*>(mapped) = 0u;
+                            SDL_UnmapGPUTransferBuffer(dev, tb);
+                        }
+                        if (SDL_GPUCommandBuffer* cmd = SDL_AcquireGPUCommandBuffer(dev)) {
+                            if (SDL_GPUCopyPass* copy = SDL_BeginGPUCopyPass(cmd)) {
+                                const SDL_GPUTransferBufferLocation src = {tb, 0};
+                                const SDL_GPUBufferRegion dst = {buf, 0, 4};
+                                SDL_UploadToGPUBuffer(copy, &src, &dst, false);
+                                SDL_EndGPUCopyPass(copy);
+                            }
+                            SDL_SubmitGPUCommandBuffer(cmd);
+                        }
+                        SDL_ReleaseGPUTransferBuffer(dev, tb);
+                    }
+                    *outRes = SDL_FalconD3D12Buffer(dev, buf, outState);
+                    if (!*outRes) {
+                        SDL_ReleaseGPUBuffer(dev, buf);
+                        return nullptr;
+                    }
+                    return buf;
+                },
+                [](void* sdl, void* buf) {
+                    SDL_ReleaseGPUBuffer(static_cast<SDL_GPUDevice*>(sdl), static_cast<SDL_GPUBuffer*>(buf));
+                },
+            };
+            gpuSetD3D12HostHooks(&kHooks);
+        }
+#endif
         gpuUseDeviceOf(device_);  // (the physics' compute, where it has no device of its own)
 #endif
         created_.store(true, std::memory_order_release);
@@ -222,6 +273,20 @@ bool GpuDevice::attachWindow(SDL_Window* window, [[maybe_unused]] bool again)
             format_ == SDL_GPU_SHADERFORMAT_DXIL ? "dxil" : format_ == SDL_GPU_SHADERFORMAT_MSL ? "msl"
                                                         : format_ == SDL_GPU_SHADERFORMAT_WGSL ? "wgsl" : "spirv", presentModeName(mode),
             SDL_clamp(config.framesInFlight, 1u, 3u));
+    if (SDL_PropertiesID devProps = SDL_GetGPUDeviceProperties(device_)) {
+        const char* devName = SDL_GetStringProperty(devProps, SDL_PROP_GPU_DEVICE_NAME_STRING, "");
+        const char* devInfo = SDL_GetStringProperty(devProps, SDL_PROP_GPU_DEVICE_DRIVER_INFO_STRING, "");
+        if ((devName && devName[0]) || (devInfo && devInfo[0]))
+            FX_INFO("gpu adapter: name=%s info=%s", devName ? devName : "", devInfo ? devInfo : "");
+#if defined(__EMSCRIPTEN__)
+        const char* adapterType = SDL_GetStringProperty(devProps, "SDL.gpu.device.webgpu.adapterType", "unknown");
+        const Sint64 maxStorage = SDL_GetNumberProperty(devProps, "SDL.gpu.device.webgpu.maxStorageBuffersPerShaderStage", 0);
+        FX_INFO("gpu webgpu: adapterType=%s maxStorageBuffersPerShaderStage=%lld", adapterType ? adapterType : "unknown",
+                static_cast<long long>(maxStorage));
+        if (adapterType && SDL_strcmp(adapterType, "cpu") == 0)
+            FX_WARN("gpu webgpu: running on a CPU/software adapter; expect very low frame rates");
+#endif
+    }
     FX_INFO("gpu caps: r32uint-rt=%d r32uint-rw=%d rg32uint-rt=%d bc7=%d bc5=%d d32=%d mailbox=%d",
             caps_.r32uintColorTarget, caps_.r32uintStorageRW, caps_.rg32uintColorTarget, caps_.bc7, caps_.bc5,
             caps_.d32Depth, caps_.mailbox);

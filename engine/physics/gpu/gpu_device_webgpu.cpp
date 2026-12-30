@@ -176,7 +176,7 @@ WGPUBuffer makeBuffer(Gpu& g, uint64_t size, WGPUBufferUsage usage)
 WGPUBuffer bufferOf(Gpu& g, Resource* r)
 {
     // (the renderer may want to read it: gpuShare)
-    if (!r->native && r->kind == GPU_READBACK)
+    if (!r->native && (r->kind == GPU_READBACK || r->kind == GPU_SHARED))
     {
         SDL_GPUBufferCreateInfo info = {};
         info.usage = SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ | SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_WRITE;
@@ -424,7 +424,7 @@ void run(Gpu& g, List& list, Pending& p)
     ++g.lists;
     WGPUCommandEncoder encoder = wgpuDeviceCreateCommandEncoder(g.device, nullptr);
     for (const Copy& c : list.copies)
-        wgpuCommandEncoderCopyBufferToBuffer(encoder, bufferOf(g, c.from), 0, bufferOf(g, c.to), 0, c.size);
+        wgpuCommandEncoderCopyBufferToBuffer(encoder, bufferOf(g, c.from), c.srcOff, bufferOf(g, c.to), c.dstOff, c.size);
     for (const Write& w : list.writes)
         wgpuQueueWriteBuffer(g.queue, bufferOf(g, w.to.resource), w.to.offset, w.to.resource->memory.get() + w.to.offset, w.size);
 
@@ -507,7 +507,7 @@ void run(Gpu& g, List& list, Pending& p)
     p.size = list.fetchSize + p.marks * 16;
     p.staging = stagingOf(g, std::max<uint64_t>(p.size, 16));
     for (const Fetch& f : list.fetches)
-        wgpuCommandEncoderCopyBufferToBuffer(encoder, bufferOf(g, f.from), 0, p.staging->buffer, f.at, (f.size + 3) & ~uint64_t(3));
+        wgpuCommandEncoderCopyBufferToBuffer(encoder, bufferOf(g, f.from), f.srcOff, p.staging->buffer, f.at, (f.size + 3) & ~uint64_t(3));
     if (timed)
     {
         wgpuCommandEncoderResolveQuerySet(encoder, g.times, 0, uint32_t(2 * p.marks), g.timesOut, 0);

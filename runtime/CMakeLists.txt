@@ -229,11 +229,19 @@ if(EXISTS "${fx_sponza}")
   add_test(NAME physics_gpu COMMAND falcon ${fx_gpu_physics})
   set_tests_properties(physics_gpu PROPERTIES FIXTURES_REQUIRED sponza_pak
     PASS_REGULAR_EXPRESSION "the last step on the GPU, [1-9]" FAIL_REGULAR_EXPRESSION "crash report;not on the GPU")
-  add_test(NAME physics_gpu_rollback COMMAND falcon --hidden --scene "${pak}" ${fx_on_gpu} --frames 400
+  add_test(NAME physics_gpu_rollback COMMAND falcon --hidden --scene "${pak}" --physics-drop 256 ${fx_on_gpu} --frames 400
     --script "${CMAKE_BINARY_DIR}/sample_scripts/arena/jit/Arena.dll" --sim-input-demo 3 --sim-rollback 4)
   set_tests_properties(physics_gpu_rollback PROPERTIES FIXTURES_REQUIRED sponza_pak
     PASS_REGULAR_EXPRESSION "ticks simulated again .4 back each frame.: identical"
-    FAIL_REGULAR_EXPRESSION "the last step on the GPU")
+    FAIL_REGULAR_EXPRESSION "crash report;not on the GPU;differ")
+  if(TARGET falcon_physbench)
+    add_test(NAME physics_gpu_dmath COMMAND falcon_physbench --verify-dmath)
+    set_tests_properties(physics_gpu_dmath PROPERTIES
+      PASS_REGULAR_EXPRESSION "dmath_hash=941ec348d57da08d" FAIL_REGULAR_EXPRESSION "FAIL")
+    add_test(NAME physics_gpu_determinism COMMAND falcon_physbench --bodies 10000 --mode mixed --steps 60 --verify-repeat)
+    set_tests_properties(physics_gpu_determinism PROPERTIES
+      PASS_REGULAR_EXPRESSION "repeat determinism PASS" FAIL_REGULAR_EXPRESSION "FAIL")
+  endif()
   set(fx_scripts "${CMAKE_BINARY_DIR}/sample_scripts")  # (managed/CMakeLists.txt)
   # The simulation's determinism (sim/sim_recorder.h): the Sandbox with 256 falling bodies, 600
   # frames of a synthetic player's input and uneven frame times recorded, then replayed tick by

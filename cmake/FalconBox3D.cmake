@@ -78,9 +78,10 @@ function(fx_physics_d3d12 dir out_dir)
     add_custom_command(
       OUTPUT "${header}"
       COMMAND "${FALCON_SLANG_ROOT}/bin/slangc" "${source}" -entry ${entry} -stage compute -target dxil
-        -profile sm_6_0 -O3 -warnings-disable 39001,30081 -dxc-path "${FALCON_DXC_DIR}"
+        -profile sm_6_0 -O3 -fp-mode precise -warnings-disable 39001,30081 -dxc-path "${FALCON_DXC_DIR}"
         -source-embed-style u32 -source-embed-name k_${entry} -o "${header}"
-      DEPENDS "${source}" "${dir}/shaders/physics_types.slang" "${dir}/shaders/contact_constraints.slang"
+      DEPENDS "${source}" "${dir}/shaders/det_math.slang" "${dir}/shaders/physics_types.slang"
+        "${dir}/shaders/contact_emit.slang" "${dir}/shaders/contact_constraints.slang"
         "${dir}/shaders/hulls.slang" "${dir}/shaders/finished_bodies.slang"
       COMMENT "slang physics ${entry}"
       VERBATIM)
@@ -98,7 +99,7 @@ endfunction()
 
 # Each file of kernels to a header, by falcon_shaderc --kernels: WGSL for a browser, SPIR-V and MSL elsewhere.
 function(fx_physics_portable dir out_dir)
-  set(files upload_physics find_contacts freeze_bodies narrow_phase sort_regions color_contacts contact_solver solve_regions
+  set(files det_math_test upload_physics freeze_bodies sort_tiles broad_narrow narrow_phase tile_solver boundary_solver
     finish_step sweep_bodies find_islands)
   if(EMSCRIPTEN)
     set(language --wgsl 1)
@@ -128,6 +129,7 @@ function(fx_physics_portable dir out_dir)
   target_include_directories(box3d PRIVATE "${out_dir}" "${dir}")
   # (its headers and options by hand: Box3D's export allows no other target. Who links Box3D links SDL)
   target_include_directories(box3d PRIVATE $<TARGET_PROPERTY:SDL3::Headers,INTERFACE_INCLUDE_DIRECTORIES>)
+  target_compile_definitions(box3d PRIVATE SDL_FALCON_STATIC)
   if(EMSCRIPTEN)
     target_compile_options(box3d PRIVATE --use-port=emdawnwebgpu)
   endif()

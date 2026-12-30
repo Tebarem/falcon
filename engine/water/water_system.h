@@ -71,10 +71,13 @@ public:
         WaterBodyDesc desc;
         float3 position = {0.0f, 0.0f, 0.0f};
         float yaw = 0.0f;        // radians
+        float cosYaw = 1.0f, sinYaw = 0.0f;  // precomputed dmath::sincos(yaw)
         WaterMaterial material;  // resolved: its material with the overrides
+        float flowX = 0.0f, flowZ = 0.0f;    // precomputed non-river flow
         GerstnerWave waves[kMaxWaves];
         uint32_t waveCount = 0;
         float waveAmplitude = 0.0f;  // the largest vertical displacement (bounds)
+        float pathMinY = 0.0f, pathMaxY = 0.0f;  // river path y range (0 for non-rivers)
         // A river's centre line, smoothed (Catmull-Rom through its points, 8 steps per span):
         // local x, z, height and distance along it, per point.
         struct PathPoint {
@@ -115,6 +118,14 @@ public:
 
     // The water at world point p (its x, z; depth is measured from p.y), at the simulation's time.
     WaterSample sample(float3 p) const;
+    // Conservative surface height bounds [minY, maxY] of body b (no trig).
+    void heightRange(const Body& b, float& minY, float& maxY) const;
+    // Surface height of known body b at world (x, z) at simTime_ (skips inside(), normal, flow).
+    float sampleHeight(const Body& b, float x, float z) const;
+    // Fast conservative check whether world point p with vertical reach can touch any buoyant water body.
+    bool mayTouch(float3 p, float reach) const;
+    // The winning visible body at world (x, z) (same precedence as sample()), or -1 if none.
+    int32_t findBodyAt(float x, float z) const;
     // No body's surface is above this at any time: what floats is looked for below it.
     float top() const;
     bool inside(const Body& b, float x, float z) const;

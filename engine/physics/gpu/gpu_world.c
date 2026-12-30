@@ -1,24 +1,10 @@
-// The CPU's side of the GPU step: keeps the GPU's copy of the world up to date, records the passes and
-// brings the results back. The structs here are those of shaders/physics_types.slang.
-//
-// While a world is on the GPU, contacts between convex shapes exist only there; Box3D's own are those with
-// meshes, height fields and compounds. A step is two command lists and one wait. The first goes off as soon as
-// what the CPU changed is packed: it goes up, contacts are found and collided. The CPU collides its meshes
-// meanwhile. The second has their manifolds: all touching contacts are colored and solved, and the bodies get
-// their new poses.
-//
-// Contacts are solved color by color over the whole world (contact_solver.slang), or, when there are many of them,
-// mostly by region: bodies near each other by one group of threads, in its own memory (solve_regions.slang).
-//
-// The bodies stay there from step to step too. Each step leaves a copy of where they are where the CPU can read
-// it (results, by body id), and their Box3D structs are out of date (gpuTouched.stale) until something asks for
-// one: b3GpuSyncBody then fills it in. The same goes for the boxes and the trees of what moves. Only what the
-// CPU changed goes up again. Bodies that moved far in a step are swept there as well (sweep_bodies.slang). The CPU
-// only finishes the steps of bodies with a shape that is its own, of bullets, and of fast ones on their way past a
-// mesh, a height field or a sensor.
-//
-// Getting on the GPU (enter) hands the CPU's contacts over with their manifolds, and getting off (b3GpuLeave)
-// makes them again from what the GPU has: neither loses the warm start.
+// Host-side orchestration for Box3D's deterministic GPU physics solver:
+// - Compact 16B-aligned structs & split hot/cold ShapeGeom (with analytical SHAPE_BOX = 6) + ShapeMat
+// - Active-only freezing & persistent Frozen Spatial Grid (rebuilt only when CTR_FROZEN_CHANGED > 0)
+// - Deterministic Blelloch-scanned active compaction & 4-pass 8-bit Morton radix sort (TILE_SIZE = 64)
+// - Fused 14-cell half-neighborhood broad-phase + analytical narrow-phase + 32B ping-pong warm cache
+// - Deterministic Tile-LDS TGS-Soft (4 substeps in 2 launches) + mass-split fixed-point boundary Jacobi
+// - Zero global graph coloring, zero pairTable, zero hullData fetches for boxes!
 
 #include "gpu_device.h"
 #include "gpu_world.h"
@@ -55,10 +41,8 @@
 #error "The GPU step has single precision positions"
 #endif
 
-// (Box3D's own, in physics_world.c)
 float b3DefaultFrictionCallback( float frictionA, uint64_t materialA, float frictionB, uint64_t materialB );
 float b3DefaultRestitutionCallback( float restitutionA, uint64_t materialA, float restitutionB, uint64_t materialB );
-void b3RemoveNonTouchingContact( b3World* world, int setIndex, int localIndex );
 
 #define GPU_BODY_STATIC ( 1u << 31 )
 #define GPU_BODY_ASLEEP ( 1u << 30 )
@@ -66,39 +50,93 @@ void b3RemoveNonTouchingContact( b3World* world, int setIndex, int localIndex );
 #define GPU_BODY_AWAKE ( 1u << 28 )
 #define GPU_BODY_ON_CPU ( 1u << 27 )
 #define POSE_IS_NEWS B3_GPU_POSE_IS_NEWS
-#define STATE_TOUCHING 2u
-#define STATE_COLOR_SHIFT 8
-#define OVERFLOW_COLOR 31
-#define COLOR_COUNT 32
-// By regions is faster when there is much to solve in many colors, contacts times colors: 100,000 objects in a tub
-// (280,000 x 18), a city coming down (200,000 x 31). For 40,000 in the tub (105,000 x 18) it is slower.
-#define REGIONS_FROM 3500000
-#define REGIONS_UNTIL 2500000
-#define MOST_HITS 4096
-#define MOST_MOTIONS 1024
-#define MOST_WAKES 1024
-#define FAST_FETCHED 1024  // (of the bodies the CPU finishes: more are rare, and fetched when known)
-#define POOL_SLOTS 8
-#define LEAST_STEPS_BETWEEN_RESTS 120
-#define MOST_STEPS_BETWEEN_RESTS 3600
-#define STEPS_ON_CPU 300
-#define SHAPE_WOKE 0x80  // (in gpuTouched.shapes, with b3_gpuTouchBounds)
-#define CONTACTS_PER_BODY 5  // to make room for before there are any
-#define HULL_BYTES 960       // (a box's)
-#define REGION_SIZE 128
-#define NO_REGION 0xFFFFFFFFu
-#define STEPS_BETWEEN_SORTS 4
+
+#define SHAPE_CAPSULE 0u
+#define SHAPE_HULL 3u
+#define SHAPE_SPHERE 5u
+#define SHAPE_BOX 6u
+
+#define NO_SHAPE 0xFFFFFFFFu
+#define TILE_SIZE 64u
+#define K_LDS_CONTACTS 512u
+#define BND_COLOR_COUNT 20u
+#define BND_COLOR_ROUNDS 12u
+#define MOST_HITS 4096u
+#define MOST_MOTIONS 1024u
+#define MOST_WAKES 1024u
+#define FAST_FETCHED 1024
+#define LEAST_STEPS_BETWEEN_RESTS 120u
+#define MOST_STEPS_BETWEEN_RESTS 3600u
+#define STEPS_ON_CPU 300u
+#define SHAPE_WOKE 0x80u
+#define CONTACTS_PER_BODY 8
+#define HULL_BYTES 960
 
 enum { SHAPE_CAN_RECYCLE = 1, SHAPE_HIT_EVENTS = 2, SHAPE_LARGE_FACES = 4, SHAPE_NO_PAIRS = 8, SHAPE_BOUNDED = 16 };
-enum { RULE_SLEEP = 1, RULE_CONTINUOUS = 2, RULE_FREEZE = 4 };
-enum { LIST_ROUND, LIST_HULL_ROUND, LIST_HULLS, LIST_LARGE_HULLS, NARROW_PHASE_COUNT, LIST_MOVED = 4, LIST_LARGE, LIST_UNCOLORED, LIST_PROPOSED, LIST_TOUCHING, LIST_COUNT };
+enum { RULE_SLEEP = 1, RULE_CONTINUOUS = 2, RULE_FREEZE = 4, RULE_THAW_ALL = 8 };
+enum { WORLD_HAS_STATIC = 1, WORLD_HAS_FROZEN = 2 };
+
 enum
 {
-    COUNTER_HITS = 8, COUNTER_RESTITUTION, COUNTER_MOTIONS, COUNTER_WAKES, COUNTER_DROPPED, COUNTER_KEPT, COUNTER_SOLVED,
-    COUNTER_POOL_HIGH, COUNTER_POOL_FREE, COUNTER_ADDED, COUNTER_GRID, COUNTER_RESTING, COUNTER_MOVING, COUNTER_FAST, COUNTER_RESTFUL,
-    COUNTER_BETWEEN, COUNTER_TOUCHING, COUNTER_FAST_BODIES, COUNTER_FAST_SHAPES, COUNTER_SWEPT, COUNTER_FROZEN, COUNTER_COLOR_SIZE = 32, COUNTER_SIZES = 128, COUNTER_BETWEEN_SIZE = 384, COUNTER_COUNT = 448,
+    CTR_ACTIVE = 0,
+    CTR_TILES,
+    CTR_CONSTRAINTS,
+    CTR_INTRA_RAW,
+    CTR_BOUNDARY,
+    CTR_HULL_QUEUE,
+    CTR_BOUNCY,
+    CTR_LARGE,
+    CTR_HITS,
+    CTR_RESTITUTION,
+    CTR_MOTIONS,
+    CTR_WAKES,
+    CTR_DROPPED,
+    CTR_FROZEN,
+    CTR_FROZEN_CHANGED,
+    CTR_RESTING,
+    CTR_MOVING,
+    CTR_FAST,
+    CTR_RESTFUL,
+    CTR_FAST_BODIES,
+    CTR_FAST_SHAPES,
+    CTR_SWEPT,
+    CTR_FELL,
+    CTR_WET,
+    CTR_WARM_USED,
+    CTR_SOLVED,
+    CTR_ROUND_QUEUE,
+    CTR_BOX_QUEUE,
+    CTR_WARM_WRITTEN,
+    CTR_SIZES = 32,
+    CTR_BND_COLOR_SIZE = 288,
+    CTR_BND_COLOR_START = 309,
+    CTR_BND_COLOR_CURSOR = 330,
+    COUNTER_COUNT = 384,
 };
-enum { ARGS_FAST_BODIES = 0, ARGS_FAST_SHAPES, ARGS_POOL = 8, ARGS_SOLVED, ARGS_TOUCHING, ARGS_COLORS, ARGS_COUNT = ARGS_COLORS + COLOR_COUNT };
+
+enum
+{
+    ARGS_ACTIVE = 0,
+    ARGS_TILES,
+    ARGS_HULL_QUEUE,
+    ARGS_BOUNDARY,
+    ARGS_BOUNCY,
+    ARGS_INTRA_RAW,
+    ARGS_CONSTRAINTS,
+    ARGS_FAST_BODIES,
+    ARGS_FAST_SHAPES,
+    ARGS_LARGE,
+    ARGS_ROUND_QUEUE,
+    ARGS_BOX_QUEUE,
+    ARGS_WARM_CLEAR,
+    ARGS_FROZEN_CELLS,
+    ARGS_FROZEN_SHAPES,
+    ARGS_FROZEN_BROAD,
+    ARGS_BND_COLOR = 16,
+    ARGS_COUNT = 37,
+};
+
+// --- Host mirrors of physics_types.slang structs (exact byte layout) ---
 
 typedef struct GpuBodyProps
 {
@@ -113,9 +151,10 @@ typedef struct GpuBodyProps
     b3Vec3 force;
     uint32_t id;
     b3Vec3 torque;
-    float pad2;
-    float still[8];  // (the GPU's own)
+    uint32_t headShape;
+    float still[8];
 } GpuBodyProps;
+
 typedef struct GpuBodyPose
 {
     b3Quat q;
@@ -126,26 +165,39 @@ typedef struct GpuBodyPose
     b3Vec3 w;
     float sleepTime;
 } GpuBodyPose;
+
 typedef struct GpuFastBody
 {
     b3BodyState state;
     uint32_t id, pad[3];
 } GpuFastBody;
-typedef struct GpuShape
+
+typedef struct GpuShapeGeom
 {
-    b3Vec3 c1;
-    float radius;
-    b3Vec3 c2;
-    uint32_t type;
-    uint32_t hull, id, body, flags;
+    float p0[4];
+    float p1[4];  // p1[3] = nextShape (asuint)
+    float q[4];
+    uint32_t meta[4];  // body, type, flags, hullOffset
+} GpuShapeGeom;
+
+typedef struct GpuShapeMat
+{
     float friction, restitution, rollingResistance, rollingRadius;
     b3Vec3 tangentVelocity;
-    int32_t group;
+    float fastMotion;
     uint64_t category, mask;
+    int32_t group;
     uint32_t born, changed;
     float margin;
-    float fastMotion;
-} GpuShape;
+} GpuShapeMat;
+
+typedef struct GpuShapeUpload
+{
+    GpuShapeGeom geom;
+    GpuShapeMat mat;
+    uint32_t id, pad[3];
+} GpuShapeUpload;
+
 typedef struct GpuAabb
 {
     b3Vec3 lower;
@@ -153,22 +205,14 @@ typedef struct GpuAabb
     b3Vec3 upper;
     uint32_t moved;
 } GpuAabb;
-typedef struct GpuContact
-{
-    uint32_t shapeA, shapeB, bodyA, bodyB;
-    float friction, restitution, rollingResistance;
-    uint32_t flags;
-    b3Vec3 tangentVelocityA;
-    uint32_t manifold;
-    b3Vec3 tangentVelocityB;
-    uint32_t state;
-} GpuContact;
+
 typedef struct GpuManifoldPoint
 {
     b3Vec3 anchorA;
     float separation, baseSeparation;
     uint32_t featureId;
 } GpuManifoldPoint;
+
 typedef struct GpuManifold
 {
     b3Vec3 normal;
@@ -182,6 +226,7 @@ typedef struct GpuManifold
     uint32_t pad1;
     GpuManifoldPoint points[4];
 } GpuManifold;
+
 typedef struct GpuCpuContact
 {
     uint32_t bodyA, bodyB, manifoldStart, manifoldCount;
@@ -190,6 +235,7 @@ typedef struct GpuCpuContact
     b3Vec3 tangentVelocity;
     uint32_t pad;
 } GpuCpuContact;
+
 typedef struct GpuCpuImpulse
 {
     b3Vec3 friction;
@@ -198,6 +244,7 @@ typedef struct GpuCpuImpulse
     float pad;
     float normal[4], totalNormal[4], normalVelocity[4];
 } GpuCpuImpulse;
+
 typedef struct GpuHit
 {
     uint32_t shapeA, shapeB;
@@ -208,6 +255,7 @@ typedef struct GpuHit
     b3Vec3 normal;
     float pad;
 } GpuHit;
+
 typedef struct GpuMotion
 {
     uint32_t shapeA, shapeB;
@@ -217,11 +265,7 @@ typedef struct GpuMotion
     b3Vec3 normal;
     float pad1;
 } GpuMotion;
-typedef struct GpuKeptContact
-{
-    uint32_t shapeA, shapeB, state, pad;
-    GpuManifold manifold;
-} GpuKeptContact;
+
 typedef struct GpuParams
 {
     float h, invH, contactSpeed, restitutionThreshold;
@@ -234,161 +278,175 @@ typedef struct GpuParams
     uint32_t listStride, cpuContactCount, cpuManifoldCount, cpuOverflowStart;
     uint32_t cpuOverflowCount, step, findAll;
     float cellSize;
-    uint32_t gridMask, pairMask, contactCapacity, bodyStride;
-    uint32_t colorLimit;
+    uint32_t gridMask, warmMask, constraintCapacity, bodyStride;
+    uint32_t shapeStride;
     float motionSpeed, dt;
     uint32_t rules;
-    uint32_t regionCount, regionColorLimit, solveRegions, pad;
+    uint32_t frozenGridMask, frozenCount, activeCount, tileCount;
+    uint32_t worldFlags;
+    uint32_t offActiveIds, offSortKeys, offSortIds;
+    uint32_t offHullQueue, offBouncyList, offIntraRaw, offBoundaryList;
+    uint32_t offRoundQueue, offBoxQueue;
+    float invCellSize, invDt;
+    float killY, waterTop;
 } GpuParams;
 
 _Static_assert( sizeof( GpuBodyProps ) == 160, "GpuBodyProps" );
 _Static_assert( sizeof( GpuBodyPose ) == 64, "GpuBodyPose" );
-_Static_assert( sizeof( GpuShape ) == 112, "GpuShape" );
-_Static_assert( sizeof( GpuContact ) == 64, "GpuContact" );
+_Static_assert( sizeof( GpuShapeGeom ) == 64, "GpuShapeGeom" );
+_Static_assert( sizeof( GpuShapeMat ) == 64, "GpuShapeMat" );
+_Static_assert( sizeof( GpuShapeUpload ) == 144, "GpuShapeUpload" );
+_Static_assert( sizeof( GpuAabb ) == 32, "GpuAabb" );
 _Static_assert( sizeof( GpuManifold ) == 208, "GpuManifold" );
+_Static_assert( sizeof( GpuCpuContact ) == 48, "GpuCpuContact" );
 _Static_assert( sizeof( GpuCpuImpulse ) == 80, "GpuCpuImpulse" );
-_Static_assert( sizeof( GpuKeptContact ) == 224, "GpuKeptContact" );
-_Static_assert( sizeof( GpuParams ) == 160, "GpuParams" );
+_Static_assert( sizeof( GpuHit ) == 48, "GpuHit" );
+_Static_assert( sizeof( GpuParams ) == 216, "GpuParams" );
 _Static_assert( sizeof( GpuFastBody ) == 80, "GpuFastBody" );
 _Static_assert( sizeof( b3GpuPose ) == 64, "b3GpuPose is the shaders' BodyResult" );
 _Static_assert( sizeof( b3TreeNode ) == 32, "b3TreeNode is the shaders' TreeNode" );
 
-// (sizes of what only the shaders see)
 #define SIZE_BODY 64
 #define SIZE_STATE 64
 #define SIZE_MASS 32
-#define SIZE_UNPUSHED 32
-#define SIZE_CONTACT_STATE 80
+#define SIZE_WARM_ENTRY 64
 #define SIZE_CONSTRAINT 64
 #define SIZE_FRICTION_CONSTRAINT 32
 #define SIZE_IMPULSES 64
+#define SIZE_CONTACT_META 32
+#define SIZE_CONTACT_DATA (SIZE_CONSTRAINT + SIZE_FRICTION_CONSTRAINT + SIZE_IMPULSES + SIZE_CONTACT_META)
+#define SIZE_BOUNDARY_DELTA 32
 
 typedef struct HullEntry
 {
     const b3HullData* hull;
     uint64_t hash;
-    uint32_t offset;  // (in float4s)
+    uint32_t offset;
     bool largeFaces;
 } HullEntry;
 
-// Whose a shape's contacts are.
 typedef enum ShapeKind
 {
-    KIND_NONE,    // no contacts: a sensor, or there is no such shape
-    KIND_CONVEX,  // the GPU's, with others like it
-    KIND_FIXED,   // the CPU's: a mesh, a height field or a compound that is static or kinematic
-    KIND_CPU,     // the same on a dynamic body, or one that wants touch events: the world steps on the CPU
+    KIND_NONE,
+    KIND_CONVEX,
+    KIND_FIXED,
+    KIND_CPU,
     KIND_COUNT,
 } ShapeKind;
-
-// The CPU's constraints of one color.
-typedef struct ColorRange
-{
-    uint32_t start, count;
-} ColorRange;
 
 struct b3GpuWorld
 {
     GpuDevice* device;
     int minContacts;
-    bool active;    // the contacts of convex shapes are on the GPU, and only there
-    bool stepping;  // this step is on the GPU
+    bool active;
+    bool stepping;
     bool lost;
-    bool restitution;  // (some shape has it)
+    bool restitution;
 
-    uint32_t step;      // (of all there were, on the GPU or not)
-    uint32_t cpuUntil;  // the CPU has the world at least until this one
-    bool prepared;      // its buffers were made for what there was then
-    uint32_t nextRest;  // from here on it may get it for its bodies to sleep
-    uint32_t restSteps;  // (from one try to the next)
+    uint32_t step;
+    uint32_t cpuUntil;
+    bool prepared;
+    uint32_t nextRest;
+    uint32_t restSteps;
 
     int bodyCapacity, shapeCapacity;
-    GpuBodyProps* props;    // by body id: what the GPU has
-    uint8_t* listed;        // by body id: it is in awakeBodies
-    int* dirtyBodies;       // (ids of those to pack)
+    GpuBodyProps* props;
+    uint8_t* listed;
+    int* dirtyBodies;
     int dirtyCount;
-    uint8_t* treeDue;       // by shape id: the CPU made its box fatter, and its tree doesn't have it
-    uint8_t* shapeKinds;    // by shape id
-    uint8_t* shapeStatic;   // by shape id: its box is in the static tree
+    uint8_t* treeDue;
+    uint8_t* shapeKinds;
+    uint8_t* shapeStatic;
     int kindCounts[KIND_COUNT];
     float cellSize;
 
-    HullEntry* hulls;  // (a hash table)
+    HullEntry* hulls;
     int hullTableSize, hullCount;
-    uint32_t* hullWords;  // (all of them)
+    uint32_t* hullWords;
     uint32_t hullWordCount, hullWordCapacity, hullWordsUploaded;
 
-    // The world on the GPU:
+    // GPU buffers (compact SoA + tile-LDS + ping-pong warm table):
     GpuBuffer bodies, states, masses, bodyProps, awakeBodies;
-    GpuBuffer shapes, aabbs, hullData, staticNodes;
-    GpuBuffer contacts, contactStates, manifolds, pool;
-    GpuBuffer constraints, frictionConstraints, impulses, solverStates;
-    GpuBuffer grid, gridBoxes, pairTable, bodyColors, claims, colorContacts, unpushed;
+    GpuBuffer shapes, shapeMats, aabbs, hullData, staticNodes;
+    GpuBuffer contactData;
+    GpuBuffer warm[2];
+    GpuBuffer warmSlots[2];
+    GpuBuffer grid, frozenGrid, frozenEntries, solverStates, intraContacts, boundaryDelta, tileMap;
     GpuBuffer lists, counters, args;
-    // To it:
-    GpuBuffer params, poseUpload, propsUpload, seedUpload, seedManifoldUpload, collideUpload, solveUpload;
-    // From it:
-    GpuBuffer countersOut, fastOut, impulsesOut, hitsOut, motionsOut, wakesOut, keptOut;
-    // The bodies after the last step and after the one before (b3GpuPose by body id: whose step number is
-    // another is not good), and the shapes' boxes (GpuAabb by shape id: always what the GPU has).
-    GpuBuffer results[2], boxesOut;
-    int current;             // (which of the results is the last)
-    uint32_t resultStep;     // (and of which step)
-    uint32_t treeStep;       // the trees have the boxes that changed until here
-    b3AtomicInt treeLock;
-    bool cpuFindsAll;        // the CPU has to look for all contacts
+    // Uploads:
+    GpuBuffer params, poseUpload, propsUpload, collideUpload, solveUpload;
+    // Readbacks:
+    GpuBuffer countersOut, fastOut, impulsesOut, hitsOut, motionsOut, wakesOut;
+    // GPU-resident shared pose ping-pong buffers (no per-step CPU mirror):
+    GpuBuffer results[2];
 
-    bool awakeChanged;       // awakeBodies isn't who is awake
+    // Lazy CPU staging caches (populated only on demand or before parallel CPU tasks):
+    b3GpuPose* resultsStage[2];
+    int resultsStageCap[2];
+    b3AtomicInt resultsStageStep[2];
+    uint32_t resultsSlotStep[2];
+    GpuAabb* boxesStage;
+    int boxesStageCap;
+    b3AtomicInt boxesStageStep;
+    b3AtomicInt stageLock;
+    uint64_t* hashScratch;
+    int hashScratchCap;
+    bool listOpen;
+    bool justEntered;
+
+    int current;
+    int warmCurr;
+    bool warmCleared[2];
+    uint32_t warmWritten[2];
+    int lastContacts;
+    int lastMaxQueue;
+    uint32_t resultStep;
+    uint32_t enteredStep;
+    uint32_t treeStep;
+    b3AtomicInt treeLock;
+    bool cpuFindsAll;
+
+    bool awakeChanged;
+    uint32_t lastAwakeCount;
     b3AtomicInt poseCount, propsCount;
-    int fastCount;           // bodies whose step the CPU finishes
+    int fastCount;
     b3AtomicInt bulletCount;
     int restingCount, movingCount, restfulCount;
+    int frozenCount;
+    bool frozenDirty;
+    bool thawAll;
+    GpuAabb thawBoxes[64];
+    uint32_t thawBoxCount;
+    bool staticNodesUploaded;
+    bool woke;
+    bool findAll;
+    bool shapesWoke;
 
-    // Contacts on their way to the GPU, in seedUpload.
-    int seedCount, seedManifoldCount;
-    bool woke;       // bodies woke up: their contacts have to go to the GPU
-    bool resetPool;  // the GPU starts without contacts
-    bool findAll;    // all shapes look for contacts
-    bool shapesWoke;  // some are SHAPE_WOKE
-
-    // The pool of contacts: room, slots in use and free ones among them, as of the last step.
-    int contactCapacity, poolHigh, poolFree;
-    int colorLimit, regionColorLimit, colorRounds;
-    int colorSizes[COLOR_COUNT];  // (the last step's)
-    int betweenSizes[COLOR_COUNT];  // (and those solved by color)
-
-    // Moving bodies near each other are solved together (solve_regions.slang): who with whom, as of some step.
-    bool useRegions, printTimes, neverFreeze;
+    int constraintCapacity;
+    uint32_t warmTableSize;
     int lastCpuContacts;
-    int forceRegions;  // 1: always, -1: never
+    bool printTimes, neverFreeze;
+    bool hitsApart;
 
-    // (printTimes: what the CPU does in a step, from one lap to the next)
     struct
     {
         const char* name;
         float ms;
     } laps[24];
     int lapCount;
-    bool hitsApart;  // (b3World_KeepGpuHits)
     uint64_t lapTicks;
-    int regionCount;
-    uint32_t nextSort;
-    void* sortedInto;  // (the buffer that has it)
-    int sortCapacity;
 
-    // The CPU's contacts in the solver, as they went up.
     int* cpuContactIds;
     int cpuContactCapacity;
     int solvedCpuContacts;
 
     int hitCount, motionCount, wakeCount;
-    float slowestMotion;  // (as asked for, and as it is for not too many)
-    float motionSpeed;
+    float slowestMotion, motionSpeed;
 
     uint64_t waitTicks;
-    uint64_t paceTicks;  // b3World_SetGpuPace
+    uint64_t paceTicks;
     float paceMs;
-    bool paced;  // this step
+    bool paced;
     b3GpuStats stats;
 };
 
@@ -410,6 +468,16 @@ static int growCapacity( int capacity, int needed )
     return b3MaxInt( grown, needed );
 }
 
+static uint32_t powerOfTwo( uint32_t atLeast )
+{
+    uint32_t size = 1024;
+    while ( size < atLeast )
+    {
+        size *= 2;
+    }
+    return size;
+}
+
 static void reserveBodies( b3World* world, int count )
 {
     b3GpuWorld* gpu = world->gpu;
@@ -419,12 +487,16 @@ static void reserveBodies( b3World* world, int count )
         int capacity = growCapacity( old, count );
         world->gpuTouched.bodies = growArray( world->gpuTouched.bodies, old, capacity, 1, 0 );
         world->gpuTouched.stale = growArray( world->gpuTouched.stale, old, capacity, sizeof( b3AtomicInt ), 0 );
+        int epoch = world->gpuTouched.gpuEpoch > 0 ? world->gpuTouched.gpuEpoch : 1;
+        for ( int i = old; i < capacity; ++i )
+            world->gpuTouched.stale[i].value = epoch;
         gpu->props = growArray( gpu->props, old, capacity, sizeof( GpuBodyProps ), 0xFF );
         gpu->listed = growArray( gpu->listed, old, capacity, 1, 0 );
         gpu->dirtyBodies = growArray( gpu->dirtyBodies, old, capacity, sizeof( int ), 0 );
         gpu->bodyCapacity = capacity;
     }
 }
+
 static void reserveShapes( b3World* world, int count )
 {
     b3GpuWorld* gpu = world->gpu;
@@ -440,67 +512,62 @@ static void reserveShapes( b3World* world, int count )
     }
 }
 
-static uint32_t powerOfTwo( uint32_t atLeast )
-{
-    uint32_t size = 1024;
-    while ( size < atLeast )
-    {
-        size *= 2;
-    }
-    return size;
-}
-
-// The grid's cells, then a sum for each 256 of them, and for each 256 of those.
 static uint32_t gridCells( const b3GpuWorld* gpu )
 {
-    return powerOfTwo( 2 * (uint32_t)gpu->shapeCapacity );
-}
-static uint32_t gridWords( const b3GpuWorld* gpu )
-{
-    uint32_t cells = gridCells( gpu );
-    uint32_t blocks = cells >> 8, tops = ( blocks + 255 ) >> 8;
-    // (and what the last sum writes past them)
-    return cells + blocks + tops + 8;
+    return powerOfTwo( 2u * (uint32_t)gpu->shapeCapacity );
 }
 
-// (where each region's contacts of each color start: the same. The shaders' stretchCount)
-static int listStride( const b3GpuWorld* gpu )
+static uint32_t scanAuxStart( uint32_t count )
 {
-    return b3MaxInt( gpu->contactCapacity, b3MaxInt( gpu->shapeCapacity, gpu->bodyCapacity ) );
-}
-// (sort_regions.slang: how many of each digit each block of 64 has)
-static uint32_t digitCells( int count )
-{
-    return ( 16 * ( ( (uint32_t)count + 63 ) / 64 ) + 256 ) & ~255u;
-}
-static uint32_t stretchCells( int regionCount )
-{
-    return ( 2 * COLOR_COUNT * (uint32_t)b3MaxInt( regionCount, 1 ) + 256 ) & ~255u;
-}
-static uint32_t stretchWords( int regionCount )
-{
-    uint32_t cells = stretchCells( regionCount );
-    uint32_t blocks = cells >> 8, tops = ( blocks + 255 ) >> 8;
-    return cells + blocks + tops + 8;
+    return ( ( count + 255u ) & ~255u );
 }
 
-// --- hulls ---
+static uint32_t scanTotalWords( uint32_t count )
+{
+    uint32_t l0 = scanAuxStart( count );
+    uint32_t b1 = ( count + 255u ) / 256u;
+    uint32_t l1 = scanAuxStart( b1 );
+    uint32_t b2 = ( b1 + 255u ) / 256u;
+    uint32_t l2 = scanAuxStart( b2 );
+    return l0 + l1 + l2 + 256u;
+}
 
-// In float4s: the center and the inner radius, the counts, the points (with an edge that starts there), the
-// planes, each pair of half-edges (its point, direction and the normals beside it: three), then the
-// half-edges (next, origin and face in a word) and the faces' first edges (a byte each).
+static void computeListOffsets( const b3GpuWorld* gpu, uint32_t* offActiveIds, uint32_t* offSortKeys, uint32_t* offSortIds,
+                                uint32_t* offHullQueue, uint32_t* offRoundQueue, uint32_t* offBoxQueue,
+                                uint32_t* offBouncyList, uint32_t* offIntraRaw,
+                                uint32_t* offBoundaryList, uint32_t* offLargeShapes, uint32_t* total )
+{
+    uint32_t bs = (uint32_t)gpu->bodyCapacity;
+    uint32_t cc = (uint32_t)gpu->constraintCapacity;
+    uint32_t ss = (uint32_t)gpu->shapeCapacity;
+    uint32_t at = 0;
+    *offActiveIds = at; at += bs;
+    *offSortKeys = at; at += 2u * bs;
+    *offSortIds = at; at += 2u * bs;
+    *offHullQueue = at; at += 2u * cc;
+    *offRoundQueue = at; at += 2u * cc;
+    *offBoxQueue = at; at += 2u * cc;
+    *offBouncyList = at; at += cc;
+    *offIntraRaw = at; at += 2u * cc;
+    *offBoundaryList = at; at += cc;
+    *offLargeShapes = at; at += ss;
+    *total = at;
+}
+
+// --- Hulls ---
+
 static uint32_t packHull( b3GpuWorld* gpu, const b3HullData* hull, bool* largeFaces )
 {
     int V = hull->vertexCount, F = hull->faceCount, E = hull->edgeCount;
     uint32_t vectors = (uint32_t)( 2 + V + F + 3 * ( E / 2 ) + ( E + 3 ) / 4 + ( F + 15 ) / 16 );
-    uint32_t needed = gpu->hullWordCount + 4 * vectors;
+    uint32_t needed = gpu->hullWordCount + 4u * vectors;
     if ( needed > gpu->hullWordCapacity )
     {
         int capacity = growCapacity( (int)gpu->hullWordCapacity, (int)needed );
         gpu->hullWords = growArray( gpu->hullWords, (int)gpu->hullWordCapacity, capacity, 4, 0 );
         gpu->hullWordCapacity = (uint32_t)capacity;
     }
-    uint32_t offset = gpu->hullWordCount / 4;
+    uint32_t offset = gpu->hullWordCount / 4u;
     uint32_t* w = gpu->hullWords + gpu->hullWordCount;
     float* f = (float*)w;
     gpu->hullWordCount = needed;
@@ -572,7 +639,6 @@ static HullEntry* findHull( HullEntry* table, int size, const b3HullData* hull )
     return table + i;
 }
 
-// (hulls that shapes no longer use keep their place until the GPU step is made again)
 static const HullEntry* addHull( b3GpuWorld* gpu, const b3HullData* hull )
 {
     if ( 2 * ( gpu->hullCount + 1 ) > gpu->hullTableSize )
@@ -596,7 +662,6 @@ static const HullEntry* addHull( b3GpuWorld* gpu, const b3HullData* hull )
     HullEntry* entry = findHull( gpu->hulls, gpu->hullTableSize, hull );
     if ( entry->hull == NULL || entry->hash != hull->hash )
     {
-        // (or another hull now is where that one was)
         gpu->hullCount += entry->hull == NULL ? 1 : 0;
         entry->hull = hull;
         entry->hash = hull->hash;
@@ -605,42 +670,149 @@ static const HullEntry* addHull( b3GpuWorld* gpu, const b3HullData* hull )
     return entry;
 }
 
+// Auto-detect an oriented/axis-aligned box hull (8 vertices, 6 orthogonal faces, 24 half-edges).
+static bool tryExtractBox( const b3HullData* hull, float outHalf[3], float outCenter[3], float outQuat[4] )
+{
+    if ( hull->vertexCount != 8 || hull->faceCount != 6 || hull->edgeCount != 24 )
+    {
+        return false;
+    }
+    const b3Plane* planes = b3GetHullPlanes( hull );
+    const b3Vec3* pts = b3GetHullPoints( hull );
+    bool used[6] = { false };
+    b3Vec3 axes[3];
+    float dPos[3], dNeg[3];
+    int axisCount = 0;
+    for ( int i = 0; i < 6 && axisCount < 3; ++i )
+    {
+        if ( used[i] ) continue;
+        int opp = -1;
+        for ( int j = i + 1; j < 6; ++j )
+        {
+            if ( !used[j] && b3Dot( planes[i].normal, planes[j].normal ) < -0.9999f )
+            {
+                opp = j;
+                break;
+            }
+        }
+        if ( opp < 0 ) return false;
+        for ( int a = 0; a < axisCount; ++a )
+        {
+            if ( fabsf( b3Dot( axes[a], planes[i].normal ) ) > 1e-4f )
+                return false;
+        }
+        used[i] = used[opp] = true;
+        axes[axisCount] = planes[i].normal;
+        dPos[axisCount] = planes[i].offset;
+        dNeg[axisCount] = planes[opp].offset;
+        axisCount += 1;
+    }
+    if ( axisCount != 3 ) return false;
+
+    // Ensure right-handed orthonormal frame
+    if ( b3Dot( b3Cross( axes[0], axes[1] ), axes[2] ) < 0.0f )
+    {
+        axes[2] = b3Neg( axes[2] );
+        float tmp = dPos[2];
+        dPos[2] = dNeg[2];
+        dNeg[2] = tmp;
+    }
+    b3Vec3 center = { 0 };
+    for ( int a = 0; a < 3; ++a )
+    {
+        float half = 0.5f * ( dPos[a] + dNeg[a] );
+        float c = 0.5f * ( dPos[a] - dNeg[a] );
+        if ( half <= 1e-5f ) return false;
+        outHalf[a] = half;
+        center = b3MulAdd( center, c, axes[a] );
+    }
+    // Verify all 8 vertices lie on the box corners
+    for ( int v = 0; v < 8; ++v )
+    {
+        b3Vec3 d = b3Sub( pts[v], center );
+        for ( int a = 0; a < 3; ++a )
+        {
+            if ( fabsf( fabsf( b3Dot( d, axes[a] ) ) - outHalf[a] ) > 1e-3f )
+                return false;
+        }
+    }
+    outCenter[0] = center.x;
+    outCenter[1] = center.y;
+    outCenter[2] = center.z;
+
+    // Rotation matrix [axes[0] axes[1] axes[2]] -> unit quaternion (Shepperd)
+    float m00 = axes[0].x, m01 = axes[1].x, m02 = axes[2].x;
+    float m10 = axes[0].y, m11 = axes[1].y, m12 = axes[2].y;
+    float m20 = axes[0].z, m21 = axes[1].z, m22 = axes[2].z;
+    float trace = m00 + m11 + m22;
+    float qx, qy, qz, qw;
+    if ( trace > 0.0f )
+    {
+        float s = 0.5f / sqrtf( trace + 1.0f );
+        qw = 0.25f / s;
+        qx = ( m21 - m12 ) * s;
+        qy = ( m02 - m20 ) * s;
+        qz = ( m10 - m01 ) * s;
+    }
+    else if ( m00 > m11 && m00 > m22 )
+    {
+        float s = 2.0f * sqrtf( 1.0f + m00 - m11 - m22 );
+        qw = ( m21 - m12 ) / s;
+        qx = 0.25f * s;
+        qy = ( m01 + m10 ) / s;
+        qz = ( m02 + m20 ) / s;
+    }
+    else if ( m11 > m22 )
+    {
+        float s = 2.0f * sqrtf( 1.0f + m11 - m00 - m22 );
+        qw = ( m02 - m20 ) / s;
+        qx = ( m01 + m10 ) / s;
+        qy = 0.25f * s;
+        qz = ( m12 + m21 ) / s;
+    }
+    else
+    {
+        float s = 2.0f * sqrtf( 1.0f + m22 - m00 - m11 );
+        qw = ( m10 - m01 ) / s;
+        qx = ( m02 + m20 ) / s;
+        qy = ( m12 + m21 ) / s;
+        qz = 0.25f * s;
+    }
+    float invLen = 1.0f / sqrtf( qx * qx + qy * qy + qz * qz + qw * qw );
+    outQuat[0] = qx * invLen;
+    outQuat[1] = qy * invLen;
+    outQuat[2] = qz * invLen;
+    outQuat[3] = qw * invLen;
+    return true;
+}
+
 static void lap( b3GpuWorld* gpu, const char* name )
 {
-    if ( gpu->printTimes == false )
-    {
-        return;
-    }
+    if ( gpu->printTimes == false ) return;
     int i = 0;
-    while ( i < gpu->lapCount && strcmp( gpu->laps[i].name, name ) != 0 )
-    {
-        i += 1;
-    }
+    while ( i < gpu->lapCount && strcmp( gpu->laps[i].name, name ) != 0 ) i += 1;
     if ( i == gpu->lapCount )
     {
-        if ( i == (int)( sizeof( gpu->laps ) / sizeof( gpu->laps[0] ) ) )
-        {
-            return;
-        }
+        if ( i == (int)( sizeof( gpu->laps ) / sizeof( gpu->laps[0] ) ) ) return;
         gpu->laps[gpu->lapCount++].name = name;
     }
     gpu->laps[i].ms += gpu->lapTicks != 0 ? b3GetMilliseconds( gpu->lapTicks ) : 0.0f;
     gpu->lapTicks = b3GetTicks();
 }
 
-// --- what Box3D tells ---
+// --- Hooks called by Box3D ---
 
 void b3GpuBodyMade( b3World* world, int bodyId )
 {
     reserveBodies( world, bodyId + 1 );
     world->gpuTouched.bodies[bodyId] = 1;
-    b3AtomicStoreInt( world->gpuTouched.stale + bodyId, 0 );
+    b3AtomicStoreInt( world->gpuTouched.stale + bodyId, world->gpuTouched.gpuEpoch );
 }
 
 void b3GpuBodyWoke( b3World* world, int bodyId )
 {
     world->gpuTouched.bodies[bodyId] = 1;
-    b3AtomicStoreInt( world->gpuTouched.stale + bodyId, 0 );
+    b3AtomicStoreInt( world->gpuTouched.stale + bodyId, world->gpuTouched.gpuEpoch );
     int shapeId = world->bodies.data[bodyId].headShapeId;
     while ( shapeId != B3_NULL_INDEX )
     {
@@ -649,6 +821,7 @@ void b3GpuBodyWoke( b3World* world, int bodyId )
     }
     world->gpu->shapesWoke = true;
     world->gpu->woke = true;
+    world->gpu->frozenDirty = true;
 }
 
 void b3GpuShapeMade( b3World* world, int shapeId )
@@ -656,9 +829,13 @@ void b3GpuShapeMade( b3World* world, int shapeId )
     reserveShapes( world, shapeId + 1 );
     world->gpuTouched.shapes[shapeId] = b3_gpuTouchShape | b3_gpuTouchBounds | b3_gpuNewShape;
     world->gpu->treeDue[shapeId] = 0;
+    int bodyId = world->shapes.data[shapeId].bodyId;
+    if ( bodyId >= 0 && bodyId < world->gpu->bodyCapacity )
+    {
+        world->gpuTouched.bodies[bodyId] = 1;
+    }
 }
 
-// Calls for each byte that isn't zero.
 #define FOR_TOUCHED( bytes, count, id )                                                                                \
     for ( int word_ = 0; word_ < ( count ); word_ += 8 )                                                               \
         if ( nextWord( bytes, word_, count ) != 0 )                                                                    \
@@ -681,17 +858,11 @@ static ShapeKind findKind( const b3World* world, int shapeId )
 {
     const b3Shape* shape = world->shapes.data + shapeId;
     if ( shape->id != shapeId || shape->sensorIndex != B3_NULL_INDEX || shape->proxyKey == B3_NULL_INDEX )
-    {
         return KIND_NONE;
-    }
     if ( ( shape->flags & b3_enableContactEvents ) != 0 )
-    {
         return KIND_CPU;
-    }
     if ( isConvex( shape->type ) )
-    {
         return KIND_CONVEX;
-    }
     return world->bodies.data[shape->bodyId].type == b3_dynamicBody ? KIND_CPU : KIND_FIXED;
 }
 
@@ -703,8 +874,6 @@ static void noteShape( b3World* world, int shapeId )
     gpu->kindCounts[kind] += 1;
     gpu->shapeKinds[shapeId] = (uint8_t)kind;
 }
-
-// --- to and from Box3D's structs ---
 
 static void packManifold( GpuManifold* out, const b3Manifold* m )
 {
@@ -726,36 +895,9 @@ static void packManifold( GpuManifold* out, const b3Manifold* m )
         g.normalImpulse[i] = p->normalImpulse;
         g.totalNormalImpulse[i] = p->totalNormalImpulse;
         g.normalVelocity[i] = p->normalVelocity;
-        // (the same for all points)
         g.offset = b3Sub( p->anchorB, p->anchorA );
     }
     memcpy( out, &g, sizeof( g ) );
-}
-
-static void unpackManifold( b3Manifold* m, const GpuManifold* g )
-{
-    *m = ( b3Manifold ){ 0 };
-    m->normal = g->normal;
-    m->twistImpulse = g->twistImpulse;
-    m->frictionImpulse = g->frictionImpulse;
-    m->rollingImpulse = g->rollingImpulse;
-    m->pointCount = b3MinInt( (int)g->pointCount, B3_MAX_MANIFOLD_POINTS );
-    for ( int i = 0; i < m->pointCount; ++i )
-    {
-        const GpuManifoldPoint* p = g->points + i;
-        m->points[i] = ( b3ManifoldPoint ){
-            .anchorA = p->anchorA,
-            .anchorB = b3Add( p->anchorA, g->offset ),
-            .separation = p->separation,
-            .normalImpulse = g->normalImpulse[i],
-            .totalNormalImpulse = g->totalNormalImpulse[i],
-            .normalVelocity = g->normalVelocity[i],
-            .baseSeparation = p->baseSeparation,
-            .featureId = p->featureId,
-            .triangleIndex = B3_NULL_INDEX,
-            .persisted = true,
-        };
-    }
 }
 
 static void packSym( float out[6], const b3Matrix3* m )
@@ -772,13 +914,13 @@ static GpuBodyProps makeProps( const b3Body* body, const b3BodySim* sim )
 {
     GpuBodyProps p = { 0 };
     p.id = (uint32_t)sim->bodyId;
+    p.headShape = body->headShapeId != B3_NULL_INDEX ? (uint32_t)body->headShapeId : NO_SHAPE;
     p.localCenter = sim->localCenter;
     p.linearDamping = sim->linearDamping;
     p.angularDamping = sim->angularDamping;
     p.gravityScale = sim->gravityScale;
     p.sleepSpeed = -1.0f;
     p.fastMotion = FLT_MAX;
-    // (an asleep one is as good as static)
     if ( body->setIndex == b3_awakeSet )
     {
         p.invMass = sim->invMass;
@@ -793,16 +935,13 @@ static GpuBodyProps makeProps( const b3Body* body, const b3BodySim* sim )
     return p;
 }
 
-// A shape whose box only the CPU can make.
 static bool hasCpuShape( const b3World* world, const b3Body* body )
 {
     for ( int id = body->headShapeId; id != B3_NULL_INDEX; id = world->shapes.data[id].nextShapeId )
     {
         const b3Shape* shape = world->shapes.data + id;
         if ( shape->proxyKey != B3_NULL_INDEX && isConvex( shape->type ) == false )
-        {
             return true;
-        }
     }
     return false;
 }
@@ -829,50 +968,150 @@ static GpuBodyPose makePose( const b3World* world, const b3Body* body, const b3B
     return p;
 }
 
-// (of the last step on the GPU, NULL for a body that wasn't in it)
-static b3GpuPose* findResult( const b3GpuWorld* gpu, int bodyId )
+static void pauseThread( void )
 {
-    b3GpuPose* results = gpu->results[gpu->current].mapped;
-    return results != NULL && results[bodyId].step == gpu->resultStep ? results + bodyId : NULL;
+#if defined( _M_X64 ) || defined( __x86_64__ )
+    _mm_pause();
+#endif
 }
 
-// A body the CPU may have changed: what goes up of it, if it did. Where it is is also written down as if the
-// last step had left it there, for what looks at the state before this one.
+static b3GpuPose* ensureResultsStaged( b3World* world, int slot )
+{
+    b3GpuWorld* gpu = world->gpu;
+    int count = b3MinInt( world->bodies.count, (int)( gpu->results[slot].size / sizeof( b3GpuPose ) ) );
+    if ( count <= 0 || gpu->results[slot].resource == NULL )
+        return NULL;
+    uint32_t wantStep = gpu->resultsSlotStep[slot];
+    if ( wantStep == 0 || wantStep < gpu->enteredStep )
+        return NULL;
+    if ( (uint32_t)b3AtomicLoadInt( &gpu->resultsStageStep[slot] ) == wantStep && gpu->resultsStageCap[slot] >= count )
+        return gpu->resultsStage[slot];
+    while ( b3AtomicCompareExchangeInt( &gpu->stageLock, 0, 1 ) == false ) pauseThread();
+    if ( (uint32_t)b3AtomicLoadInt( &gpu->resultsStageStep[slot] ) != wantStep || gpu->resultsStageCap[slot] < count )
+    {
+        if ( gpu->resultsStageCap[slot] < count )
+        {
+            int newCap = growCapacity( gpu->resultsStageCap[slot], count );
+            gpu->resultsStage[slot] = growArray( gpu->resultsStage[slot], gpu->resultsStageCap[slot], newCap, sizeof( b3GpuPose ), 0 );
+            gpu->resultsStageCap[slot] = newCap;
+        }
+        if ( gpu->listOpen == false && gpuReadbackBuffer( gpu->device, &gpu->results[slot], 0, gpu->resultsStage[slot], (uint64_t)count * sizeof( b3GpuPose ) ) )
+            b3AtomicStoreInt( &gpu->resultsStageStep[slot], (int)wantStep );
+        else if ( gpu->listOpen == false )
+            gpu->lost = true;
+    }
+    b3GpuPose* out = gpu->resultsStage[slot];
+    b3AtomicStoreInt( &gpu->stageLock, 0 );
+    return out;
+}
+
+static GpuAabb* ensureBoxesStaged( b3World* world )
+{
+    b3GpuWorld* gpu = world->gpu;
+    int count = b3MinInt( world->shapes.count, (int)( gpu->aabbs.size / sizeof( GpuAabb ) ) );
+    if ( count <= 0 || gpu->aabbs.resource == NULL )
+        return NULL;
+    uint32_t wantStep = gpu->resultStep;
+    if ( wantStep == 0 || wantStep < gpu->enteredStep )
+        return NULL;
+    if ( (uint32_t)b3AtomicLoadInt( &gpu->boxesStageStep ) == wantStep && gpu->boxesStageCap >= count )
+        return gpu->boxesStage;
+    while ( b3AtomicCompareExchangeInt( &gpu->stageLock, 0, 1 ) == false ) pauseThread();
+    if ( (uint32_t)b3AtomicLoadInt( &gpu->boxesStageStep ) != wantStep || gpu->boxesStageCap < count )
+    {
+        if ( gpu->boxesStageCap < count )
+        {
+            int newCap = growCapacity( gpu->boxesStageCap, count );
+            gpu->boxesStage = growArray( gpu->boxesStage, gpu->boxesStageCap, newCap, sizeof( GpuAabb ), 0 );
+            gpu->boxesStageCap = newCap;
+        }
+        if ( gpu->listOpen == false && gpuReadbackBuffer( gpu->device, &gpu->aabbs, 0, gpu->boxesStage, (uint64_t)count * sizeof( GpuAabb ) ) )
+            b3AtomicStoreInt( &gpu->boxesStageStep, (int)wantStep );
+        else if ( gpu->listOpen == false )
+            gpu->lost = true;
+    }
+    GpuAabb* out = gpu->boxesStage;
+    b3AtomicStoreInt( &gpu->stageLock, 0 );
+    return out;
+}
+
+static b3GpuPose* findResult( b3World* world, int bodyId )
+{
+    b3GpuWorld* gpu = world->gpu;
+    if ( gpu->resultStep == 0 || gpu->resultStep < gpu->enteredStep )
+        return NULL;
+    b3GpuPose* results = ensureResultsStaged( world, gpu->current );
+    return results != NULL && bodyId < gpu->resultsStageCap[gpu->current] && results[bodyId].step == gpu->resultStep ? results + bodyId : NULL;
+}
+
+static const b3GpuPose* latestResult( b3World* world, int bodyId )
+{
+    b3GpuWorld* gpu = world->gpu;
+    if ( gpu->resultStep == 0 || gpu->resultStep < gpu->enteredStep )
+        return NULL;
+    const b3GpuPose* best = NULL;
+    for ( int s = 0; s < 2; ++s )
+    {
+        b3GpuPose* results = ensureResultsStaged( world, s );
+        if ( results == NULL || bodyId >= gpu->resultsStageCap[s] )
+            continue;
+        uint32_t st = results[bodyId].step;
+        if ( st >= gpu->enteredStep && st <= gpu->resultStep && ( best == NULL || st > best->step ) )
+            best = results + bodyId;
+    }
+    return best;
+}
+
 static bool packBody( b3World* world, int id, GpuBodyPose* pose, GpuBodyProps* props, bool* propsChanged )
 {
     b3GpuWorld* gpu = world->gpu;
     const b3Body* body = world->bodies.data + id;
     bool isAwake = body->setIndex == b3_awakeSet;
     if ( isAwake )
-    {
         B3_GPU_SYNC_BODY( world, id );
-    }
     const b3BodySim* sim = b3GetSolverSet( world, body->setIndex )->bodySims.data + body->localIndex;
     *props = makeProps( body, sim );
     *propsChanged = memcmp( gpu->props + id, props, sizeof( *props ) ) != 0;
     if ( *propsChanged )
     {
         gpu->props[id] = *props;
-        // (the GPU forgets them with the step)
         gpu->props[id].force = b3Vec3_zero;
         gpu->props[id].torque = b3Vec3_zero;
     }
     *pose = makePose( world, body, sim );
     if ( isAwake == false )
-    {
         return true;
-    }
-    const b3GpuPose* known = findResult( gpu, id );
+    const b3GpuPose* known = latestResult( world, id );
     b3GpuPose now = { sim->transform.q, sim->transform.p, gpu->step - 1, pose->v, pose->sleepTime, pose->w, pose->flags };
-    if ( *propsChanged == false && known != NULL && memcmp( known, &now, sizeof( now ) ) == 0 )
+    if ( *propsChanged == false && known != NULL )
     {
-        return false;
+        b3GpuPose cmp = now;
+        cmp.step = known->step;
+        cmp.flags = pose->flags | ( known->flags & b3_isSpeedCapped );
+        if ( memcmp( known, &cmp, sizeof( cmp ) ) == 0 )
+            return false;
     }
-    memcpy( (b3GpuPose*)gpu->results[gpu->current].mapped + id, &now, sizeof( now ) );
+    if ( gpu->resultsStage[gpu->current] != NULL && id < gpu->resultsStageCap[gpu->current] )
+        memcpy( gpu->resultsStage[gpu->current] + id, &now, sizeof( now ) );
     return true;
 }
 
-// What was touched, to be packed; and whether other bodies are awake than before.
+static void addThawBox( b3GpuWorld* gpu, b3AABB box )
+{
+    if ( gpu->thawAll )
+        return;
+    if ( box.lowerBound.x > box.upperBound.x || gpu->thawBoxCount >= 64u )
+    {
+        gpu->thawAll = true;
+        gpu->thawBoxCount = 0u;
+        return;
+    }
+    GpuAabb tb = { 0 };
+    tb.lower = ( b3Vec3 ){ box.lowerBound.x - 0.5f, box.lowerBound.y - 0.5f, box.lowerBound.z - 0.5f };
+    tb.upper = ( b3Vec3 ){ box.upperBound.x + 0.5f, box.upperBound.y + 0.5f, box.upperBound.z + 0.5f };
+    gpu->thawBoxes[gpu->thawBoxCount++] = tb;
+}
+
 static void gatherDirty( b3World* world, bool onlyAwake )
 {
     b3GpuWorld* gpu = world->gpu;
@@ -884,20 +1123,27 @@ static void gatherDirty( b3World* world, bool onlyAwake )
         bool there = body->id == id && body->setIndex != b3_disabledSet && body->setIndex != B3_NULL_INDEX;
         bool isAwake = there && body->setIndex == b3_awakeSet;
         if ( onlyAwake && there && isAwake == false )
-        {
             continue;
-        }
         touched[id] = 0;
-        gpu->awakeChanged = gpu->awakeChanged || isAwake != ( gpu->listed[id] != 0 );
+        bool wasListed = gpu->listed[id] != 0;
+        gpu->awakeChanged = gpu->awakeChanged || isAwake != wasListed;
         gpu->listed[id] = isAwake ? 1 : 0;
         if ( there )
-        {
             gpu->dirtyBodies[gpu->dirtyCount++] = id;
+        else if ( wasListed )
+        {
+            bool anyShape = false;
+            for ( int sid = body->headShapeId; sid != B3_NULL_INDEX; sid = world->shapes.data[sid].nextShapeId )
+            {
+                addThawBox( gpu, world->fatAABBs.data[sid] );
+                anyShape = true;
+            }
+            if ( !anyShape )
+                gpu->thawAll = true;
         }
     }
 }
 
-// The dirty bodies, then the contacts that the CPU collides: it needs their bodies.
 #define BODY_BLOCK 64
 static void packBodiesTask( int startIndex, int endIndex, int workerIndex, void* context )
 {
@@ -921,7 +1167,6 @@ static void packBodiesTask( int startIndex, int endIndex, int workerIndex, void*
             memcpy( (GpuBodyProps*)gpu->propsUpload.mapped + slot, &props, sizeof( props ) );
         }
     }
-    // (which list the next contact is in, and where)
     int list = 0, first = gpu->dirtyCount;
     while ( i < endIndex )
     {
@@ -945,71 +1190,109 @@ static void packBodiesTask( int startIndex, int endIndex, int workerIndex, void*
     }
 }
 
-static GpuShape makeShape( b3World* world, int shapeId, bool isNew )
+static GpuShapeUpload makeShape( b3World* world, int shapeId, bool isNew )
 {
     b3GpuWorld* gpu = world->gpu;
     const b3Shape* shape = world->shapes.data + shapeId;
-    GpuShape s = { 0 };
-    s.type = (uint32_t)shape->type;
-    s.id = (uint32_t)shapeId;
-    s.body = (uint32_t)shape->bodyId;
-    s.group = shape->filter.groupIndex;
-    s.category = shape->filter.categoryBits;
-    s.mask = shape->filter.maskBits;
-    s.born = isNew ? gpu->step : 0;
-    s.changed = gpu->step;
-    s.margin = shape->aabbMargin;
-    s.fastMotion = FLT_MAX;
-    s.flags = gpu->shapeKinds[shapeId] != KIND_CONVEX ? SHAPE_NO_PAIRS : 0;
+    GpuShapeUpload u = { 0 };
+    u.id = (uint32_t)shapeId;
+    u.geom.q[3] = 1.0f;
+    u.geom.meta[0] = (uint32_t)shape->bodyId;
+    u.geom.meta[1] = (uint32_t)shape->type;
+    u.geom.meta[2] = gpu->shapeKinds[shapeId] != KIND_CONVEX ? SHAPE_NO_PAIRS : 0u;
+    uint32_t nextBits = NO_SHAPE;
+    memcpy( &u.geom.p1[3], &nextBits, 4 );
+    u.mat.group = shape->filter.groupIndex;
+    u.mat.category = shape->filter.categoryBits;
+    u.mat.mask = shape->filter.maskBits;
+    u.mat.born = isNew ? gpu->step : 0u;
+    u.mat.changed = gpu->step;
+    u.mat.margin = shape->aabbMargin;
+    u.mat.fastMotion = FLT_MAX;
     if ( shape->id != shapeId || shape->proxyKey == B3_NULL_INDEX || isConvex( shape->type ) == false )
     {
-        s.flags = SHAPE_NO_PAIRS;
-        return s;
+        u.geom.meta[2] = SHAPE_NO_PAIRS;
+        return u;
     }
-    s.flags |= SHAPE_BOUNDED;
+    nextBits = shape->nextShapeId != B3_NULL_INDEX ? (uint32_t)shape->nextShapeId : NO_SHAPE;
+    memcpy( &u.geom.p1[3], &nextBits, 4 );
+    u.geom.meta[2] |= SHAPE_BOUNDED;
     const b3SurfaceMaterial* material = b3GetShapeMaterials( shape );
-    s.friction = material->friction;
-    s.restitution = material->restitution;
-    s.rollingResistance = material->rollingResistance;
-    s.tangentVelocity = material->tangentVelocity;
-    gpu->restitution = gpu->restitution || s.restitution > 0.0f;
+    u.mat.friction = material->friction;
+    u.mat.restitution = material->restitution;
+    u.mat.rollingResistance = material->rollingResistance;
+    u.mat.tangentVelocity = material->tangentVelocity;
+    gpu->restitution = gpu->restitution || u.mat.restitution > 0.0f;
     if ( shape->type == b3_sphereShape )
     {
-        s.c1 = s.c2 = shape->sphere.center;
-        s.radius = s.rollingRadius = shape->sphere.radius;
+        u.geom.p0[0] = shape->sphere.center.x;
+        u.geom.p0[1] = shape->sphere.center.y;
+        u.geom.p0[2] = shape->sphere.center.z;
+        u.geom.p0[3] = shape->sphere.radius;
+        u.geom.p1[0] = shape->sphere.center.x;
+        u.geom.p1[1] = shape->sphere.center.y;
+        u.geom.p1[2] = shape->sphere.center.z;
+        u.mat.rollingRadius = shape->sphere.radius;
     }
     else if ( shape->type == b3_capsuleShape )
     {
-        s.c1 = shape->capsule.center1;
-        s.c2 = shape->capsule.center2;
-        s.radius = s.rollingRadius = shape->capsule.radius;
+        u.geom.p0[0] = shape->capsule.center1.x;
+        u.geom.p0[1] = shape->capsule.center1.y;
+        u.geom.p0[2] = shape->capsule.center1.z;
+        u.geom.p0[3] = shape->capsule.radius;
+        u.geom.p1[0] = shape->capsule.center2.x;
+        u.geom.p1[1] = shape->capsule.center2.y;
+        u.geom.p1[2] = shape->capsule.center2.z;
+        u.mat.rollingRadius = shape->capsule.radius;
     }
     else
     {
-        const HullEntry* hull = addHull( gpu, shape->hull );
-        s.c1 = shape->hull->aabb.lowerBound;
-        s.c2 = shape->hull->aabb.upperBound;
-        s.hull = hull->offset;
-        s.rollingRadius = 0.25f * shape->hull->innerRadius;
-        s.flags |= hull->largeFaces ? SHAPE_LARGE_FACES : 0;
+        float half[3], center[3], quat[4];
+        if ( tryExtractBox( shape->hull, half, center, quat ) )
+        {
+            // Analytical OBB: ZERO hullData fetches!
+            u.geom.meta[1] = SHAPE_BOX;
+            u.geom.p0[0] = half[0];
+            u.geom.p0[1] = half[1];
+            u.geom.p0[2] = half[2];
+            u.geom.p0[3] = 0.0f;
+            u.geom.p1[0] = center[0];
+            u.geom.p1[1] = center[1];
+            u.geom.p1[2] = center[2];
+            memcpy( u.geom.q, quat, sizeof( quat ) );
+            u.mat.rollingRadius = 0.25f * shape->hull->innerRadius;
+        }
+        else
+        {
+            const HullEntry* hull = addHull( gpu, shape->hull );
+            u.geom.p0[0] = shape->hull->aabb.lowerBound.x;
+            u.geom.p0[1] = shape->hull->aabb.lowerBound.y;
+            u.geom.p0[2] = shape->hull->aabb.lowerBound.z;
+            u.geom.p0[3] = 0.0f;
+            u.geom.p1[0] = shape->hull->aabb.upperBound.x;
+            u.geom.p1[1] = shape->hull->aabb.upperBound.y;
+            u.geom.p1[2] = shape->hull->aabb.upperBound.z;
+            u.geom.meta[3] = hull->offset;
+            u.mat.rollingRadius = 0.25f * shape->hull->innerRadius;
+            u.geom.meta[2] |= hull->largeFaces ? SHAPE_LARGE_FACES : 0u;
+        }
     }
-    s.fastMotion = world->bodies.data[shape->bodyId].safetyFactor * b3ComputeShapeMinExtent( shape, shape->localCentroid );
+    u.mat.fastMotion = world->bodies.data[shape->bodyId].safetyFactor * b3ComputeShapeMinExtent( shape, shape->localCentroid );
     bool recycle = ( shape->flags & b3_enableSpeculative ) != 0 &&
                    ( world->bodies.data[shape->bodyId].flags & b3_enableContactRecycling ) != 0;
-    s.flags |= recycle ? SHAPE_CAN_RECYCLE : 0;
-    s.flags |= ( shape->flags & b3_enableHitEvents ) != 0 ? SHAPE_HIT_EVENTS : 0;
-    return s;
+    u.geom.meta[2] |= recycle ? SHAPE_CAN_RECYCLE : 0u;
+    u.geom.meta[2] |= ( shape->flags & b3_enableHitEvents ) != 0 ? SHAPE_HIT_EVENTS : 0u;
+    return u;
 }
 
-// The largest shapes get by without the grid, so that its cells are as large as the rest needs. (Sizes are
-// counted by quarters of an octave: a float's exponent and two bits more, from 2^-32 on.)
 #define MOST_LARGE_SHAPES 48
 #define SIZE_BUCKET_SHIFT 21
 #define FIRST_SIZE_BUCKET ( ( 127 - 32 ) << 2 )
-static int bucketOf( const b3AABB* box )
+static int bucketOf( const b3AABB* box, float margin )
 {
     b3Vec3 size = b3Sub( box->upperBound, box->lowerBound );
-    float extent = b3MaxFloat( size.x, b3MaxFloat( size.y, size.z ) );
+    float extent = b3MaxFloat( size.x, b3MaxFloat( size.y, size.z ) ) - 2.0f * margin;
+    if ( extent < 0.01f ) extent = 0.01f;
     int32_t bits;
     memcpy( &bits, &extent, 4 );
     return b3ClampInt( ( bits >> SIZE_BUCKET_SHIFT ) - FIRST_SIZE_BUCKET, 1, 255 );
@@ -1023,28 +1306,23 @@ static float findCellSize( const uint32_t bucketCounts[256] )
         larger += (int)bucketCounts[bucket];
         bucket -= 1;
     }
-    // (where the next one starts, and a little more for the rounding)
     int32_t bits = ( bucket + 1 + FIRST_SIZE_BUCKET ) << SIZE_BUCKET_SHIFT;
     float size;
     memcpy( &size, &bits, 4 );
-    // (half of it)
-    return 0.5005f * size;
+    // 14-cell half-neighborhood requires cellSize >= 1.001 * maxNormalDiameter!
+    return 1.001f * b3MaxFloat( size, 0.05f );
 }
 
-// --- what the CPU reads ---
+// --- CPU Readback & Sync ---
 
-// The box as the GPU has it, unless the CPU changed it since.
-static b3AABB currentBox( const b3World* world, int shapeId )
+static b3AABB currentBox( b3World* world, int shapeId )
 {
-    const GpuAabb* box = (const GpuAabb*)world->gpu->boxesOut.mapped + shapeId;
-    if ( ( world->gpuTouched.shapes[shapeId] & b3_gpuTouchBounds ) != 0 )
-    {
+    const GpuAabb* boxes = ensureBoxesStaged( world );
+    if ( boxes == NULL || ( world->gpuTouched.shapes[shapeId] & b3_gpuTouchBounds ) != 0 )
         return world->fatAABBs.data[shapeId];
-    }
-    return ( b3AABB ){ box->lower, box->upper };
+    return ( b3AABB ){ boxes[shapeId].lower, boxes[shapeId].upper };
 }
 
-// A body's structs from one of its results. The boxes are what they are at this pose.
 static void applyResult( b3World* world, b3Body* body, const b3GpuPose* r )
 {
     b3SolverSet* awakeSet = b3GetSolverSet( world, b3_awakeSet );
@@ -1070,71 +1348,60 @@ static void applyResult( b3World* world, b3Body* body, const b3GpuPose* r )
     {
         b3Shape* shape = world->shapes.data + id;
         shape->aabb = b3ComputeFatShapeAABB( shape, sim->transform, B3_SPECULATIVE_DISTANCE );
-        world->fatAABBs.data[id] = currentBox( world, id );
+        if ( world->gpu != NULL && (uint32_t)b3AtomicLoadInt( &world->gpu->boxesStageStep ) == world->gpu->resultStep )
+            world->fatAABBs.data[id] = currentBox( world, id );
+        else
+            world->fatAABBs.data[id] = b3AABB_Inflate( shape->aabb, shape->aabbMargin );
     }
-}
-
-static void pauseThread( void )
-{
-#if defined( _M_X64 ) || defined( __x86_64__ )
-    _mm_pause();
-#endif
 }
 
 void b3GpuSyncBody( b3World* world, int bodyId )
 {
-    // (1: out of date. 2: someone is at it)
+    int epoch = world->gpuTouched.gpuEpoch;
     b3AtomicInt* stale = world->gpuTouched.stale + bodyId;
-    if ( b3AtomicCompareExchangeInt( stale, 1, 2 ) == false )
+    for ( ;; )
     {
-        while ( b3AtomicLoadInt( stale ) == 2 )
+        int cur = b3AtomicLoadInt( stale );
+        if ( cur == epoch )
+            return;
+        if ( cur == -1 )
         {
             pauseThread();
+            continue;
         }
-        return;
+        if ( b3AtomicCompareExchangeInt( stale, cur, -1 ) )
+            break;
     }
     b3Body* body = world->bodies.data + bodyId;
-    const b3GpuPose* result = findResult( world->gpu, bodyId );
+    const b3GpuPose* result = latestResult( world, bodyId );
     if ( body->id == bodyId && body->setIndex == b3_awakeSet && result != NULL )
-    {
         applyResult( world, body, result );
-    }
-    b3AtomicStoreInt( stale, 0 );
+    b3AtomicStoreInt( stale, epoch );
 }
 
 void b3GpuSyncTrees( b3World* world )
 {
     b3GpuWorld* gpu = world->gpu;
-    while ( b3AtomicCompareExchangeInt( &gpu->treeLock, 0, 1 ) == false )
-    {
-        pauseThread();
-    }
+    while ( b3AtomicCompareExchangeInt( &gpu->treeLock, 0, 1 ) == false ) pauseThread();
     if ( b3AtomicLoadInt( &world->gpuTouched.treesStale ) != 0 )
     {
         b3BroadPhase* bp = &world->broadPhase;
-        const GpuAabb* boxes = gpu->boxesOut.mapped;
-        int count = b3MinInt( world->shapes.count, (int)( gpu->boxesOut.size / sizeof( GpuAabb ) ) );
+        const GpuAabb* boxes = ensureBoxesStaged( world );
+        int count = boxes != NULL ? b3MinInt( world->shapes.count, gpu->boxesStageCap ) : 0;
         for ( int id = 0; id < count; ++id )
         {
             if ( boxes[id].moved <= gpu->treeStep && gpu->treeDue[id] == 0 )
-            {
                 continue;
-            }
             gpu->treeDue[id] = 0;
             const b3Shape* shape = world->shapes.data + id;
             if ( shape->id != id || shape->proxyKey == B3_NULL_INDEX || B3_PROXY_TYPE( shape->proxyKey ) == b3_staticBody )
-            {
                 continue;
-            }
             b3AABB box = currentBox( world, id );
             world->fatAABBs.data[id] = box;
             b3AABB known = b3DynamicTree_GetAABB( bp->trees + B3_PROXY_TYPE( shape->proxyKey ), B3_PROXY_ID( shape->proxyKey ) );
             if ( b3AABB_Contains( known, box ) == false )
-            {
                 b3BroadPhase_MarkProxyMoved( bp, shape->proxyKey, box );
-            }
         }
-        // (a box says in which step it is news: the one after that it changed in)
         gpu->treeStep = gpu->resultStep + 1;
         b3DynamicTree_Refit( bp->trees + b3_kinematicBody );
         b3DynamicTree_Refit( bp->trees + b3_dynamicBody );
@@ -1145,15 +1412,10 @@ void b3GpuSyncTrees( b3World* world )
 
 static void syncBodies( b3World* world )
 {
-    if ( world->gpuTouched.stale == NULL )
-    {
-        return;
-    }
+    if ( world->gpuTouched.stale == NULL ) return;
     const b3SolverSet* awakeSet = b3GetSolverSet( world, b3_awakeSet );
     for ( int i = 0; i < awakeSet->bodySims.count; ++i )
-    {
         B3_GPU_SYNC_BODY( world, awakeSet->bodySims.data[i].bodyId );
-    }
 }
 
 void b3GpuSyncAll( b3World* world )
@@ -1167,7 +1429,6 @@ void b3GpuSyncAll( b3World* world )
 
 void b3GpuWriteMoveEvents( b3World* world )
 {
-    b3GpuWorld* gpu = world->gpu;
     world->gpuTouched.eventsDue = false;
     const b3SolverSet* awakeSet = b3GetSolverSet( world, b3_awakeSet );
     b3Array_Resize( world->bodyMoveEvents, awakeSet->bodySims.count );
@@ -1175,12 +1436,8 @@ void b3GpuWriteMoveEvents( b3World* world )
     for ( int i = 0; i < awakeSet->bodySims.count; ++i )
     {
         int id = awakeSet->bodySims.data[i].bodyId;
-        const b3GpuPose* r = findResult( gpu, id );
-        if ( r == NULL )
-        {
-            // (it came, or woke up, since the step)
-            continue;
-        }
+        const b3GpuPose* r = findResult( world, id );
+        if ( r == NULL ) continue;
         b3Body* body = world->bodies.data + id;
         body->bodyMoveIndex = count;
         world->bodyMoveEvents.data[count++] = ( b3BodyMoveEvent ){
@@ -1192,7 +1449,7 @@ void b3GpuWriteMoveEvents( b3World* world )
     world->bodyMoveEvents.count = count;
 }
 
-// --- on and off the GPU ---
+// --- On & Off the GPU ---
 
 static int countAwakeContacts( const b3World* world, int* jointCount )
 {
@@ -1207,53 +1464,43 @@ static int countAwakeContacts( const b3World* world, int* jointCount )
     return contactCount;
 }
 
-static bool isGpuContact( const b3World* world, int contactId )
+static void removeConvexContactsForGpu( b3World* world )
 {
-    const b3Contact* contact = world->contacts.data + contactId;
-    const uint8_t* kinds = world->gpu->shapeKinds;
-    return kinds[contact->shapeIdA] == KIND_CONVEX && kinds[contact->shapeIdB] == KIND_CONVEX;
-}
-
-// Awake contacts go, as with b3DestroyContact, without end events. Many at once: one by one they would be
-// looked up all over the memory, a heap's in half a second. (ids in ascending order)
-static void removeContacts( b3World* world, const int* ids, int count )
-{
-    if ( count < world->contacts.count / 8 )
-    {
-        for ( int i = 0; i < count; ++i )
-        {
-            b3Contact* contact = world->contacts.data + ids[i];
-            contact->flags &= ~b3_contactEnableContactEvents;
-            b3DestroyContact( world, contact, false );
-        }
-        return;
-    }
-
     b3Contact* contacts = world->contacts.data;
     int slotCount = world->contacts.count;
+    if ( slotCount == 0 ) return;
+    const uint8_t* kinds = world->gpu->shapeKinds;
+    int removed = 0;
     uint8_t* gone = b3AllocZero( (size_t)slotCount );
-    // (backwards: the ids are given out again from the last one freed)
-    for ( int i = count - 1; i >= 0; --i )
+    for ( int i = 0; i < slotCount; ++i )
     {
-        b3Contact* contact = contacts + ids[i];
-        gone[ids[i]] = 1;
-        if ( contact->colorIndex != B3_NULL_INDEX && contact->colorIndex != B3_OVERFLOW_INDEX )
+        b3Contact* c = contacts + i;
+        if ( c->contactId == i && c->setIndex == b3_awakeSet &&
+             kinds[c->shapeIdA] == KIND_CONVEX && kinds[c->shapeIdB] == KIND_CONVEX )
         {
-            b3BitSet* bodies = &world->constraintGraph.colors[contact->colorIndex].bodySet;
-            b3ClearBit( bodies, (uint32_t)contact->edges[0].bodyId );
-            b3ClearBit( bodies, (uint32_t)contact->edges[1].bodyId );
+            gone[i] = 1;
+            removed += 1;
+            if ( c->colorIndex != B3_NULL_INDEX && c->colorIndex != B3_OVERFLOW_INDEX )
+            {
+                b3BitSet* bodies = &world->constraintGraph.colors[c->colorIndex].bodySet;
+                b3ClearBit( bodies, (uint32_t)c->edges[0].bodyId );
+                b3ClearBit( bodies, (uint32_t)c->edges[1].bodyId );
+            }
+            b3ResizeContactManifolds( world, c, 0 );
+            c->contactId = B3_NULL_INDEX;
+            c->setIndex = B3_NULL_INDEX;
+            c->colorIndex = B3_NULL_INDEX;
+            c->localIndex = B3_NULL_INDEX;
+            c->islandId = B3_NULL_INDEX;
+            c->islandIndex = B3_NULL_INDEX;
+            b3FreeId( &world->contactIdPool, i );
         }
-        b3ResizeContactManifolds( world, contact, 0 );
-        contact->contactId = B3_NULL_INDEX;
-        contact->setIndex = B3_NULL_INDEX;
-        contact->colorIndex = B3_NULL_INDEX;
-        contact->localIndex = B3_NULL_INDEX;
-        contact->islandId = B3_NULL_INDEX;
-        contact->islandIndex = B3_NULL_INDEX;
-        b3FreeId( &world->contactIdPool, ids[i] );
     }
-
-    // The lists they were in, without them.
+    if ( removed == 0 )
+    {
+        b3Free( gone, (size_t)slotCount );
+        return;
+    }
     for ( int i = 0; i < B3_GRAPH_COLOR_COUNT; ++i )
     {
         b3GraphColor* color = world->constraintGraph.colors + i;
@@ -1261,37 +1508,25 @@ static void removeContacts( b3World* world, const int* ids, int count )
         for ( int j = 0; j < color->convexContacts.count; ++j )
         {
             int id = color->convexContacts.data[j];
-            if ( gone[id] == 0 )
-            {
-                contacts[id].localIndex = kept;
-                color->convexContacts.data[kept++] = id;
-            }
+            if ( gone[id] == 0 ) { contacts[id].localIndex = kept; color->convexContacts.data[kept++] = id; }
         }
         color->convexContacts.count = kept;
         kept = 0;
         for ( int j = 0; j < color->contacts.count; ++j )
         {
             b3ContactSpec spec = color->contacts.data[j];
-            if ( gone[spec.contactId] == 0 )
-            {
-                contacts[spec.contactId].localIndex = kept;
-                color->contacts.data[kept++] = spec;
-            }
+            if ( gone[spec.contactId] == 0 ) { contacts[spec.contactId].localIndex = kept; color->contacts.data[kept++] = spec; }
         }
         color->contacts.count = kept;
     }
     b3SolverSet* awakeSet = b3GetSolverSet( world, b3_awakeSet );
-    int keptIndices = 0;
+    int keptIdx = 0;
     for ( int i = 0; i < awakeSet->contactIndices.count; ++i )
     {
         int id = awakeSet->contactIndices.data[i];
-        if ( gone[id] == 0 )
-        {
-            contacts[id].localIndex = keptIndices;
-            awakeSet->contactIndices.data[keptIndices++] = id;
-        }
+        if ( gone[id] == 0 ) { contacts[id].localIndex = keptIdx; awakeSet->contactIndices.data[keptIdx++] = id; }
     }
-    awakeSet->contactIndices.count = keptIndices;
+    awakeSet->contactIndices.count = keptIdx;
     for ( int i = 0; i < awakeSet->islandSims.count; ++i )
     {
         b3Island* island = world->islands.data + awakeSet->islandSims.data[i].islandId;
@@ -1299,17 +1534,11 @@ static void removeContacts( b3World* world, const int* ids, int count )
         for ( int j = 0; j < island->contacts.count; ++j )
         {
             b3ContactLink link = island->contacts.data[j];
-            if ( gone[link.contactId] == 0 )
-            {
-                contacts[link.contactId].islandIndex = kept;
-                island->contacts.data[kept++] = link;
-            }
+            if ( gone[link.contactId] == 0 ) { contacts[link.contactId].islandIndex = kept; island->contacts.data[kept++] = link; }
         }
         island->constraintRemoveCount += island->contacts.count - kept;
         island->contacts.count = kept;
     }
-
-    // The bodies' lists and the set of pairs are made again, of those that stay.
     for ( int i = 0; i < world->bodies.count; ++i )
     {
         world->bodies.data[i].headContactKey = B3_NULL_INDEX;
@@ -1318,22 +1547,17 @@ static void removeContacts( b3World* world, const int* ids, int count )
     b3ClearSet( &world->broadPhase.pairSet );
     for ( int i = 0; i < slotCount; ++i )
     {
-        b3Contact* contact = contacts + i;
-        if ( contact->contactId != i )
-        {
-            continue;
-        }
-        b3AddKey( &world->broadPhase.pairSet, b3ShapePairKey( contact->shapeIdA, contact->shapeIdB, contact->childIndex ) );
+        b3Contact* c = contacts + i;
+        if ( c->contactId != i ) continue;
+        b3AddKey( &world->broadPhase.pairSet, b3ShapePairKey( c->shapeIdA, c->shapeIdB, c->childIndex ) );
         for ( int side = 0; side < 2; ++side )
         {
-            b3Body* body = world->bodies.data + contact->edges[side].bodyId;
+            b3Body* body = world->bodies.data + c->edges[side].bodyId;
             int key = ( i << 1 ) | side;
-            contact->edges[side].prevKey = B3_NULL_INDEX;
-            contact->edges[side].nextKey = body->headContactKey;
+            c->edges[side].prevKey = B3_NULL_INDEX;
+            c->edges[side].nextKey = body->headContactKey;
             if ( body->headContactKey != B3_NULL_INDEX )
-            {
                 contacts[body->headContactKey >> 1].edges[body->headContactKey & 1].prevKey = key;
-            }
             body->headContactKey = key;
             body->contactCount += 1;
         }
@@ -1341,106 +1565,6 @@ static void removeContacts( b3World* world, const int* ids, int count )
     b3Free( gone, (size_t)slotCount );
 }
 
-// The awake contacts of convex shapes go to the GPU, and are the CPU's no longer.
-static int compareIds( const void* a, const void* b )
-{
-    int x = *(const int*)a, y = *(const int*)b;
-    return x < y ? -1 : x > y ? 1 : 0;
-}
-
-// (ids has room for all of countAwakeContacts. In ascending order)
-static int listGpuContacts( b3World* world, int* ids, int most )
-{
-    int count = 0;
-    if ( most > world->contacts.count / 16 )
-    {
-        for ( int i = 0; i < world->contacts.count; ++i )
-        {
-            const b3Contact* contact = world->contacts.data + i;
-            if ( contact->contactId == i && contact->setIndex == b3_awakeSet && isGpuContact( world, i ) )
-            {
-                ids[count++] = i;
-            }
-        }
-        return count;
-    }
-    // (a few among the slots of a heap that came to the GPU: where they are listed)
-    const b3SolverSet* awakeSet = b3GetSolverSet( world, b3_awakeSet );
-    for ( int i = 0; i < awakeSet->contactIndices.count; ++i )
-    {
-        ids[count++] = awakeSet->contactIndices.data[i];
-    }
-    for ( int i = 0; i < B3_GRAPH_COLOR_COUNT; ++i )
-    {
-        const b3GraphColor* color = world->constraintGraph.colors + i;
-        for ( int j = 0; j < color->convexContacts.count; ++j )
-        {
-            ids[count++] = color->convexContacts.data[j];
-        }
-        for ( int j = 0; j < color->contacts.count; ++j )
-        {
-            ids[count++] = color->contacts.data[j].contactId;
-        }
-    }
-    int kept = 0;
-    for ( int i = 0; i < count; ++i )
-    {
-        if ( isGpuContact( world, ids[i] ) )
-        {
-            ids[kept++] = ids[i];
-        }
-    }
-    qsort( ids, (size_t)kept, sizeof( int ), &compareIds );
-    return kept;
-}
-
-static bool handOverContacts( b3World* world )
-{
-    b3GpuWorld* gpu = world->gpu;
-    int jointCount;
-    int most = countAwakeContacts( world, &jointCount );
-    gpu->woke = false;
-    if ( most == 0 )
-    {
-        return true;
-    }
-    int* ids = b3Alloc( (size_t)most * sizeof( int ) );
-    int kept = listGpuContacts( world, ids, most ), manifoldCount = 0;
-    for ( int i = 0; i < kept; ++i )
-    {
-        manifoldCount += world->contacts.data[ids[i]].manifoldCount > 0 ? 1 : 0;
-    }
-
-    GpuDevice* d = gpu->device;
-    B3_ASSERT( gpu->seedCount == 0 );
-    bool ok = gpuReserve( d, &gpu->seedUpload, GPU_UPLOAD, (uint64_t)kept * sizeof( GpuContact ), false ) &&
-              gpuReserve( d, &gpu->seedManifoldUpload, GPU_UPLOAD, (uint64_t)manifoldCount * sizeof( GpuManifold ), false );
-    for ( int i = 0; i < kept && ok; ++i )
-    {
-        const b3Contact* contact = world->contacts.data + ids[i];
-        GpuContact seed = { .shapeA = (uint32_t)contact->shapeIdA, .shapeB = (uint32_t)contact->shapeIdB };
-        if ( contact->manifoldCount > 0 )
-        {
-            int color = contact->colorIndex;
-            seed.state = STATE_TOUCHING;
-            // (the last ones are for static bodies: they get another, for fewer colors in all)
-            seed.state |= 0 <= color && color < B3_DYNAMIC_COLOR_COUNT ? (uint32_t)( color + 1 ) << STATE_COLOR_SHIFT : 0;
-            seed.manifold = (uint32_t)gpu->seedManifoldCount;
-            packManifold( (GpuManifold*)gpu->seedManifoldUpload.mapped + gpu->seedManifoldCount, contact->manifolds );
-            gpu->seedManifoldCount += 1;
-        }
-        memcpy( (GpuContact*)gpu->seedUpload.mapped + gpu->seedCount, &seed, sizeof( seed ) );
-        gpu->seedCount += 1;
-    }
-    if ( ok )
-    {
-        removeContacts( world, ids, kept );
-    }
-    b3Free( ids, (size_t)most * sizeof( int ) );
-    return ok;
-}
-
-// The world as it is goes up with this step.
 static bool enter( b3World* world )
 {
     b3GpuWorld* gpu = world->gpu;
@@ -1453,9 +1577,24 @@ static bool enter( b3World* world )
     gpu->restingCount = 0;
     gpu->movingCount = 0;
     gpu->restfulCount = 0;
+    gpu->frozenCount = 0;
+    gpu->frozenDirty = true;
+    gpu->thawAll = false;
+    gpu->thawBoxCount = 0u;
+    gpu->staticNodesUploaded = false;
     gpu->cellSize = 0.0f;
+    gpu->warmCurr = 0;
+    gpu->warmCleared[0] = false;
+    gpu->warmCleared[1] = false;
+    gpu->warmWritten[0] = 0;
+    gpu->warmWritten[1] = 0;
+    gpu->lastContacts = 0;
+    gpu->lastMaxQueue = 0;
+    gpu->lastAwakeCount = 0;
+    gpu->lastCpuContacts = 0;
+    gpu->resultStep = 0;
+    gpu->treeStep = 0;
 
-    // (the hulls again, without those no longer used)
     if ( gpu->hulls != NULL )
     {
         memset( gpu->hulls, 0, (size_t)gpu->hullTableSize * sizeof( HullEntry ) );
@@ -1464,82 +1603,61 @@ static bool enter( b3World* world )
     gpu->hullCount = 0;
     gpu->hullWordCount = 0;
     gpu->hullWordsUploaded = 0;
-
     gpu->restitution = false;
-    gpu->seedCount = 0;
-    gpu->seedManifoldCount = 0;
-    gpu->resetPool = true;
     gpu->findAll = true;
-    gpu->poolHigh = 0;
-    gpu->poolFree = 0;
-    gpu->colorLimit = OVERFLOW_COLOR;
-    gpu->regionColorLimit = OVERFLOW_COLOR;
-    gpu->colorRounds = 24;
-    gpu->useRegions = false;
-    memset( gpu->colorSizes, 0, sizeof( gpu->colorSizes ) );
-    memset( gpu->betweenSizes, 0, sizeof( gpu->betweenSizes ) );
-    gpu->motionSpeed = gpu->slowestMotion;
+    gpu->justEntered = true;
+    gpu->woke = false;
+    gpu->enteredStep = gpu->step;
+    b3AtomicStoreInt( &gpu->resultsStageStep[0], 0 );
+    b3AtomicStoreInt( &gpu->resultsStageStep[1], 0 );
+    gpu->resultsSlotStep[0] = 0;
+    gpu->resultsSlotStep[1] = 0;
+    b3AtomicStoreInt( &gpu->boxesStageStep, 0 );
+    gpu->listOpen = false;
     gpu->wakeCount = 0;
-    // (islands no longer know their contacts)
     world->splitIslandId = B3_NULL_INDEX;
     gpu->active = true;
-    if ( handOverContacts( world ) == false )
-    {
-        return false;
-    }
-    gpu->contactCapacity = b3MaxInt( gpu->contactCapacity, gpu->seedCount + gpu->seedCount / 2 + 4096 );
+    removeConvexContactsForGpu( world );
+    gpu->constraintCapacity = b3MaxInt( gpu->constraintCapacity, CONTACTS_PER_BODY * gpu->bodyCapacity + 4096 );
     return true;
 }
 
-// The CPU looks for all contacts again.
 static void findAllOnCpu( b3World* world )
 {
     for ( int i = 0; i < world->shapes.count; ++i )
     {
         const b3Shape* shape = world->shapes.data + i;
-        if ( shape->id == i && shape->proxyKey != B3_NULL_INDEX && B3_PROXY_TYPE( shape->proxyKey ) != b3_staticBody )
-        {
+        if ( shape->id == i && shape->proxyKey != B3_NULL_INDEX && B3_PROXY_TYPE( shape->proxyKey ) != b3_staticBody &&
+             world->bodies.data[shape->bodyId].setIndex == b3_awakeSet )
             b3BroadPhase_MarkProxyMovedSerial( &world->broadPhase, shape->proxyKey );
-        }
     }
 }
 
-// What woke looks for contacts on the CPU too: those with static shapes didn't come back from the GPU while it slept
-// (takeBack), and what moved next to it then wasn't found.
 static void findWokenOnCpu( b3World* world )
 {
     uint8_t* touched = world->gpuTouched.shapes;
     for ( int i = 0; i < world->shapes.count; ++i )
     {
-        if ( ( touched[i] & SHAPE_WOKE ) == 0 )
-        {
-            continue;
-        }
-        touched[i] &= (uint8_t)~SHAPE_WOKE;
+        if ( ( touched[i] & SHAPE_WOKE ) == 0 ) continue;
+        touched[i] &= (uint8_t)( 0xFFu ^ SHAPE_WOKE );
         const b3Shape* shape = world->shapes.data + i;
-        if ( shape->id == i && shape->proxyKey != B3_NULL_INDEX && B3_PROXY_TYPE( shape->proxyKey ) != b3_staticBody )
-        {
+        if ( shape->id == i && shape->proxyKey != B3_NULL_INDEX && B3_PROXY_TYPE( shape->proxyKey ) != b3_staticBody &&
+             world->bodies.data[shape->bodyId].setIndex == b3_awakeSet )
             b3BroadPhase_MarkProxyMovedSerial( &world->broadPhase, shape->proxyKey );
-        }
     }
     world->gpu->shapesWoke = false;
 }
 
-// The GPU gave up: the CPU goes on from the last step it finished, without the warm starts it had. (A step that is
-// on its way ends without anything having moved.)
 static void giveUp( b3World* world )
 {
     b3GpuWorld* gpu = world->gpu;
     if ( gpu->lost == false )
-    {
         b3Log( "GPU physics: the device was lost or is out of memory, going on on the CPU" );
-    }
     gpu->lost = true;
     if ( gpu->active )
     {
         gpu->active = false;
         syncBodies( world );
-        // (the trees may be in use)
         gpu->cpuFindsAll = true;
     }
 }
@@ -1550,122 +1668,85 @@ static void bindWorld( b3GpuWorld* gpu, int paramsSlot )
     GpuBuffer params = gpu->params;
     params.address += (uint64_t)paramsSlot * 256;
     gpuBindParams( d, &params );
-    const GpuBuffer* buffers[24] = {
-        &gpu->bodies, &gpu->states, &gpu->masses, &gpu->bodyProps, &gpu->shapes, &gpu->aabbs, &gpu->contacts,
-        &gpu->contactStates, &gpu->manifolds, &gpu->constraints, &gpu->frictionConstraints, &gpu->lists, &gpu->counters,
-        [16] = &gpu->pool, &gpu->grid, &gpu->pairTable, &gpu->bodyColors, &gpu->claims, &gpu->colorContacts,
-        &gpu->unpushed, &gpu->impulses,
+    const GpuBuffer* buffers[25] = {
+        &gpu->bodies, &gpu->states, &gpu->masses, &gpu->bodyProps,
+        &gpu->shapes, &gpu->shapeMats, &gpu->aabbs, NULL,
+        &gpu->contactData, NULL, NULL, &gpu->lists,
+        &gpu->counters,
+        [16] = &gpu->warm[1 - gpu->warmCurr],  // u16 = warmPrev
+        &gpu->warm[gpu->warmCurr],              // u17 = warmCurr
+        &gpu->grid, &gpu->frozenGrid,
+        &gpu->solverStates, &gpu->intraContacts, &gpu->boundaryDelta, &gpu->tileMap,
+        &gpu->warmSlots[gpu->warmCurr],         // u24 = warmSlotsOut
     };
-    for ( int i = 0; i < 24; ++i )
+    for ( int i = 0; i < 25; ++i )
     {
         if ( buffers[i] != NULL && buffers[i]->resource != NULL )
-        {
             gpuBindStorage( d, i, buffers[i] );
-        }
     }
 }
 
-static uint32_t groupsOf( uint32_t count )
-{
-    return ( count + 63 ) / 64;
-}
+static uint32_t groupsOf( uint32_t count ) { return ( count + 63u ) / 64u; }
+static uint32_t groupsOf256( uint32_t count ) { return ( count + 255u ) / 256u; }
 
 static void clearBuffer( GpuDevice* d, const GpuBuffer* buffer, uint32_t words )
 {
+    if ( words == 0 ) return;
     gpuBindStorage( d, 14, buffer );
     gpuPush( d, words, 0, 0, 0 );
-    gpuDispatch( d, KERNEL_clearWords, groupsOf( ( words + 15 ) / 16 ) );
+    gpuDispatch( d, KERNEL_clearWords, groupsOf( ( words + 15u ) / 16u ) );
 }
 
-// A contact as the CPU has it, from what the GPU had.
-static void takeBack( b3World* world, const GpuKeptContact* kept )
+// 3-level Blelloch exclusive prefix sum over grid[0 .. count). Supports up to 16M elements!
+static void dispatchBlellochScan( GpuDevice* d, uint32_t count )
 {
-    int shapeIdA = (int)kept->shapeA, shapeIdB = (int)kept->shapeB;
-    // (shapes that came or went since the step look for contacts again)
-    const uint8_t* touched = world->gpuTouched.shapes;
-    if ( ( ( touched[shapeIdA] | touched[shapeIdB] ) & b3_gpuNewShape ) != 0 )
+    if ( count == 0 ) return;
+    uint32_t b1 = groupsOf256( count );
+    uint32_t l1 = scanAuxStart( count );
+    if ( b1 == 1u )
     {
+        gpuPush( d, count, 0u, 0xFFFFFFFFu, 0u );
+        gpuDispatch( d, KERNEL_scanBlocks, 1u );
+        gpuBarrier( d );
         return;
     }
-    b3Shape* shapeA = world->shapes.data + shapeIdA;
-    b3Shape* shapeB = world->shapes.data + shapeIdB;
-    if ( b3ContainsKey( &world->broadPhase.pairSet, b3ShapePairKey( shapeIdA, shapeIdB, 0 ) ) ||
-         b3ShouldCreatePair( world, shapeIdA, shapeIdB ) == false )
-    {
-        return;
-    }
-    b3Body* bodyA = world->bodies.data + shapeA->bodyId;
-    b3Body* bodyB = world->bodies.data + shapeB->bodyId;
-    if ( bodyA->setIndex != b3_awakeSet && bodyB->setIndex != b3_awakeSet )
-    {
-        // (both fell asleep: they would have to wake to find it)
-        if ( bodyA->setIndex == b3_staticSet || bodyB->setIndex == b3_staticSet )
-        {
-            return;
-        }
-    }
-    b3CreateContact( world, shapeA, shapeB, 0 );
+    uint32_t b2 = groupsOf256( b1 );
+    uint32_t l2 = l1 + scanAuxStart( b1 );
+    gpuPush( d, count, 0u, l1, 0u );
+    gpuDispatch( d, KERNEL_scanBlocks, b1 );
+    gpuBarrier( d );
 
-    bool touching = ( kept->state & STATE_TOUCHING ) != 0 && kept->manifold.pointCount > 0;
-    bool asleep = bodyA->setIndex >= b3_firstSleepingSet || bodyB->setIndex >= b3_firstSleepingSet;
-    b3Contact* contact = world->contacts.data + ( bodyA->headContactKey >> 1 );
-    if ( touching == false || asleep )
+    if ( b2 == 1u )
     {
-        return;
+        gpuPush( d, b1, l1, 0xFFFFFFFFu, 0u );
+        gpuDispatch( d, KERNEL_scanBlocks, 1u );
+        gpuBarrier( d );
     }
-    const b3SurfaceMaterial* a = b3GetShapeMaterials( shapeA );
-    const b3SurfaceMaterial* b = b3GetShapeMaterials( shapeB );
-    contact->friction = b3DefaultFrictionCallback( a->friction, 0, b->friction, 0 );
-    contact->restitution = b3DefaultRestitutionCallback( a->restitution, 0, b->restitution, 0 );
-    b3ResizeContactManifolds( world, contact, 1 );
-    unpackManifold( contact->manifolds, &kept->manifold );
-    // (as b3EndCollide does for one that starts touching, without its event)
-    contact->flags |= b3_simTouchingFlag | b3_contactTouchingFlag;
-    b3LinkContact( world, contact );
-    int localIndex = contact->localIndex;
-    b3AddContactToGraph( world, contact );
-    b3RemoveNonTouchingContact( world, b3_awakeSet, localIndex );
+    else
+    {
+        gpuPush( d, b1, l1, l2, 0u );
+        gpuDispatch( d, KERNEL_scanBlocks, b2 );
+        gpuBarrier( d );
+        gpuPush( d, b2, l2, 0xFFFFFFFFu, 0u );
+        gpuDispatch( d, KERNEL_scanBlocks, 1u );
+        gpuBarrier( d );
+        gpuPush( d, b1, l1, l2, 0u );
+        gpuDispatch( d, KERNEL_addBlockOffsets, b2 );
+        gpuBarrier( d );
+    }
+    gpuPush( d, count, 0u, l1, 0u );
+    gpuDispatch( d, KERNEL_addBlockOffsets, b1 );
+    gpuBarrier( d );
 }
 
 void b3GpuLeave( b3World* world )
 {
     b3GpuWorld* gpu = world->gpu;
-    if ( gpu == NULL || gpu->active == false )
-    {
-        return;
-    }
+    if ( gpu == NULL || gpu->active == false ) return;
     b3GpuSyncAll( world );
     B3_GPU_WRITE_MOVE_EVENTS( world );
-    GpuDevice* d = gpu->device;
-    int count = gpu->poolHigh - gpu->poolFree;
-    if ( count > 0 )
-    {
-        if ( gpuReserve( d, &gpu->keptOut, GPU_READBACK, (uint64_t)count * sizeof( GpuKeptContact ), false ) == false )
-        {
-            giveUp( world );
-            return;
-        }
-        gpuBegin( d );
-        bindWorld( gpu, 0 );
-        gpuDispatch( d, KERNEL_clearCounters, COUNTER_COUNT / 64 );
-        gpuBarrier( d );
-        gpuBindStorage( d, 14, &gpu->keptOut );
-        gpuPush( d, (uint32_t)gpu->poolHigh, 0, 0, 0 );
-        gpuDispatch( d, KERNEL_storeContacts, groupsOf( (uint32_t)gpu->poolHigh ) );
-        gpuFetch( d, &gpu->keptOut, (uint64_t)count * sizeof( GpuKeptContact ) );
-        gpuSubmit( d );
-        if ( gpuWait( d ) == false )
-        {
-            giveUp( world );
-            return;
-        }
-        const GpuKeptContact* kept = gpu->keptOut.mapped;
-        for ( int i = 0; i < count; ++i )
-        {
-            takeBack( world, kept + i );
-        }
-    }
     gpu->active = false;
+    gpu->cpuFindsAll = true;
 }
 
 void b3GpuBringContacts( b3World* world )
@@ -1683,16 +1764,8 @@ void b3GpuAddCounters( const b3World* world, b3Counters* counters )
     const b3GpuWorld* gpu = world->gpu;
     if ( gpu != NULL && gpu->active )
     {
-        int count = gpu->poolHigh - gpu->poolFree;
-        counters->contactCount += count;
-        counters->awakeContactCount += count;
-        counters->recycledContactCount += gpu->stats.recycled;
-        for ( int i = 0; i < COLOR_COUNT; ++i )
-        {
-            // (the GPU has some more colors)
-            int color = i == OVERFLOW_COLOR ? B3_OVERFLOW_INDEX : b3MinInt( i, B3_OVERFLOW_INDEX - 1 );
-            counters->colorCounts[color] += gpu->colorSizes[i];
-        }
+        counters->contactCount += gpu->stats.solved;
+        counters->awakeContactCount += gpu->stats.solved;
     }
 }
 
@@ -1702,31 +1775,45 @@ void b3GpuForget( b3World* world )
     if ( gpu != NULL )
     {
         gpu->active = false;
+        gpu->stats.active = false;
+        gpu->listOpen = false;
+        gpu->justEntered = false;
+        gpu->woke = false;
+        gpu->shapesWoke = false;
         gpu->motionCount = 0;
         gpu->wakeCount = 0;
+        gpu->hitCount = 0;
+        gpu->fastCount = 0;
+        gpu->resultStep = 0;
+        gpu->enteredStep = 0;
+        gpu->treeStep = 0;
+        gpu->lastContacts = 0;
+        gpu->lastMaxQueue = 0;
+        gpu->lastAwakeCount = 0;
+        gpu->lastCpuContacts = 0;
+        gpu->frozenCount = 0;
+        gpu->restingCount = 0;
+        gpu->movingCount = 0;
+        gpu->restfulCount = 0;
+        b3AtomicStoreInt( &gpu->resultsStageStep[0], 0 );
+        b3AtomicStoreInt( &gpu->resultsStageStep[1], 0 );
+        gpu->resultsSlotStep[0] = 0;
+        gpu->resultsSlotStep[1] = 0;
+        b3AtomicStoreInt( &gpu->boxesStageStep, 0 );
         reserveBodies( world, world->bodies.count );
         reserveShapes( world, world->shapes.count );
-        memset( world->gpuTouched.stale, 0, (size_t)gpu->bodyCapacity * sizeof( b3AtomicInt ) );
+        world->gpuTouched.gpuEpoch = 1;
+        for ( int i = 0; i < gpu->bodyCapacity; ++i )
+            world->gpuTouched.stale[i].value = 1;
         b3AtomicStoreInt( &world->gpuTouched.treesStale, 0 );
         world->gpuTouched.eventsDue = false;
         gpu->cpuFindsAll = false;
     }
 }
 
-bool b3GpuIsActive( const b3World* world )
-{
-    return world->gpu != NULL && world->gpu->active;
-}
-
-bool b3GpuIsStepping( const b3World* world )
-{
-    return world->gpu != NULL && world->gpu->stepping;
-}
-
-bool b3GpuLeavesPairs( const b3World* world )
-{
-    return world->gpu->kindCounts[KIND_FIXED] > 0;
-}
+bool b3GpuIsActive( const b3World* world ) { return world->gpu != NULL && world->gpu->active; }
+bool b3GpuIsStepping( const b3World* world ) { return world->gpu != NULL && world->gpu->stepping; }
+bool b3GpuLeavesPairs( const b3World* world ) { return world->gpu->kindCounts[KIND_FIXED] > 0; }
 
 int b3GpuDropPairs( const b3World* world, int* shapeIds, int pairCount )
 {
@@ -1745,24 +1832,18 @@ int b3GpuDropPairs( const b3World* world, int* shapeIds, int pairCount )
     return kept;
 }
 
-// --- the step ---
-
-// Once most bodies are at rest the CPU gets the world for a moment, to put to sleep what can.
 static bool mayRest( const b3World* world, uint32_t step )
 {
     const b3GpuWorld* gpu = world->gpu;
-    // (those that never sleep don't count: the others may, if they don't touch)
     return world->enableSleep && step >= gpu->nextRest && step % 16 == 0 && gpu->restingCount > 0 &&
            gpu->movingCount <= gpu->restingCount / 20;
 }
 static bool wantsRest( const b3World* world )
 {
-    // (a pile sleeps as a whole or not at all, and the way to the CPU and back is long: only for half of them)
     const b3GpuWorld* gpu = world->gpu;
-    return mayRest( world, gpu->step ) && gpu->restfulCount >= b3GetSolverSet( world, b3_awakeSet )->bodySims.count / 2;
+    return mayRest( world, gpu->step ) && gpu->restfulCount >= b3GetSolverSet( (b3World*)world, b3_awakeSet )->bodySims.count / 2;
 }
-// All islands in which every body has rested long enough. (The CPU's own steps would do the same, but a pile on
-// the edge of rest doesn't stay there: another solver's step moves some body in it a little.)
+
 static void sleepRestful( b3World* world )
 {
     b3GpuWorld* gpu = world->gpu;
@@ -1770,38 +1851,26 @@ static void sleepRestful( b3World* world )
     int before = awakeSet->bodySims.count;
     int count = awakeSet->islandSims.count;
     int* ids = b3Alloc( (size_t)b3MaxInt( count, 1 ) * sizeof( int ) );
+    for ( int i = 0; i < count; ++i ) ids[i] = awakeSet->islandSims.data[i].islandId;
     for ( int i = 0; i < count; ++i )
-    {
-        ids[i] = awakeSet->islandSims.data[i].islandId;
-    }
-    // (they are as they were when the GPU got the world, and what touched since: first apart what parted)
-    for ( int i = 0; i < count; ++i )
-    {
         if ( world->islands.data[ids[i]].constraintRemoveCount > 0 )
-        {
             b3SplitIsland( world, ids[i] );
-        }
-    }
     b3Free( ids, (size_t)b3MaxInt( count, 1 ) * sizeof( int ) );
     awakeSet = b3GetSolverSet( world, b3_awakeSet );
-    // (backwards: one that sleeps leaves its place to the last)
     for ( int i = awakeSet->islandSims.count - 1; i >= 0; --i )
     {
         const b3Island* island = world->islands.data + awakeSet->islandSims.data[i].islandId;
         bool rests = true;
         for ( int j = 0; j < island->bodies.count && rests; ++j )
-        {
             rests = world->bodies.data[island->bodies.data[j]].sleepTime >= B3_TIME_TO_SLEEP;
-        }
         if ( rests )
         {
             b3TrySleepIsland( world, island->islandId );
             awakeSet = b3GetSolverSet( world, b3_awakeSet );
         }
     }
-    // (when that wasn't much the next try is later)
     bool helped = awakeSet->bodySims.count <= before * 3 / 4;
-    gpu->restSteps = (uint32_t)( helped ? 0 : b3ClampInt( 2 * (int)gpu->restSteps, LEAST_STEPS_BETWEEN_RESTS, MOST_STEPS_BETWEEN_RESTS ) );
+    gpu->restSteps = (uint32_t)( helped ? 0 : b3ClampInt( 2 * (int)gpu->restSteps, (int)LEAST_STEPS_BETWEEN_RESTS, (int)MOST_STEPS_BETWEEN_RESTS ) );
     gpu->nextRest = gpu->step + gpu->restSteps;
 }
 
@@ -1811,22 +1880,13 @@ static bool belongsOnGpu( b3World* world, const b3StepContext* context )
     b3GpuWorld* gpu = world->gpu;
     int jointCount;
     int contactCount = countAwakeContacts( world, &jointCount );
-    // (a recording's replay has to come out the same, on any machine)
     if ( gpu->lost || ( context->dt > 0.0f ) == false || b3GetSolverSet( world, b3_awakeSet )->bodySims.count == 0 ||
-         jointCount > 0 || world->recording != NULL || world->preSolveFcn != NULL || world->customFilterFcn != NULL ||
+         jointCount > 0 || world->preSolveFcn != NULL || world->customFilterFcn != NULL ||
          world->frictionCallback != b3DefaultFrictionCallback ||
          world->restitutionCallback != b3DefaultRestitutionCallback )
-    {
         return false;
-    }
     if ( gpu->active )
     {
-        // (once there it stays until it's well below: coming back costs)
-        contactCount += gpu->poolHigh - gpu->poolFree;
-        if ( contactCount < gpu->minContacts / 2 && gpu->resetPool == false )
-        {
-            return false;
-        }
         FOR_TOUCHED( world->gpuTouched.shapes, world->shapes.count, id )
         {
             if ( ( world->gpuTouched.shapes[id] & b3_gpuTouchShape ) != 0 )
@@ -1834,29 +1894,17 @@ static bool belongsOnGpu( b3World* world, const b3StepContext* context )
                 noteShape( world, id );
                 const b3Shape* shape = world->shapes.data + id;
                 if ( shape->id == id && shape->proxyKey != B3_NULL_INDEX && isConvex( shape->type ) == false )
-                {
-                    // (its body's steps are the CPU's to finish from now on)
                     world->gpuTouched.bodies[shape->bodyId] = 1;
-                }
             }
         }
-        if ( gpu->kindCounts[KIND_CPU] > 0 )
-        {
-            return false;
-        }
-        return true;
+        return gpu->kindCounts[KIND_CPU] == 0;
     }
     if ( contactCount < gpu->minContacts || gpu->step < gpu->cpuUntil )
-    {
         return false;
-    }
     memset( gpu->kindCounts, 0, sizeof( gpu->kindCounts ) );
     gpu->kindCounts[KIND_NONE] = gpu->shapeCapacity;
     memset( gpu->shapeKinds, KIND_NONE, (size_t)gpu->shapeCapacity );
-    for ( int i = 0; i < world->shapes.count; ++i )
-    {
-        noteShape( world, i );
-    }
+    for ( int i = 0; i < world->shapes.count; ++i ) noteShape( world, i );
     if ( gpu->kindCounts[KIND_CPU] > 0 )
     {
         gpu->cpuUntil = gpu->step + STEPS_ON_CPU;
@@ -1868,10 +1916,7 @@ static bool belongsOnGpu( b3World* world, const b3StepContext* context )
 void b3GpuPlanStep( b3World* world, b3StepContext* context )
 {
     b3GpuWorld* gpu = world->gpu;
-    if ( gpu == NULL )
-    {
-        return;
-    }
+    if ( gpu == NULL ) return;
     lap( gpu, "between steps" );
     gpu->step += 1;
     gpu->stepping = false;
@@ -1880,15 +1925,12 @@ void b3GpuPlanStep( b3World* world, b3StepContext* context )
     gpu->hitCount = 0;
     world->gpuTouched.eventsDue = false;
 
-    // Sleeping bodies that were touched in the last step.
     const uint32_t* wakes = gpu->wakesOut.mapped;
     for ( int i = 0; i < gpu->wakeCount; ++i )
     {
         int id = (int)wakes[i];
         if ( id < world->bodies.count && world->bodies.data[id].id == id && world->bodies.data[id].setIndex >= b3_firstSleepingSet )
-        {
             b3WakeSolverSet( world, world->bodies.data[id].setIndex );
-        }
     }
     gpu->wakeCount = 0;
 
@@ -1902,36 +1944,21 @@ void b3GpuPlanStep( b3World* world, b3StepContext* context )
     if ( belongsOnGpu( world, context ) == false )
     {
         b3GpuLeave( world );
-        // (the CPU finds its pairs in the trees)
         B3_GPU_SYNC_TREES( world );
-        if ( gpu->cpuFindsAll )
-        {
-            gpu->cpuFindsAll = false;
-            findAllOnCpu( world );
-        }
-        if ( gpu->shapesWoke )
-        {
-            findWokenOnCpu( world );
-        }
-        if ( gpu->prepared == false && gpu->lost == false )
-        {
-            prepareBuffers( world );
-        }
+        if ( gpu->cpuFindsAll ) { gpu->cpuFindsAll = false; findAllOnCpu( world ); }
+        if ( gpu->shapesWoke ) findWokenOnCpu( world );
+        if ( gpu->prepared == false && gpu->lost == false ) prepareBuffers( world );
         return;
     }
     lap( gpu, "belongs" );
-    if ( gpu->kindCounts[KIND_FIXED] > 0 )
-    {
-        B3_GPU_SYNC_TREES( world );
-    }
+    if ( gpu->kindCounts[KIND_FIXED] > 0 ) B3_GPU_SYNC_TREES( world );
     bool ok = true;
     if ( gpu->active == false )
-    {
         ok = enter( world );
-    }
     else if ( gpu->woke )
     {
-        ok = handOverContacts( world );
+        removeConvexContactsForGpu( world );
+        gpu->woke = false;
     }
     if ( ok == false )
     {
@@ -1945,42 +1972,46 @@ void b3GpuPlanStep( b3World* world, b3StepContext* context )
 static void writeParams( b3World* world, const b3StepContext* context, int slot, GpuParams p )
 {
     b3GpuWorld* gpu = world->gpu;
-    b3Softness dynamicSoft = context->contactSoftness, staticSoft = context->staticSoftness;
+    b3Softness dyn = context->contactSoftness, st = context->staticSoftness;
     p.h = context->h;
     p.invH = context->inv_h;
     p.contactSpeed = world->contactSpeed;
     p.restitutionThreshold = world->restitutionThreshold;
-    p.dynamicBias = dynamicSoft.massScale * dynamicSoft.biasRate;
-    p.dynamicMass = dynamicSoft.massScale;
-    p.dynamicImpulse = dynamicSoft.impulseScale;
+    p.dynamicBias = dyn.massScale * dyn.biasRate;
+    p.dynamicMass = dyn.massScale;
+    p.dynamicImpulse = dyn.impulseScale;
     p.maxLinearSpeed = context->maxLinearVelocity;
-    p.staticBias = staticSoft.massScale * staticSoft.biasRate;
-    p.staticMass = staticSoft.massScale;
-    p.staticImpulse = staticSoft.impulseScale;
+    p.staticBias = st.massScale * st.biasRate;
+    p.staticMass = st.massScale;
+    p.staticImpulse = st.impulseScale;
     p.maxAngularSpeed = B3_MAX_ROTATION * context->inv_dt;
     p.gravity = world->gravity;
     p.linearSlop = B3_LINEAR_SLOP;
     p.recycleDistance = world->contactRecycleDistance;
     p.hitThreshold = world->hitEventThreshold;
     p.warmStart = world->enableWarmStarting ? 1.0f : 0.0f;
-    p.propagateRestitution = world->enableRestitutionPropagation ? 1 : 0;
-    p.listStride = (uint32_t)listStride( gpu );
+    p.propagateRestitution = world->enableRestitutionPropagation ? 1u : 0u;
+    p.listStride = (uint32_t)b3MaxInt( gpu->constraintCapacity, b3MaxInt( gpu->shapeCapacity, gpu->bodyCapacity ) );
     p.step = gpu->step;
-    p.findAll = gpu->findAll ? 1 : 0;
-    p.cellSize = gpu->cellSize;
-    p.gridMask = gridCells( gpu ) - 1;
-    p.pairMask = powerOfTwo( 2 * (uint32_t)gpu->contactCapacity ) - 1;
-    p.contactCapacity = (uint32_t)gpu->contactCapacity;
+    p.findAll = gpu->findAll ? 1u : 0u;
+    p.cellSize = gpu->cellSize > 0.0f ? gpu->cellSize : 1.0f;
+    p.invCellSize = 1.0f / p.cellSize;
+    p.invDt = context->inv_dt;
+    p.gridMask = gridCells( gpu ) - 1u;
+    p.frozenGridMask = gridCells( gpu ) - 1u;
+    p.warmMask = gpu->warmTableSize - 1u;
+    p.constraintCapacity = (uint32_t)gpu->constraintCapacity;
     p.bodyStride = (uint32_t)gpu->bodyCapacity;
-    p.colorLimit = (uint32_t)gpu->colorLimit;
-    p.regionColorLimit = (uint32_t)gpu->regionColorLimit;
+    p.shapeStride = (uint32_t)gpu->shapeCapacity;
     p.motionSpeed = gpu->slowestMotion > 0.0f ? gpu->motionSpeed : FLT_MAX;
     p.dt = context->dt;
-    p.regionCount = (uint32_t)gpu->regionCount;
-    p.solveRegions = gpu->useRegions && gpu->regionCount > 0 ? 1 : 0;
-    p.rules = ( world->enableSleep ? RULE_SLEEP : 0 ) | ( world->enableContinuous ? RULE_CONTINUOUS : 0 );
-    // (what the CPU's contacts carry has no say when they go)
-    p.rules |= world->enableSleep && gpu->neverFreeze == false && gpu->lastCpuContacts == 0 ? RULE_FREEZE : 0;
+    p.frozenCount = (uint32_t)gpu->frozenCount;
+    p.rules = ( world->enableSleep ? RULE_SLEEP : 0u ) | ( world->enableContinuous ? RULE_CONTINUOUS : 0u );
+    p.rules |= world->enableSleep && gpu->neverFreeze == false && gpu->lastCpuContacts == 0 ? RULE_FREEZE : 0u;
+    p.rules |= gpu->thawAll ? RULE_THAW_ALL : 0u;
+    uint32_t offLarge, total;
+    computeListOffsets( gpu, &p.offActiveIds, &p.offSortKeys, &p.offSortIds, &p.offHullQueue, &p.offRoundQueue,
+                        &p.offBoxQueue, &p.offBouncyList, &p.offIntraRaw, &p.offBoundaryList, &offLarge, &total );
     memcpy( (uint8_t*)gpu->params.mapped + 256 * slot, &p, sizeof( p ) );
 }
 
@@ -1988,45 +2019,63 @@ static bool reserveAll( b3World* world )
 {
     b3GpuWorld* gpu = world->gpu;
     GpuDevice* d = gpu->device;
-    uint64_t bodies = (uint64_t)gpu->bodyCapacity, shapes = (uint64_t)gpu->shapeCapacity;
-    uint64_t contacts = (uint64_t)gpu->contactCapacity;
-    // (buffer, what is in it, its bytes, whether it stays from step to step)
-    const struct
+    uint64_t bodies = (uint64_t)gpu->bodyCapacity;
+    uint64_t shapes = (uint64_t)gpu->shapeCapacity;
+    uint64_t constraints = (uint64_t)gpu->constraintCapacity;
+    uint32_t gCells = gridCells( gpu );
+    uint32_t radixGroups = groupsOf256( (uint32_t)bodies );
+    uint32_t maxTiles = ( (uint32_t)bodies + TILE_SIZE - 1u ) / TILE_SIZE;
+    uint32_t gNeed = b3MaxInt( (int)scanTotalWords( b3MaxInt( (int)gCells, (int)( 256u * radixGroups ) ) ),
+                               (int)( 2u * gCells + 256u ) );
+    uint32_t bndColorBase = ( 17u * maxTiles + 255u ) & ~255u;
+    gNeed = b3MaxInt( gNeed, (int)( bndColorBase + ( 1u + BND_COLOR_COUNT ) * (uint32_t)bodies + 256u ) );
+    uint32_t minWarm = powerOfTwo( (uint32_t)b3MaxInt( 4 * gpu->bodyCapacity, 65536 ) );
+    uint32_t wantWarm = powerOfTwo( (uint32_t)b3MaxInt( 8 * gpu->lastContacts, (int)minWarm ) );
+    if ( gpu->warmTableSize < minWarm || gpu->lastContacts * 4 > (int)gpu->warmTableSize )
     {
-        GpuBuffer* buffer;
-        GpuBufferKind kind;
-        uint64_t size;
-        bool keep;
-    } all[] = {
+        gpu->warmTableSize = b3MaxInt( (int)gpu->warmTableSize * 2, (int)wantWarm );
+        gpu->warmCleared[0] = false;
+        gpu->warmCleared[1] = false;
+        gpu->warmWritten[0] = 0;
+        gpu->warmWritten[1] = 0;
+    }
+
+    uint32_t a, b, c, hq, rq, bq, bl, ir, bd, lg, listTotal;
+    computeListOffsets( gpu, &a, &b, &c, &hq, &rq, &bq, &bl, &ir, &bd, &lg, &listTotal );
+
+    uint64_t constraintBytes = constraints * SIZE_CONTACT_DATA;
+    if ( shapes * sizeof( GpuAabb ) > constraintBytes ) constraintBytes = shapes * sizeof( GpuAabb );
+
+    const struct { GpuBuffer* buf; GpuBufferKind kind; uint64_t size; bool keep; } all[] = {
         { &gpu->bodies, GPU_LOCAL, bodies * SIZE_BODY, true },
         { &gpu->states, GPU_LOCAL, bodies * SIZE_STATE, true },
         { &gpu->masses, GPU_LOCAL, bodies * SIZE_MASS, true },
         { &gpu->bodyProps, GPU_LOCAL, bodies * sizeof( GpuBodyProps ), true },
         { &gpu->awakeBodies, GPU_LOCAL, bodies * 4, true },
-        { &gpu->unpushed, GPU_LOCAL, ( 2 * bodies + REGION_SIZE ) * SIZE_UNPUSHED, false },
-        { &gpu->solverStates, GPU_LOCAL, ( 2 * bodies + REGION_SIZE ) * SIZE_STATE, false },
-        { &gpu->bodyColors, GPU_LOCAL, bodies * 20 + 4 * REGION_SIZE, false },
-        { &gpu->claims, GPU_LOCAL, bodies * 4 * COLOR_COUNT, false },
-        { &gpu->shapes, GPU_LOCAL, shapes * sizeof( GpuShape ), true },
+        { &gpu->shapes, GPU_LOCAL, shapes * sizeof( GpuShapeGeom ), true },
+        { &gpu->shapeMats, GPU_LOCAL, shapes * sizeof( GpuShapeMat ), true },
         { &gpu->aabbs, GPU_LOCAL, shapes * sizeof( GpuAabb ), true },
-        { &gpu->grid, GPU_LOCAL, (uint64_t)b3MaxInt( (int)gridWords( gpu ), (int)stretchWords( gpu->bodyCapacity / REGION_SIZE + 1 ) ) * 4, false },
-        { &gpu->gridBoxes, GPU_LOCAL, ( shapes + 4 ) * sizeof( GpuAabb ), false },
-        { &gpu->contacts, GPU_LOCAL, contacts * sizeof( GpuContact ), true },
-        { &gpu->contactStates, GPU_LOCAL, contacts * SIZE_CONTACT_STATE, true },
-        { &gpu->manifolds, GPU_LOCAL, contacts * sizeof( GpuManifold ), true },
-        { &gpu->pool, GPU_LOCAL, ( POOL_SLOTS + contacts ) * 4, true },
-        { &gpu->pairTable, GPU_LOCAL, (uint64_t)powerOfTwo( 2 * (uint32_t)contacts ) * 12, false },
-        { &gpu->colorContacts, GPU_LOCAL, contacts * 4, false },
-        { &gpu->lists, GPU_LOCAL, (uint64_t)listStride( gpu ) * LIST_COUNT * 4, false },
+        { &gpu->contactData, GPU_LOCAL, constraintBytes, false },
+        { &gpu->warm[0], GPU_LOCAL, (uint64_t)gpu->warmTableSize * SIZE_WARM_ENTRY, true },
+        { &gpu->warm[1], GPU_LOCAL, (uint64_t)gpu->warmTableSize * SIZE_WARM_ENTRY, true },
+        { &gpu->warmSlots[0], GPU_LOCAL, constraints * 4, true },
+        { &gpu->warmSlots[1], GPU_LOCAL, constraints * 4, true },
+        { &gpu->grid, GPU_LOCAL, (uint64_t)gNeed * 4, false },
+        { &gpu->frozenGrid, GPU_LOCAL, ( (uint64_t)2 * gCells + shapes + 256 ) * 4, true },
+        { &gpu->frozenEntries, GPU_LOCAL, shapes * sizeof( GpuAabb ), true },
+        { &gpu->solverStates, GPU_LOCAL, ( 2 * bodies + TILE_SIZE ) * SIZE_STATE, false },
+        { &gpu->intraContacts, GPU_LOCAL, (uint64_t)b3MaxInt( (int)( maxTiles * K_LDS_CONTACTS ), (int)shapes + 64 ) * 4, false },
+        { &gpu->boundaryDelta, GPU_LOCAL, ( bodies + TILE_SIZE ) * SIZE_BOUNDARY_DELTA, false },
+        { &gpu->tileMap, GPU_LOCAL, ( 9 * bodies + 256 ) * 4, true },
+        { &gpu->lists, GPU_LOCAL, (uint64_t)listTotal * 4, false },
         { &gpu->counters, GPU_LOCAL, COUNTER_COUNT * 4, false },
         { &gpu->args, GPU_LOCAL, ARGS_COUNT * 16, false },
         { &gpu->params, GPU_UPLOAD, 512, false },
         { &gpu->poseUpload, GPU_UPLOAD, bodies * sizeof( GpuBodyPose ), false },
         { &gpu->propsUpload, GPU_UPLOAD, bodies * sizeof( GpuBodyProps ), false },
         { &gpu->countersOut, GPU_READBACK, COUNTER_COUNT * 4, false },
-        { &gpu->results[0], GPU_READBACK, bodies * sizeof( b3GpuPose ), true },
-        { &gpu->results[1], GPU_READBACK, bodies * sizeof( b3GpuPose ), true },
-        { &gpu->boxesOut, GPU_READBACK, shapes * sizeof( GpuAabb ), true },
+        { &gpu->results[0], GPU_SHARED, bodies * sizeof( b3GpuPose ), true },
+        { &gpu->results[1], GPU_SHARED, bodies * sizeof( b3GpuPose ), true },
         { &gpu->fastOut, GPU_READBACK, bodies * sizeof( GpuFastBody ), false },
         { &gpu->hitsOut, GPU_READBACK, MOST_HITS * sizeof( GpuHit ), false },
         { &gpu->motionsOut, GPU_READBACK, MOST_MOTIONS * sizeof( GpuMotion ), false },
@@ -2034,27 +2083,20 @@ static bool reserveAll( b3World* world )
     };
     bool ok = true;
     for ( int i = 0; ok && i < (int)( sizeof( all ) / sizeof( all[0] ) ); ++i )
-    {
-        ok = gpuReserve( d, all[i].buffer, all[i].kind, all[i].size, all[i].keep );
-    }
+        ok = gpuReserve( d, all[i].buf, all[i].kind, all[i].size, all[i].keep );
     return ok;
 }
 
-// The buffers for all there is, before the GPU gets the world: making them takes longer than a step, and it gets
-// the world as things begin to happen.
 static void prepareBuffers( b3World* world )
 {
     b3GpuWorld* gpu = world->gpu;
     gpu->prepared = true;
     int shapes = world->shapes.count;
-    gpu->contactCapacity = b3MaxInt( gpu->contactCapacity, b3MaxInt( 2 * gpu->minContacts, CONTACTS_PER_BODY * world->bodies.count ) );
-    uint64_t seeds = (uint64_t)( 2 * gpu->minContacts );
+    gpu->constraintCapacity = b3MaxInt( gpu->constraintCapacity, b3MaxInt( 2 * gpu->minContacts, CONTACTS_PER_BODY * world->bodies.count + 4096 ) );
     if ( reserveAll( world ) == false ||
          gpuReserve( gpu->device, &gpu->collideUpload, GPU_UPLOAD,
-                     (uint64_t)shapes * ( sizeof( GpuShape ) + sizeof( GpuAabb ) + HULL_BYTES + 4 ), false ) == false ||
-         gpuReserve( gpu->device, &gpu->hullData, GPU_LOCAL, (uint64_t)shapes * HULL_BYTES, false ) == false ||
-         gpuReserve( gpu->device, &gpu->seedUpload, GPU_UPLOAD, seeds * sizeof( GpuContact ), false ) == false ||
-         gpuReserve( gpu->device, &gpu->seedManifoldUpload, GPU_UPLOAD, seeds * sizeof( GpuManifold ), false ) == false )
+                     (uint64_t)shapes * ( sizeof( GpuShapeUpload ) + sizeof( GpuAabb ) + HULL_BYTES + 4 ) + 4096, false ) == false ||
+         gpuReserve( gpu->device, &gpu->hullData, GPU_LOCAL, (uint64_t)b3MaxInt( shapes, 16 ) * HULL_BYTES, false ) == false )
     {
         gpu->lost = true;
     }
@@ -2063,15 +2105,13 @@ static void prepareBuffers( b3World* world )
 bool b3GpuBeginStep( b3World* world, b3StepContext* context )
 {
     b3GpuWorld* gpu = world->gpu;
-    if ( gpu == NULL || gpu->active == false )
+    if ( gpu == NULL || gpu->active == false ) return false;
+    if ( gpu->stats.solved > gpu->constraintCapacity * 3 / 4 || gpu->lastMaxQueue > gpu->constraintCapacity * 2 / 3 )
     {
-        return false;
-    }
-    // (the contacts to come need room too: one that finds none makes all shapes look again)
-    int count = gpu->poolHigh - gpu->poolFree + gpu->seedCount;
-    if ( count > gpu->contactCapacity / 4 * 3 )
-    {
-        gpu->contactCapacity *= 2;
+        int need = gpu->lastMaxQueue + gpu->lastMaxQueue / 2;
+        int cap = gpu->constraintCapacity * 2;
+        while ( cap < need ) cap *= 2;
+        gpu->constraintCapacity = cap;
     }
     if ( reserveAll( world ) == false )
     {
@@ -2087,27 +2127,27 @@ bool b3GpuBeginStep( b3World* world, b3StepContext* context )
     b3AtomicStoreInt( &gpu->propsCount, 0 );
     gatherDirty( world, false );
     int jointCount;
-    int items = gpu->dirtyCount + countAwakeContacts( world, &jointCount );
+    int awakeContacts = countAwakeContacts( world, &jointCount );
+    if ( ( gpu->dirtyCount > 0 || awakeContacts > 0 ) && gpu->resultStep >= gpu->enteredStep && gpu->resultStep > 0 )
+    {
+        ensureResultsStaged( world, gpu->current );
+        ensureResultsStaged( world, 1 - gpu->current );
+        ensureBoxesStaged( world );
+    }
+    int items = gpu->dirtyCount + awakeContacts;
     b3StageParallelFor( world, b3_taskCollide, &packBodiesTask, items, BODY_BLOCK, context );
     lap( gpu, "gather" );
     return true;
 }
 
-typedef struct Upload
-{
-    uint8_t* base;
-    uint64_t at;
-} Upload;
+typedef struct Upload { uint8_t* base; uint64_t at; } Upload;
 static uint64_t uploadRoom( Upload* u, uint64_t bytes )
 {
     uint64_t at = u->at;
     u->at = ( u->at + bytes + 255 ) & ~(uint64_t)255;
     return at;
 }
-
-// (kernel over so many things, of so many bytes each, that came at this place of the buffer)
-static void dispatchUpload( GpuDevice* d, GpuKernel kernel, const GpuBuffer* from, uint64_t at, uint32_t count, size_t bytes,
-                            uint32_t start )
+static void dispatchUpload( GpuDevice* d, GpuKernel kernel, const GpuBuffer* from, uint64_t at, uint32_t count, size_t bytes, uint32_t start )
 {
     if ( count > 0 )
     {
@@ -2117,30 +2157,11 @@ static void dispatchUpload( GpuDevice* d, GpuKernel kernel, const GpuBuffer* fro
         gpuDispatch( d, kernel, groupsOf( count ) );
     }
 }
-
 static void listAwake( b3World* world, uint32_t* ids, uint32_t count )
 {
     const b3SolverSet* awakeSet = b3GetSolverSet( world, b3_awakeSet );
-    for ( uint32_t i = 0; i < count; ++i )
-    {
-        ids[i] = (uint32_t)awakeSet->bodySims.data[i].bodyId;
-    }
+    for ( uint32_t i = 0; i < count; ++i ) ids[i] = (uint32_t)awakeSet->bodySims.data[i].bodyId;
     world->gpu->awakeChanged = false;
-}
-
-// From how many are in each cell of the grid's buffer to where each starts. (enough for 16 million)
-static void dispatchSums( GpuDevice* d, uint32_t cells )
-{
-    uint32_t blocks = cells >> 8, tops = ( blocks + 255 ) >> 8;
-    gpuPush( d, cells, 0, cells, 0 );
-    gpuDispatch( d, KERNEL_sumCells, blocks );
-    gpuBarrier( d );
-    gpuPush( d, blocks, cells, cells + blocks, 0 );
-    gpuDispatch( d, KERNEL_sumCells, tops );
-    gpuBarrier( d );
-    gpuPush( d, tops, cells + blocks, cells + blocks + tops, 0 );
-    gpuDispatch( d, KERNEL_sumCells, 1 );
-    gpuBarrier( d );
 }
 
 void b3GpuSubmitCollide( b3World* world, b3StepContext* context )
@@ -2151,7 +2172,6 @@ void b3GpuSubmitCollide( b3World* world, b3StepContext* context )
     lap( gpu, "pack" );
     uint64_t submitTicks = b3GetTicks();
 
-    // How much changed, to know how much room it takes.
     uint8_t* shapeBytes = world->gpuTouched.shapes;
     int shapeCount = 0, boundsCount = 0;
     FOR_TOUCHED( shapeBytes, world->shapes.count, id )
@@ -2161,42 +2181,47 @@ void b3GpuSubmitCollide( b3World* world, b3StepContext* context )
     }
 
     const b3DynamicTree* staticTree = world->broadPhase.trees + b3_staticBody;
-    uint32_t awakeCount = gpu->awakeChanged ? (uint32_t)b3GetSolverSet( world, b3_awakeSet )->bodySims.count : 0;
-    uint64_t fixedRoom = 256 * 8 + (uint64_t)shapeCount * sizeof( GpuShape ) + (uint64_t)boundsCount * sizeof( GpuAabb ) +
-                         (uint64_t)awakeCount * 4 + (uint64_t)staticTree->nodeEnd * sizeof( b3TreeNode );
-    // (the shapes first: they may add hulls)
-    GpuShape* shapes = b3Alloc( (size_t)b3MaxInt( shapeCount, 1 ) * sizeof( GpuShape ) );
+    uint32_t awakeBodyCount = (uint32_t)b3GetSolverSet( world, b3_awakeSet )->bodySims.count;
+    bool awakeDirty = gpu->awakeChanged || awakeBodyCount != gpu->lastAwakeCount;
+    uint32_t awakeUpload = awakeDirty ? awakeBodyCount : 0u;
+    uint64_t fixedRoom = 256 * 8 + (uint64_t)shapeCount * sizeof( GpuShapeUpload ) + (uint64_t)boundsCount * sizeof( GpuAabb ) +
+                         64 * sizeof( GpuAabb ) + (uint64_t)awakeUpload * 4 + (uint64_t)staticTree->nodeEnd * sizeof( b3TreeNode );
+    GpuShapeUpload* shapes = b3Alloc( (size_t)b3MaxInt( shapeCount, 1 ) * sizeof( GpuShapeUpload ) );
     int n = 0;
     FOR_TOUCHED( shapeBytes, world->shapes.count, id )
     {
         if ( ( shapeBytes[id] & b3_gpuTouchShape ) != 0 )
-        {
             shapes[n++] = makeShape( world, id, ( shapeBytes[id] & b3_gpuNewShape ) != 0 );
-        }
     }
     uint32_t newWords = gpu->hullWordCount - gpu->hullWordsUploaded;
+    uint64_t oldStaticSize = gpu->staticNodes.size;
     bool ok = gpuReserve( d, &gpu->collideUpload, GPU_UPLOAD, fixedRoom + (uint64_t)newWords * 4, false ) &&
               gpuReserve( d, &gpu->hullData, GPU_LOCAL, (uint64_t)b3MaxInt( (int)gpu->hullWordCount, 16 ) * 4, true ) &&
               gpuReserve( d, &gpu->staticNodes, GPU_LOCAL, (uint64_t)b3MaxInt( staticTree->nodeEnd, 2 ) * sizeof( b3TreeNode ), false );
+    if ( gpu->staticNodes.size != oldStaticSize )
+        gpu->staticNodesUploaded = false;
     if ( ok == false )
     {
-        b3Free( shapes, (size_t)b3MaxInt( shapeCount, 1 ) * sizeof( GpuShape ) );
+        b3Free( shapes, (size_t)b3MaxInt( shapeCount, 1 ) * sizeof( GpuShapeUpload ) );
         giveUp( world );
         return;
     }
     Upload up = { gpu->collideUpload.mapped, 0 };
-    uint64_t shapesAt = uploadRoom( &up, (uint64_t)shapeCount * sizeof( GpuShape ) );
-    memcpy( up.base + shapesAt, shapes, (size_t)shapeCount * sizeof( GpuShape ) );
-    b3Free( shapes, (size_t)b3MaxInt( shapeCount, 1 ) * sizeof( GpuShape ) );
+    uint64_t shapesAt = uploadRoom( &up, (uint64_t)shapeCount * sizeof( GpuShapeUpload ) );
+    memcpy( up.base + shapesAt, shapes, (size_t)shapeCount * sizeof( GpuShapeUpload ) );
+    b3Free( shapes, (size_t)b3MaxInt( shapeCount, 1 ) * sizeof( GpuShapeUpload ) );
 
-    uint64_t awakeAt = uploadRoom( &up, (uint64_t)awakeCount * 4 );
-    listAwake( world, (uint32_t*)( up.base + awakeAt ), awakeCount );
+    uint64_t awakeAt = uploadRoom( &up, (uint64_t)awakeUpload * 4 );
+    listAwake( world, (uint32_t*)( up.base + awakeAt ), awakeUpload );
+    if ( awakeDirty )
+        gpu->lastAwakeCount = awakeBodyCount;
 
     uint64_t boundsAt = uploadRoom( &up, (uint64_t)boundsCount * sizeof( GpuAabb ) );
     bool staticChanged = false;
-    bool staticAdded = false;
+    bool shapeRemoved = false;
     uint32_t sizes[256] = { 0 };
-    GpuAabb* boxesOut = gpu->boxesOut.mapped;
+    if ( boundsCount > 0 )
+        b3AtomicStoreInt( &gpu->boxesStageStep, 0 );
     n = 0;
     FOR_TOUCHED( shapeBytes, world->shapes.count, id )
     {
@@ -2205,40 +2230,50 @@ void b3GpuSubmitCollide( b3World* world, b3StepContext* context )
             const b3Shape* shape = world->shapes.data + id;
             bool there = shape->id == id && shape->proxyKey != B3_NULL_INDEX;
             bool isStatic = there && B3_PROXY_TYPE( shape->proxyKey ) == b3_staticBody;
+            if ( !there )
+                shapeRemoved = true;
+            if ( !there || isStatic || gpu->shapeStatic[id] != 0 )
+                addThawBox( gpu, world->fatAABBs.data[id] );
             staticChanged = staticChanged || isStatic || gpu->shapeStatic[id] != 0;
-            staticAdded = staticAdded || isStatic;
             gpu->shapeStatic[id] = isStatic ? 1 : 0;
-            GpuAabb aabb = {
-                .lower = { FLT_MAX, FLT_MAX, FLT_MAX }, .id = (uint32_t)id, .upper = { -FLT_MAX, -FLT_MAX, -FLT_MAX }, .moved = gpu->step };
+            GpuAabb aabb = { .lower = { FLT_MAX, FLT_MAX, FLT_MAX }, .id = (uint32_t)id,
+                             .upper = { -FLT_MAX, -FLT_MAX, -FLT_MAX }, .moved = gpu->step };
             if ( there )
             {
                 aabb.lower = world->fatAABBs.data[id].lowerBound;
                 aabb.upper = world->fatAABBs.data[id].upperBound;
             }
             if ( gpu->shapeKinds[id] == KIND_CONVEX && isStatic == false )
-            {
-                sizes[bucketOf( world->fatAABBs.data + id )] += 1;
-            }
+                sizes[bucketOf( world->fatAABBs.data + id, there ? shape->aabbMargin : 0.0f )] += 1;
             memcpy( up.base + boundsAt + (uint64_t)n * sizeof( aabb ), &aabb, sizeof( aabb ) );
-            boxesOut[id] = aabb;
             n += 1;
         }
         shapeBytes[id] = 0;
     }
-    // (from then on by the last step's counts)
-    if ( gpu->cellSize == 0.0f )
+    if ( staticChanged || shapeRemoved )
     {
-        gpu->cellSize = findCellSize( sizes );
+        gpu->frozenDirty = true;
+        gpu->awakeChanged = true;
     }
+    uint64_t thawBoxesAt = uploadRoom( &up, 64 * sizeof( GpuAabb ) );
+    if ( gpu->thawAll == false && gpu->thawBoxCount > 0u )
+        memcpy( up.base + thawBoxesAt, gpu->thawBoxes, (size_t)gpu->thawBoxCount * sizeof( GpuAabb ) );
+    if ( gpu->cellSize == 0.0f ) gpu->cellSize = findCellSize( sizes );
     gpu->shapesWoke = false;
-    // (one that is gone touches nothing new: while a city comes down that is in every step)
-    gpu->findAll = gpu->findAll || staticAdded;
 
     uint64_t hullsAt = uploadRoom( &up, (uint64_t)newWords * 4 );
     memcpy( up.base + hullsAt, gpu->hullWords + gpu->hullWordsUploaded, (size_t)newWords * 4 );
-    uint32_t nodeWords = staticChanged ? (uint32_t)staticTree->nodeEnd * 8 : 0;
+    uint32_t nodeWords = ( staticChanged || !gpu->staticNodesUploaded ) && staticTree->nodeEnd > 0
+                             ? (uint32_t)staticTree->nodeEnd * 8u : 0u;
     uint64_t nodesAt = uploadRoom( &up, (uint64_t)nodeWords * 4 );
-    memcpy( up.base + nodesAt, staticTree->nodes, (size_t)nodeWords * 4 );
+    if ( nodeWords > 0 )
+    {
+        memcpy( up.base + nodesAt, staticTree->nodes, (size_t)nodeWords * 4 );
+        gpu->staticNodesUploaded = true;
+    }
+
+    uint32_t oA, oK, oI, oHQ, oRQ, oBQ, oBL, oIR, oBD, offLarge, oTot;
+    computeListOffsets( gpu, &oA, &oK, &oI, &oHQ, &oRQ, &oBQ, &oBL, &oIR, &oBD, &offLarge, &oTot );
 
     GpuParams params = { 0 };
     writeParams( world, context, 0, params );
@@ -2248,228 +2283,219 @@ void b3GpuSubmitCollide( b3World* world, b3StepContext* context )
     gpu->paced = paceMs > 0.0f || gpuIsShared( d );
     gpuBegin( d );
     bindWorld( gpu, 0 );
-    gpuDispatch( d, KERNEL_clearCounters, COUNTER_COUNT / 64 );
+
+    gpuPush( d, COUNTER_COUNT, 0, 0, 0 );
+    gpuDispatch( d, KERNEL_clearCounters, groupsOf( COUNTER_COUNT ) );
+    if ( gpu->justEntered )
+    {
+        clearBuffer( d, &gpu->bodies, (uint32_t)( (uint64_t)gpu->bodyCapacity * SIZE_BODY / 4u ) );
+        clearBuffer( d, &gpu->states, (uint32_t)( (uint64_t)gpu->bodyCapacity * SIZE_STATE / 4u ) );
+        clearBuffer( d, &gpu->masses, (uint32_t)( (uint64_t)gpu->bodyCapacity * SIZE_MASS / 4u ) );
+        clearBuffer( d, &gpu->bodyProps, (uint32_t)( (uint64_t)gpu->bodyCapacity * sizeof( GpuBodyProps ) / 4u ) );
+        clearBuffer( d, &gpu->tileMap, (uint32_t)gpu->bodyCapacity );
+        clearBuffer( d, &gpu->shapes, (uint32_t)( (uint64_t)gpu->shapeCapacity * sizeof( GpuShapeGeom ) / 4u ) );
+        clearBuffer( d, &gpu->shapeMats, (uint32_t)( (uint64_t)gpu->shapeCapacity * sizeof( GpuShapeMat ) / 4u ) );
+        clearBuffer( d, &gpu->aabbs, (uint32_t)( (uint64_t)gpu->shapeCapacity * sizeof( GpuAabb ) / 4u ) );
+        clearBuffer( d, &gpu->results[0], (uint32_t)( (uint64_t)gpu->bodyCapacity * sizeof( b3GpuPose ) / 4u ) );
+        clearBuffer( d, &gpu->results[1], (uint32_t)( (uint64_t)gpu->bodyCapacity * sizeof( b3GpuPose ) / 4u ) );
+        gpuBarrier( d );
+        gpuBarrierToShared( d, &gpu->results[gpu->current] );
+        gpu->justEntered = false;
+    }
+    // Sparse O(contacts) warm-table clear (full clear only on enter/resize).
+    if ( !gpu->warmCleared[1 - gpu->warmCurr] )
+    {
+        gpuPush( d, gpu->warmTableSize, 0, 0, 0 );
+        gpuBindStorage( d, 17, &gpu->warm[1 - gpu->warmCurr] );
+        gpuDispatch( d, KERNEL_clearWarmTable, groupsOf( gpu->warmTableSize ) );
+        gpuBindStorage( d, 17, &gpu->warm[gpu->warmCurr] );
+        gpu->warmCleared[1 - gpu->warmCurr] = true;
+    }
+    if ( !gpu->warmCleared[gpu->warmCurr] )
+    {
+        gpuPush( d, gpu->warmTableSize, 0, 0, 0 );
+        gpuDispatch( d, KERNEL_clearWarmTable, groupsOf( gpu->warmTableSize ) );
+        gpu->warmCleared[gpu->warmCurr] = true;
+    }
+    else if ( gpu->warmWritten[gpu->warmCurr] > 0 )
+    {
+        gpuBindStorage( d, 14, &gpu->warmSlots[gpu->warmCurr] );
+        gpuPush( d, gpu->warmWritten[gpu->warmCurr], 0, 0, 0 );
+        gpuDispatch( d, KERNEL_clearWarmSlots, groupsOf( gpu->warmWritten[gpu->warmCurr] ) );
+    }
+    gpu->warmWritten[gpu->warmCurr] = 0;
+
     gpuBindStorage( d, 14, &gpu->hullData );
     dispatchUpload( d, KERNEL_uploadWords, &gpu->collideUpload, hullsAt, newWords, 4, gpu->hullWordsUploaded );
     gpu->hullWordsUploaded = gpu->hullWordCount;
     gpuBindStorage( d, 14, &gpu->staticNodes );
     dispatchUpload( d, KERNEL_uploadWords, &gpu->collideUpload, nodesAt, nodeWords, 4, 0 );
     gpuBindStorage( d, 14, &gpu->awakeBodies );
-    dispatchUpload( d, KERNEL_uploadWords, &gpu->collideUpload, awakeAt, awakeCount, 4, 0 );
+    dispatchUpload( d, KERNEL_uploadWords, &gpu->collideUpload, awakeAt, awakeUpload, 4, 0 );
     dispatchUpload( d, KERNEL_uploadBodyProps, &gpu->propsUpload, 0, (uint32_t)b3AtomicLoadInt( &gpu->propsCount ), sizeof( GpuBodyProps ), 0 );
-    dispatchUpload( d, KERNEL_uploadShapes, &gpu->collideUpload, shapesAt, (uint32_t)shapeCount, sizeof( GpuShape ), 0 );
+    dispatchUpload( d, KERNEL_uploadShapes, &gpu->collideUpload, shapesAt, (uint32_t)shapeCount, sizeof( GpuShapeUpload ), 0 );
     dispatchUpload( d, KERNEL_uploadAabbs, &gpu->collideUpload, boundsAt, (uint32_t)boundsCount, sizeof( GpuAabb ), 0 );
-    if ( gpu->resetPool )
-    {
-        gpuDispatch( d, KERNEL_resetPool, 1 );
-        gpu->resetPool = false;
-    }
-    clearBuffer( d, &gpu->pairTable, powerOfTwo( 2 * (uint32_t)gpu->contactCapacity ) );
-    clearBuffer( d, &gpu->grid, gridWords( gpu ) );
     gpuBarrier( d );
     dispatchUpload( d, KERNEL_uploadBodyPoses, &gpu->poseUpload, 0, (uint32_t)b3AtomicLoadInt( &gpu->poseCount ), sizeof( GpuBodyPose ), 0 );
-    if ( newWords > 0 )
-    {
-        gpuBarrierToInput( d, &gpu->hullData );
-    }
-    if ( nodeWords > 0 )
-    {
-        gpuBarrierToInput( d, &gpu->staticNodes );
-    }
+    if ( newWords > 0 ) gpuBarrierToInput( d, &gpu->hullData );
+    if ( nodeWords > 0 ) gpuBarrierToInput( d, &gpu->staticNodes );
     gpuBarrier( d );
     gpuMark( d, "upload" );
     gpuCut( d );
 
-    uint32_t allShapes = (uint32_t)world->shapes.count;
-    gpuBindStorage( d, 13, &gpu->args );
-    gpuPush( d, (uint32_t)gpu->poolHigh, 0, shapeCount > 0 ? 1 : 0, 0 );
-    gpuDispatch( d, KERNEL_keepContacts, groupsOf( (uint32_t)gpu->poolHigh ) );
-    gpuPush( d, allShapes, 0, 0, 0 );
-    gpuDispatch( d, KERNEL_insertShapes, groupsOf( allShapes ) );
-    gpuBarrier( d );
-    if ( gpu->seedCount > 0 )
-    {
-        gpuWrote( d, &gpu->seedManifoldUpload, 0, (uint64_t)gpu->seedManifoldCount * sizeof( GpuManifold ) );
-        gpuBindInput( d, 2, &gpu->seedManifoldUpload, 0 );
-        dispatchUpload( d, KERNEL_seedContacts, &gpu->seedUpload, 0, (uint32_t)gpu->seedCount, sizeof( GpuContact ), 0 );
-        gpu->seedCount = 0;
-        gpu->seedManifoldCount = 0;
-    }
-    gpuDispatch( d, KERNEL_writeFindArgs, 1 );
-    dispatchSums( d, gridCells( gpu ) );
-    gpuPush( d, allShapes, 0, 0, 0 );
-    gpuBindStorage( d, 15, &gpu->gridBoxes );
-    gpuDispatch( d, KERNEL_placeShapes, groupsOf( allShapes ) );
-    gpuBarrierToArgs( d, &gpu->args );
-    gpuMark( d, "keep contacts" );
-    gpuCut( d );
-    gpuPush( d, allShapes, 0, 0, 0 );
-    gpuDispatchIndirect( d, KERNEL_findPairs, &gpu->args, 16 * LIST_MOVED );
-    gpuDispatch( d, KERNEL_findLargePairs, groupsOf( allShapes ) );
-    if ( staticTree->proxyCount > 0 )
-    {
-        gpuBindInput( d, 1, &gpu->staticNodes, 0 );
-        gpuDispatchIndirect( d, KERNEL_findStaticPairs, &gpu->args, 16 * LIST_MOVED );
-    }
-    gpuBarrier( d );
-    gpuBarrierFromArgs( d, &gpu->args );
-    gpuDispatch( d, KERNEL_settlePool, 1 );
-    gpuBarrierToArgs( d, &gpu->args );
-    gpuMark( d, "find pairs" );
-    gpuCut( d );
-
-    uint32_t allBodies = (uint32_t)world->bodies.count;
-    gpuPush( d, allBodies, 0, 0, 0 );
-    gpuDispatch( d, KERNEL_noteSpeeds, groupsOf( allBodies ) );
-    gpuBarrier( d );
-    gpuDispatchIndirect( d, KERNEL_spreadUnrest, &gpu->args, 16 * ARGS_POOL );
-    gpuBarrier( d );
-    gpuDispatchIndirect( d, KERNEL_spreadFurther, &gpu->args, 16 * ARGS_POOL );
-    gpuBarrier( d );
-    gpuDispatch( d, KERNEL_freezeBodies, groupsOf( allBodies ) );
+    // 1. Active-only freeze decision (writes final zero-velocity pose on transition to resultsOut)
+    if ( gpu->thawAll == false && gpu->thawBoxCount > 0u )
+        gpuWrote( d, &gpu->collideUpload, thawBoxesAt, (uint64_t)gpu->thawBoxCount * sizeof( GpuAabb ) );
+    gpuBindInput( d, 1, &gpu->collideUpload, ( gpu->thawAll == false && gpu->thawBoxCount > 0u ) ? thawBoxesAt : 0 );
+    gpuBindStorage( d, 13, &gpu->awakeBodies );
+    gpuBindStorage( d, 14, &gpu->results[1 - gpu->current] );
+    gpuPush( d, awakeBodyCount, gpu->thawAll ? 0u : gpu->thawBoxCount, 0, 0 );
+    gpuDispatch( d, KERNEL_freezeBodies, groupsOf( awakeBodyCount ) );
     gpuBarrier( d );
     gpuMark( d, "freeze" );
 
-    gpuBindInput( d, 0, &gpu->hullData, 0 );
-    gpuDispatchIndirect( d, KERNEL_cullContacts, &gpu->args, 16 * ARGS_POOL );
+    // 2. Deterministic Blelloch-scanned active compaction
+    uint32_t allBodies = (uint32_t)world->bodies.count;
+    uint32_t activeGroups = groupsOf256( awakeBodyCount );
+    gpuPush( d, allBodies, 0, 0, 0 );
+    gpuDispatch( d, KERNEL_clearTileMap, groupsOf( allBodies ) );
+    gpuPush( d, awakeBodyCount, 0, 0, 0 );
+    gpuDispatch( d, KERNEL_countActiveGroups, activeGroups );
+    gpuBarrier( d );
+    dispatchBlellochScan( d, activeGroups );
+    gpuPush( d, awakeBodyCount, 0, activeGroups, 0 );
+    gpuDispatch( d, KERNEL_scatterActive, activeGroups );
+    gpuBarrier( d );
+
+    // 3. 3-pass 8-bit 24-bit Morton radix sort (RADIX = 256, wave-size independent, leaves output in copy 1!)
+    for ( uint32_t pass = 0; pass < 3u; ++pass )
+    {
+        gpuPush( d, awakeBodyCount, 8u * pass, activeGroups, pass & 1u );
+        gpuDispatch( d, KERNEL_radixHistogram, activeGroups );
+        gpuBarrier( d );
+        dispatchBlellochScan( d, 256u * activeGroups );
+        gpuPush( d, awakeBodyCount, 8u * pass, activeGroups, pass & 1u );
+        gpuDispatch( d, KERNEL_radixScatter, activeGroups );
+        gpuBarrier( d );
+    }
+    gpuPush( d, b3MaxInt( (int)awakeBodyCount, 1 ), 0, 0, 0 );
+    gpuDispatch( d, KERNEL_gatherSortedAndReset, groupsOf( b3MaxInt( (int)awakeBodyCount, 1 ) ) );
+    gpuBarrier( d );
+    gpuPush( d, allBodies, 0, 0, 0 );
+    gpuDispatch( d, KERNEL_copyInactiveStates, groupsOf( allBodies ) );
+    gpuBarrier( d );
+    gpuMark( d, "sort tiles" );
+    gpuCut( d );
+
+    // 4. Write indirect args (same-frame GPU-driven frozen rebuild whenever CTR_FROZEN_CHANGED > 0, dirty, or findAll!)
+    uint32_t gCells = gridCells( gpu );
+    uint32_t allShapes = (uint32_t)world->shapes.count;
+    gpuBindStorage( d, 13, &gpu->args );
+    gpuPush( d, groupsOf( allShapes ), groupsOf( 2u * gCells ), ( gpu->frozenDirty || gpu->findAll ) ? 1u : 0u, 0 );
+    gpuDispatch( d, KERNEL_writeBroadArgs, 1u );
+    gpuBarrierToArgs( d, &gpu->args );
+
+    // Persistent Frozen Spatial Grid (rebuilt BEFORE active grid so grid[] scratch is never clobbered!)
+    gpuPush( d, 2u * gCells, 0, 0, 0 );
+    gpuDispatchIndirect( d, KERNEL_clearFrozenGrid, &gpu->args, 16 * ARGS_FROZEN_CELLS );
+    gpuBarrier( d );
+    gpuPush( d, allShapes, 0, 0, 0 );
+    gpuDispatchIndirect( d, KERNEL_countFrozenShapes, &gpu->args, 16 * ARGS_FROZEN_SHAPES );
+    gpuBarrier( d );
+    gpuPush( d, gCells, 0, 0, 0 );
+    gpuDispatchIndirect( d, KERNEL_copyFrozenCellCounts, &gpu->args, 16 * ARGS_FROZEN_CELLS );
+    gpuBarrier( d );
+    dispatchBlellochScan( d, gCells );
+    gpuPush( d, gCells, 0, 0, 0 );
+    gpuDispatchIndirect( d, KERNEL_storeFrozenOffsets, &gpu->args, 16 * ARGS_FROZEN_CELLS );
+    gpuBarrier( d );
+    gpuPush( d, allShapes, 0, 0, 0 );
+    gpuBindStorage( d, 15, &gpu->frozenEntries );
+    gpuDispatchIndirect( d, KERNEL_placeFrozenShapes, &gpu->args, 16 * ARGS_FROZEN_SHAPES );
+    gpuBarrier( d );
+    gpu->frozenDirty = false;
+
+    // 5. Build active shape cell directory with contiguous 32B cellEntries[] (in constraints[])
+    gpuPush( d, 2u * gCells, 0, 0, 0 );
+    gpuDispatch( d, KERNEL_clearActiveGrid, groupsOf( 2u * gCells ) );
+    gpuBarrier( d );
+    gpuPush( d, 0, offLarge, 0, 0 );
+    gpuDispatchIndirect( d, KERNEL_countActiveShapes, &gpu->args, 16 * ARGS_ACTIVE );
+    gpuBarrier( d );
+    dispatchBlellochScan( d, gCells );
+    gpuPush( d, gCells, 0, 0, 0 );
+    gpuDispatch( d, KERNEL_copyCellCounts, groupsOf( gCells ) );
+    gpuBarrier( d );
+    gpuBindStorage( d, 14, &gpu->contactData );
+    gpuDispatchIndirect( d, KERNEL_placeActiveShapes, &gpu->args, 16 * ARGS_ACTIVE );
     gpuBarrier( d );
     gpuBarrierFromArgs( d, &gpu->args );
-    gpuDispatch( d, KERNEL_writeNarrowPhaseArgs, 1 );
+    gpuPush( d, groupsOf( allShapes ), groupsOf( 2u * gCells ), 0u, 0 );
+    gpuDispatch( d, KERNEL_writeBroadArgs, 1u );
     gpuBarrierToArgs( d, &gpu->args );
-    gpuMark( d, "cull" );
-    gpuDispatchIndirect( d, KERNEL_collideRound, &gpu->args, 16 * LIST_ROUND );
-    gpuDispatchIndirect( d, KERNEL_collideHullAndRound, &gpu->args, 16 * LIST_HULL_ROUND );
-    gpuDispatchIndirect( d, KERNEL_collideHullPairs, &gpu->args, 16 * LIST_HULLS );
-    gpuDispatchIndirect( d, KERNEL_collideLargeHullPairs, &gpu->args, 16 * LIST_LARGE_HULLS );
+
+    // 6. Tiny high-occupancy broad-phase kernels -> homogeneous round / box / hull pair queues!
+    // Dispatch broadStatic first so static ground/world contacts have priority over dynamic-dynamic pairs.
+    if ( staticTree->proxyCount > 0 )
+    {
+        gpuBindInput( d, 1, &gpu->staticNodes, 0 );
+        gpuDispatchIndirect( d, KERNEL_broadStatic, &gpu->args, 16 * ARGS_ACTIVE );
+    }
+    gpuDispatchIndirect( d, KERNEL_broadActive, &gpu->args, 16 * ARGS_ACTIVE );
+    gpuBindStorage( d, 14, &gpu->frozenEntries );
+    gpuDispatchIndirect( d, KERNEL_broadFrozen, &gpu->args, 16 * ARGS_FROZEN_BROAD );
+    gpuPush( d, allShapes, offLarge, 0, 0 );
+    gpuDispatchIndirect( d, KERNEL_broadLarge, &gpu->args, 16 * ARGS_LARGE );
     gpuBarrier( d );
-    gpuMark( d, "narrow phase" );
-    gpuSubmit( d );
+    gpuBarrierFromArgs( d, &gpu->args );
+    gpuPush( d, groupsOf( allShapes ), groupsOf( 2u * gCells ), 0u, 0 );
+    gpuDispatch( d, KERNEL_writeBroadArgs, 1u );
+    gpuBarrierToArgs( d, &gpu->args );
+    gpuMark( d, "broad" );
+    gpuCut( d );
+
+    // 7. Uniform narrow-phase kernels over homogeneous pair queues (ZERO divergence / register spill!)
+    gpuDispatchIndirect( d, KERNEL_narrowRound, &gpu->args, 16 * ARGS_ROUND_QUEUE );
+    gpuDispatchIndirect( d, KERNEL_narrowBox, &gpu->args, 16 * ARGS_BOX_QUEUE );
+    gpuBindInput( d, 0, &gpu->hullData, 0 );
+    gpuDispatchIndirect( d, KERNEL_collideHullQueue, &gpu->args, 16 * ARGS_HULL_QUEUE );
+    gpuBarrier( d );
+    gpuMark( d, "narrow" );
+
+    if ( b3GpuLeavesPairs( world ) == false && !gpu->paced )
+    {
+        gpu->listOpen = true;
+    }
+    else
+    {
+        gpuBarrierToShared( d, &gpu->results[1 - gpu->current] );
+        gpuSubmit( d );
+        gpu->listOpen = false;
+    }
     gpu->findAll = false;
+    gpu->thawAll = false;
+    gpu->thawBoxCount = 0u;
     gpu->stats.submit = b3GetMilliseconds( submitTicks );
     lap( gpu, "record collide" );
 }
 
 static void ( *s_waitCallback )( bool begin );
-
-void b3SetGpuWaitCallback( void ( *callback )( bool begin ) )
-{
-    s_waitCallback = callback;
-}
+void b3SetGpuWaitCallback( void ( *callback )( bool begin ) ) { s_waitCallback = callback; }
 
 static void waitForSolveTask( void* taskContext )
 {
     b3GpuWorld* gpu = taskContext;
-    if ( s_waitCallback != NULL )
-    {
-        s_waitCallback( true );
-    }
+    if ( s_waitCallback != NULL ) s_waitCallback( true );
     uint64_t ticks = b3GetTicks();
     if ( ( gpu->paced ? gpuWaitPaced( gpu->device ) : gpuWait( gpu->device ) ) == false )
-    {
         gpu->lost = true;
-    }
     gpu->stats.wait = b3GetMilliseconds( ticks );
-    if ( s_waitCallback != NULL )
-    {
-        s_waitCallback( false );
-    }
+    if ( s_waitCallback != NULL ) s_waitCallback( false );
 }
+static void nothingTask( void* taskContext ) { (void)taskContext; }
 
-static void nothingTask( void* taskContext )
-{
-    (void)taskContext;
-}
-
-static void dispatchColors( b3GpuWorld* gpu, GpuKernel kernel, GpuKernel overflowKernel, const ColorRange* cpuColors )
-{
-    GpuDevice* d = gpu->device;
-    // (as many groups as the last step needed and some more, and each goes on while there are contacts: contact_solver.slang)
-    bool direct = gpuChecksArgs( d );
-    if ( direct )
-    {
-        gpuDispatch( d, overflowKernel, 1 );
-    }
-    else
-    {
-        gpuDispatchIndirect( d, overflowKernel, &gpu->args, 16 * ( ARGS_COLORS + OVERFLOW_COLOR ) );
-    }
-    gpuBarrier( d );
-    for ( int i = 0; i < gpu->colorLimit; ++i )
-    {
-        if ( direct )
-        {
-            uint32_t groups = groupsOf( (uint32_t)gpu->betweenSizes[i] * 9 / 8 ) + 1;
-            gpuPush( d, 64 * groups, 0, (uint32_t)i, 0 );
-            gpuDispatch( d, kernel, groups );
-        }
-        else
-        {
-            gpuPush( d, 0, 0, (uint32_t)i, 0 );
-            gpuDispatchIndirect( d, kernel, &gpu->args, 16 * (uint64_t)( ARGS_COLORS + i ) );
-        }
-        if ( cpuColors[i].count > 0 )
-        {
-            gpuPush( d, cpuColors[i].count, cpuColors[i].start, 0, 1 );
-            gpuDispatch( d, kernel, groupsOf( cpuColors[i].count ) );
-        }
-        gpuBarrier( d );
-    }
-}
-
-// Whether the regions are to be made again, of so many bodies (see sort_regions.slang).
-static bool planRegions( b3GpuWorld* gpu, int awakeBodyCount )
-{
-    if ( gpu->useRegions == false || gpu->cellSize <= 0.0f )
-    {
-        gpu->regionCount = 0;
-        return false;
-    }
-    if ( gpu->step < gpu->nextSort && gpu->sortedInto == gpu->bodyColors.resource && gpu->sortCapacity == gpu->bodyCapacity )
-    {
-        return false;
-    }
-    gpu->sortedInto = gpu->bodyColors.resource;
-    gpu->sortCapacity = gpu->bodyCapacity;
-    gpu->nextSort = gpu->step + STEPS_BETWEEN_SORTS;
-    gpu->regionCount = ( awakeBodyCount + REGION_SIZE - 1 ) / REGION_SIZE;
-    return true;
-}
-
-static void sortRegions( b3GpuWorld* gpu, uint32_t bodyCount )
-{
-    GpuDevice* d = gpu->device;
-    gpuBindStorage( d, 13, &gpu->awakeBodies );
-    gpuPush( d, bodyCount, 0, 0, 0 );
-    gpuDispatch( d, KERNEL_makeRegionKeys, groupsOf( bodyCount ) );
-    gpuPush( d, (uint32_t)gpu->bodyCapacity, 0, 0, 0 );
-    gpuDispatch( d, KERNEL_forgetPlaces, groupsOf( (uint32_t)gpu->bodyCapacity ) );
-    gpuBarrier( d );
-    for ( uint32_t pass = 0; pass < 8; ++pass )
-    {
-        gpuPush( d, bodyCount, 4 * pass, groupsOf( bodyCount ), pass & 1 );
-        gpuDispatch( d, KERNEL_countDigits, groupsOf( bodyCount ) );
-        gpuBarrier( d );
-        dispatchSums( d, digitCells( (int)bodyCount ) );
-        gpuPush( d, bodyCount, 4 * pass, groupsOf( bodyCount ), pass & 1 );
-        gpuDispatch( d, KERNEL_moveByDigit, groupsOf( bodyCount ) );
-        gpuBarrier( d );
-    }
-    gpuPush( d, bodyCount, 0, 0, 0 );
-    gpuDispatch( d, KERNEL_takePlaces, 2 * (uint32_t)gpu->regionCount );
-    gpuBarrier( d );
-    gpuMark( d, "sort regions" );
-}
-
-static void dispatchRegions( b3GpuWorld* gpu, GpuKernel kernel )
-{
-    if ( gpu->useRegions && gpu->regionCount > 0 )
-    {
-        gpuDispatch( gpu->device, kernel, (uint32_t)gpu->regionCount );
-    }
-}
-
-static void packCpuContact( b3World* world, b3StepContext* context, int id, uint32_t color, uint32_t* manifoldAt, GpuCpuContact* out,
-                            GpuManifold* manifoldsOut )
+static void packCpuContact( b3World* world, b3StepContext* context, int id, uint32_t color, uint32_t* manifoldAt,
+                            GpuCpuContact* out, GpuManifold* manifoldsOut )
 {
     b3Contact* contact = world->contacts.data + id;
     b3PrepareRecycledContact( contact, context->sims, context->staticSims );
@@ -2486,14 +2512,11 @@ static void packCpuContact( b3World* world, b3StepContext* context, int id, uint
     };
     memcpy( out, &c, sizeof( c ) );
     for ( int i = 0; i < contact->manifoldCount; ++i )
-    {
         packManifold( manifoldsOut + *manifoldAt + i, contact->manifolds + i );
-    }
     *manifoldAt += (uint32_t)contact->manifoldCount;
     world->gpu->restitution = world->gpu->restitution || c.restitution > 0.0f;
 }
 
-// (b3BeginSolve's work, without the CPU solver's: they go together)
 bool b3GpuBeginSolve( b3World* world, b3StepContext* context )
 {
     b3GpuWorld* gpu = world->gpu;
@@ -2509,8 +2532,7 @@ bool b3GpuBeginSolve( b3World* world, b3StepContext* context )
     context->awakeBodyCount = awakeBodyCount;
     b3AtomicStoreInt( &context->bulletBodyCount, 0 );
     context->bulletBodies = b3StackAlloc( &world->stack, awakeBodyCount * (int)sizeof( int ), "bullet bodies" );
-    context->hitVelocities =
-        b3StackAlloc( &world->stack, awakeBodyCount * (int)sizeof( b3BodyVelocity ), "hit velocities" );
+    context->hitVelocities = b3StackAlloc( &world->stack, awakeBodyCount * (int)sizeof( b3BodyVelocity ), "hit velocities" );
     context->sims = awakeSet->bodySims.data;
     context->staticSims = b3GetSolverSet( world, b3_staticSet )->bodySims.data;
     context->states = awakeSet->bodyStates.data;
@@ -2521,20 +2543,18 @@ bool b3GpuBeginSolve( b3World* world, b3StepContext* context )
     int contactIdCapacity = b3GetIdCapacity( &world->contactIdPool );
     for ( int i = 0; i < workerCount; ++i )
     {
-        b3TaskContext* taskContext = b3Array_Get( world->taskContexts, i );
-        b3SetBitCountAndClear( &taskContext->jointStateBitSet, jointIdCapacity );
-        b3SetBitCountAndClear( &taskContext->hitEventBitSet, contactIdCapacity );
-        taskContext->hasHitEvents = false;
+        b3TaskContext* tc = b3Array_Get( world->taskContexts, i );
+        b3SetBitCountAndClear( &tc->jointStateBitSet, jointIdCapacity );
+        b3SetBitCountAndClear( &tc->hitEventBitSet, contactIdCapacity );
+        tc->hasHitEvents = false;
     }
     gpu->solvedCpuContacts = 0;
     if ( gpu->lost )
     {
-        // (it gave up since the step began: nothing moves in this one)
         b3AddTask( context, b3_taskSolver, &waitForSolveTask, gpu );
         return true;
     }
 
-    // Room for the CPU's contacts. (Convex ones are there when bodies woke up since the step began.)
     int cpuTotal = 0, cpuManifoldTotal = 0;
     for ( int i = 0; i < B3_GRAPH_COLOR_COUNT; ++i )
     {
@@ -2542,30 +2562,35 @@ bool b3GpuBeginSolve( b3World* world, b3StepContext* context )
         cpuTotal += color->convexContacts.count + color->contacts.count;
         cpuManifoldTotal += color->convexContacts.count;
         for ( int j = 0; j < color->contacts.count; ++j )
-        {
             cpuManifoldTotal += color->contacts.data[j].manifoldCount;
-        }
     }
-    // Bodies that woke up as the CPU's contacts began.
     gatherDirty( world, true );
     int lateBodies = gpu->dirtyCount;
-    uint32_t lateAwakeCount = gpu->awakeChanged ? (uint32_t)awakeBodyCount : 0;
     if ( gpu->cpuContactCapacity < cpuTotal )
     {
-        int capacity = growCapacity( gpu->cpuContactCapacity, cpuTotal );
-        gpu->cpuContactIds = growArray( gpu->cpuContactIds, gpu->cpuContactCapacity, capacity, sizeof( int ), 0 );
-        gpu->cpuContactCapacity = capacity;
+        int cap = growCapacity( gpu->cpuContactCapacity, cpuTotal );
+        gpu->cpuContactIds = growArray( gpu->cpuContactIds, gpu->cpuContactCapacity, cap, sizeof( int ), 0 );
+        gpu->cpuContactCapacity = cap;
     }
     uint64_t room = 256 * 5 + (uint64_t)cpuTotal * sizeof( GpuCpuContact ) + (uint64_t)cpuManifoldTotal * sizeof( GpuManifold ) +
-                    (uint64_t)lateBodies * ( sizeof( GpuBodyPose ) + sizeof( GpuBodyProps ) ) + 256 + (uint64_t)lateAwakeCount * 4;
-    bool ok = gpuReserve( d, &gpu->solveUpload, GPU_UPLOAD, room, false );
-    uint64_t constraintCount = (uint64_t)( gpu->contactCapacity + cpuManifoldTotal );
-    ok = ok && gpuReserve( d, &gpu->constraints, GPU_LOCAL, constraintCount * SIZE_CONSTRAINT, false );
-    ok = ok && gpuReserve( d, &gpu->frictionConstraints, GPU_LOCAL, constraintCount * SIZE_FRICTION_CONSTRAINT, false );
-    ok = ok && gpuReserve( d, &gpu->impulses, GPU_LOCAL, constraintCount * SIZE_IMPULSES, false );
-    ok = ok && gpuReserve( d, &gpu->impulsesOut, GPU_READBACK, (uint64_t)b3MaxInt( cpuManifoldTotal, 1 ) * sizeof( GpuCpuImpulse ), false );
-    if ( ok == false )
+                    (uint64_t)lateBodies * ( sizeof( GpuBodyPose ) + sizeof( GpuBodyProps ) ) + 256;
+    uint64_t impulsesRoom = (uint64_t)b3MaxInt( cpuManifoldTotal, 1 ) * sizeof( GpuCpuImpulse );
+    if ( gpu->listOpen && ( gpu->solveUpload.resource == NULL || gpu->solveUpload.size < room ||
+                            gpu->impulsesOut.resource == NULL || gpu->impulsesOut.size < impulsesRoom ) )
     {
+        gpuBarrierToShared( d, &gpu->results[1 - gpu->current] );
+        gpuSubmit( d );
+        gpu->listOpen = false;
+    }
+    if ( gpuReserve( d, &gpu->solveUpload, GPU_UPLOAD, room, false ) == false ||
+         gpuReserve( d, &gpu->impulsesOut, GPU_READBACK, impulsesRoom, false ) == false )
+    {
+        if ( gpu->listOpen )
+        {
+            gpuBarrierToShared( d, &gpu->results[1 - gpu->current] );
+            gpuSubmit( d );
+            gpu->listOpen = false;
+        }
         gpu->lost = true;
         b3AddTask( context, b3_taskSolver, &waitForSolveTask, gpu );
         return true;
@@ -2576,34 +2601,23 @@ bool b3GpuBeginSolve( b3World* world, b3StepContext* context )
     uint64_t cpuManifoldsAt = uploadRoom( &up, (uint64_t)cpuManifoldTotal * sizeof( GpuManifold ) );
     uint64_t latePosesAt = uploadRoom( &up, (uint64_t)lateBodies * sizeof( GpuBodyPose ) );
     uint64_t latePropsAt = uploadRoom( &up, (uint64_t)lateBodies * sizeof( GpuBodyProps ) );
-    uint64_t lateAwakeAt = uploadRoom( &up, (uint64_t)lateAwakeCount * 4 );
     GpuCpuContact* cpuContacts = (GpuCpuContact*)( up.base + cpuContactsAt );
     GpuManifold* cpuManifolds = (GpuManifold*)( up.base + cpuManifoldsAt );
 
-    ColorRange cpuColors[COLOR_COUNT] = { 0 };
     uint32_t cpuCount = 0, cpuManifoldCount = 0;
     for ( int i = 0; i < B3_GRAPH_COLOR_COUNT; ++i )
     {
         const b3GraphColor* color = world->constraintGraph.colors + i;
-        uint32_t gpuColor = i == B3_OVERFLOW_INDEX ? OVERFLOW_COLOR : (uint32_t)i;
-        ColorRange range = { cpuCount, 0 };
         for ( int j = 0; j < color->convexContacts.count + color->contacts.count; ++j )
         {
             int id = j < color->convexContacts.count ? color->convexContacts.data[j]
                                                      : color->contacts.data[j - color->convexContacts.count].contactId;
-            packCpuContact( world, context, id, gpuColor, &cpuManifoldCount, cpuContacts + cpuCount, cpuManifolds );
+            packCpuContact( world, context, id, (uint32_t)i, &cpuManifoldCount, cpuContacts + cpuCount, cpuManifolds );
             gpu->cpuContactIds[cpuCount++] = id;
-        }
-        range.count = cpuCount - range.start;
-        cpuColors[gpuColor] = range;
-        if ( range.count > 0 && gpuColor != OVERFLOW_COLOR )
-        {
-            gpu->colorLimit = b3MaxInt( gpu->colorLimit, i + 1 );
         }
     }
     gpu->solvedCpuContacts = (int)cpuCount;
     gpu->lastCpuContacts = (int)cpuCount;
-
     for ( int i = 0; i < lateBodies; ++i )
     {
         GpuBodyPose pose;
@@ -2613,150 +2627,174 @@ bool b3GpuBeginSolve( b3World* world, b3StepContext* context )
         memcpy( up.base + latePosesAt + (uint64_t)i * sizeof( pose ), &pose, sizeof( pose ) );
         memcpy( up.base + latePropsAt + (uint64_t)i * sizeof( props ), &props, sizeof( props ) );
     }
-    listAwake( world, (uint32_t*)( up.base + lateAwakeAt ), lateAwakeCount );
 
-    lap( gpu, "set up solve" );
-    bool sort = planRegions( gpu, awakeBodyCount );
-    GpuParams params = {
-        .cpuContactCount = cpuCount,
-        .cpuManifoldCount = cpuManifoldCount,
-        .cpuOverflowStart = cpuColors[OVERFLOW_COLOR].start,
-        .cpuOverflowCount = cpuColors[OVERFLOW_COLOR].count,
-    };
+    GpuParams params = { .cpuContactCount = cpuCount, .cpuManifoldCount = cpuManifoldCount };
     writeParams( world, context, 1, params );
 
-    uint32_t allBodies = (uint32_t)world->bodies.count;
-    gpuBegin( d );
-    bindWorld( gpu, 1 );
+    uint32_t maxTiles = ( (uint32_t)awakeBodyCount + TILE_SIZE - 1u ) / TILE_SIZE;
+    if ( gpu->listOpen && cpuCount == 0 && lateBodies == 0 )
+    {
+        // Single-submission fast path: collide and solve stay inside one GPU command list!
+        GpuBuffer paramsSlot1 = gpu->params;
+        paramsSlot1.address += 256;
+        gpuBindParams( d, &paramsSlot1 );
+        gpu->listOpen = false;
+    }
+    else
+    {
+        if ( gpu->listOpen )
+        {
+            gpuBarrierToShared( d, &gpu->results[1 - gpu->current] );
+            gpuSubmit( d );
+            gpu->listOpen = false;
+        }
+        gpuBegin( d );
+        bindWorld( gpu, 1 );
+    }
     if ( lateBodies > 0 )
     {
-        gpuBindStorage( d, 14, &gpu->awakeBodies );
-        dispatchUpload( d, KERNEL_uploadWords, &gpu->solveUpload, lateAwakeAt, lateAwakeCount, 4, 0 );
         dispatchUpload( d, KERNEL_uploadBodyProps, &gpu->solveUpload, latePropsAt, (uint32_t)lateBodies, sizeof( GpuBodyProps ), 0 );
         gpuBarrier( d );
         dispatchUpload( d, KERNEL_uploadBodyPoses, &gpu->solveUpload, latePosesAt, (uint32_t)lateBodies, sizeof( GpuBodyPose ), 0 );
-    }
-    if ( sort )
-    {
         gpuBarrier( d );
-        sortRegions( gpu, (uint32_t)awakeBodyCount );
     }
-    clearBuffer( d, &gpu->bodyColors, 2 * (uint32_t)gpu->bodyCapacity + allBodies );
-    clearBuffer( d, &gpu->claims, COLOR_COUNT * allBodies );
-    clearBuffer( d, &gpu->grid, stretchWords( gpu->regionCount ) );
-    clearBuffer( d, &gpu->unpushed, SIZE_UNPUSHED / 4 * ( (uint32_t)gpu->regionCount * REGION_SIZE + allBodies ) );
-    gpuBarrier( d );
-
-    gpuWrote( d, &gpu->solveUpload, cpuContactsAt, (uint64_t)cpuCount * sizeof( GpuCpuContact ) );
-    gpuWrote( d, &gpu->solveUpload, cpuManifoldsAt, (uint64_t)cpuManifoldCount * sizeof( GpuManifold ) );
-    gpuBindInput( d, 3, &gpu->solveUpload, cpuContactsAt );
-    gpuBindInput( d, 4, &gpu->solveUpload, cpuManifoldsAt );
-    gpuBindStorage( d, 13, &gpu->args );
-    gpuBindStorage( d, 14, &gpu->wakesOut );
     if ( cpuCount > 0 )
     {
+        gpuWrote( d, &gpu->solveUpload, cpuContactsAt, (uint64_t)cpuCount * sizeof( GpuCpuContact ) );
+        gpuWrote( d, &gpu->solveUpload, cpuManifoldsAt, (uint64_t)cpuManifoldCount * sizeof( GpuManifold ) );
+        gpuBindInput( d, 2, &gpu->solveUpload, cpuContactsAt );
+        gpuBindInput( d, 3, &gpu->solveUpload, cpuManifoldsAt );
         gpuPush( d, cpuCount, 0, 0, 0 );
-        gpuDispatch( d, KERNEL_markCpuColors, groupsOf( cpuCount ) );
+        gpuDispatch( d, KERNEL_prepareCpuContacts, groupsOf( cpuCount ) );
         gpuBarrier( d );
     }
+
+    // 1. Tile prefix sum, scatter intra contacts (overflow > 192 spills to boundary!), canonical bitonic sort + 16-color prep
+    gpuBindStorage( d, 13, &gpu->args );
     gpuBarrierFromArgs( d, &gpu->args );
-    gpuDispatch( d, KERNEL_writeTouchingArgs, 1 );
+    gpuDispatch( d, KERNEL_writeSolveArgs, 1u );
     gpuBarrierToArgs( d, &gpu->args );
-    gpuDispatchIndirect( d, KERNEL_keepColors, &gpu->args, 16 * ARGS_TOUCHING );
+
+    gpuDispatch( d, KERNEL_prepTileScan, groupsOf( b3MaxInt( (int)maxTiles, 1 ) ) );
     gpuBarrier( d );
+    dispatchBlellochScan( d, b3MaxInt( (int)maxTiles, 1 ) );
+    gpuDispatch( d, KERNEL_storeTileOffsets, groupsOf( b3MaxInt( (int)maxTiles, 1 ) ) );
+    gpuBarrier( d );
+    gpuDispatchIndirect( d, KERNEL_scatterIntraContacts, &gpu->args, 16 * ARGS_INTRA_RAW );
+    gpuBarrier( d );
+
+    gpuDispatchIndirect( d, KERNEL_prepTiles, &gpu->args, 16 * ARGS_TILES );
+    gpuBarrier( d );
+    // Refresh ARGS_BOUNDARY after spills from both scatterIntraContacts and prepTiles!
     gpuBarrierFromArgs( d, &gpu->args );
-    gpuDispatch( d, KERNEL_writeColorArgs, 1 );
+    gpuDispatch( d, KERNEL_writeSolveArgs, 1u );
     gpuBarrierToArgs( d, &gpu->args );
-    for ( int round = 0; round < gpu->colorRounds; ++round )
+
+    // Deterministic 12-color conflict-free boundary graph coloring (leaves grid[0..17*maxTiles) untouched!).
+    uint32_t bndColorBase = ( 17u * maxTiles + 255u ) & ~255u;
+    gpuPush( d, 0, 0, 0, bndColorBase );
+    gpuDispatch( d, KERNEL_clearBoundaryClaims,
+                 groupsOf( ( 1u + BND_COLOR_COUNT ) * (uint32_t)b3MaxInt( awakeBodyCount, 1 ) ) );
+    gpuDispatchIndirect( d, KERNEL_initBoundaryColors, &gpu->args, 16 * ARGS_BOUNDARY );
+    gpuBarrier( d );
+    for ( uint32_t round = 0; round < BND_COLOR_ROUNDS; ++round )
     {
-        gpuPush( d, 0, (uint32_t)round, 0, 0 );
-        gpuDispatchIndirect( d, KERNEL_proposeColors, &gpu->args, 16 * LIST_UNCOLORED );
+        gpuPush( d, 0, round, 0, bndColorBase );
+        gpuDispatchIndirect( d, KERNEL_proposeBoundaryColors, &gpu->args, 16 * ARGS_BOUNDARY );
         gpuBarrier( d );
-        gpuDispatchIndirect( d, KERNEL_claimColors, &gpu->args, 16 * LIST_UNCOLORED );
+        gpuDispatchIndirect( d, KERNEL_claimBoundaryColors, &gpu->args, 16 * ARGS_BOUNDARY );
         gpuBarrier( d );
     }
-    gpuDispatchIndirect( d, KERNEL_overflowColors, &gpu->args, 16 * LIST_UNCOLORED );
+    gpuDispatchIndirect( d, KERNEL_finishBoundaryColors, &gpu->args, 16 * ARGS_BOUNDARY );
     gpuBarrier( d );
-    gpuDispatchIndirect( d, KERNEL_countStretches, &gpu->args, 16 * ARGS_TOUCHING );
-    gpuBarrier( d );
-    dispatchSums( d, stretchCells( gpu->regionCount ) );
     gpuBarrierFromArgs( d, &gpu->args );
-    gpuDispatch( d, KERNEL_writeColorRanges, 1 );
+    gpuDispatch( d, KERNEL_writeBoundaryColorArgs, 1u );
     gpuBarrierToArgs( d, &gpu->args );
-    gpuDispatchIndirect( d, KERNEL_sortByColor, &gpu->args, 16 * ARGS_TOUCHING );
+    gpuDispatchIndirect( d, KERNEL_scatterBoundaryColors, &gpu->args, 16 * ARGS_BOUNDARY );
     gpuBarrier( d );
-    gpuMark( d, "color" );
+    gpuMark( d, "tile prep" );
     gpuCut( d );
 
-    gpuBindStorage( d, 13, &gpu->awakeBodies );
-    gpuBindStorage( d, 20, &gpu->solverStates );
-    gpuPush( d, allBodies, 0, 0, 0 );
-    gpuDispatch( d, KERNEL_takeBodies, groupsOf( allBodies ) );
-    gpuBarrier( d );
-    gpuDispatchIndirect( d, KERNEL_prepareContacts, &gpu->args, 16 * ARGS_SOLVED );
-    gpuPush( d, cpuCount, 0, 0, 0 );
-    gpuDispatch( d, KERNEL_prepareCpuContacts, groupsOf( cpuCount ) );
-    gpuBarrier( d );
-    gpuMark( d, "prepare" );
-    gpuCut( d );
-
-    uint32_t bodyCount = (uint32_t)awakeBodyCount;
-    for ( int step = 0; step < context->subStepCount; ++step )
+    // 2. Per-substep coupled Tile-LDS TGS-Soft + 12-Color Boundary Gauss-Seidel (scale = 1.0) + Damped Overflow
+    uint32_t subCount = (uint32_t)b3MaxInt( context->subStepCount, 1 );
+    for ( uint32_t sub = 0; sub < subCount; ++sub )
     {
-        gpuPush( d, bodyCount, (uint32_t)step, 0, 0 );
-        gpuDispatch( d, KERNEL_integrateVelocities, groupsOf( bodyCount ) );
+        gpuDispatchIndirect( d, KERNEL_applyBoundaryWarmStart, &gpu->args, 16 * ARGS_BOUNDARY );
         gpuBarrier( d );
-        gpuMark( d, "integrate" );
-        dispatchColors( gpu, KERNEL_pushContacts, KERNEL_pushOverflow, cpuColors );
-        gpuMark( d, "push" );
-        // (the bodies of a region by itself: with its contacts)
-        gpuPush( d, bodyCount, 0, 0, 0 );
-        gpuDispatch( d, KERNEL_integratePositions, groupsOf( bodyCount ) );
-        dispatchRegions( gpu, KERNEL_solveRegions );
-        gpuBarrier( d );
-        gpuMark( d, "regions" );
-        dispatchColors( gpu, KERNEL_relaxContacts, KERNEL_relaxOverflow, cpuColors );
-        gpuMark( d, "relax" );
-        gpuCut( d );
-    }
-    for ( int i = 0; gpu->restitution && i < world->restitutionIterations; ++i )
-    {
-        dispatchColors( gpu, KERNEL_restituteContacts, KERNEL_restituteOverflow, cpuColors );
-        dispatchRegions( gpu, KERNEL_restituteRegions );
-        gpuBarrier( d );
-    }
 
+        gpuPush( d, 0, sub, 1u, 0 );
+        gpuDispatchIndirect( d, KERNEL_tileSubstep, &gpu->args, 16 * ARGS_TILES );
+        gpuBarrier( d );
+
+        for ( uint32_t col = 0; col < BND_COLOR_COUNT; ++col )
+        {
+            gpuPush( d, 0, 0, col, 0 );
+            gpuDispatchIndirect( d, KERNEL_boundaryPushColor, &gpu->args, 16 * ( ARGS_BND_COLOR + col ) );
+            gpuBarrier( d );
+        }
+        gpuDispatchIndirect( d, KERNEL_boundaryPushOverflow, &gpu->args, 16 * ( ARGS_BND_COLOR + BND_COLOR_COUNT ) );
+        gpuBarrier( d );
+
+        gpuPush( d, 0, sub, 2u, 0 );
+        gpuDispatchIndirect( d, KERNEL_tileSubstep, &gpu->args, 16 * ARGS_TILES );
+        gpuBarrier( d );
+
+        for ( uint32_t col = 0; col < BND_COLOR_COUNT; ++col )
+        {
+            gpuPush( d, 0, 0, col, 0 );
+            gpuDispatchIndirect( d, KERNEL_boundaryRelaxColor, &gpu->args, 16 * ( ARGS_BND_COLOR + col ) );
+            gpuBarrier( d );
+        }
+        gpuDispatchIndirect( d, KERNEL_boundaryRelaxOverflow, &gpu->args, 16 * ( ARGS_BND_COLOR + BND_COLOR_COUNT ) );
+        gpuBarrier( d );
+        gpuPush( d, 0, 0, 0u, 0 );
+        gpuDispatchIndirect( d, KERNEL_applyBoundaryDelta, &gpu->args, 16 * ARGS_ACTIVE );
+        gpuBarrier( d );
+    }
+    gpuMark( d, "solve" );
+
+    if ( gpu->restitution )
+    {
+        for ( int r = 0; r < world->restitutionIterations; ++r )
+        {
+            gpuDispatchIndirect( d, KERNEL_restituteBouncy, &gpu->args, 16 * ARGS_BOUNCY );
+            gpuBarrier( d );
+            gpuPush( d, 0, 0, 0u, 0 );
+            gpuDispatchIndirect( d, KERNEL_applyBoundaryDelta, &gpu->args, 16 * ARGS_ACTIVE );
+            gpuBarrier( d );
+        }
+    }
     gpuMark( d, "restitution" );
+    gpuCut( d );
 
-    gpuBindStorage( d, 14, &gpu->motionsOut );
+    // 3. Store surviving impulses into warmCurr ping-pong table + wake sleeping + hits
+    gpuBindStorage( d, 13, &gpu->wakesOut );
     gpuBindStorage( d, 15, &gpu->hitsOut );
-    gpuDispatchIndirect( d, KERNEL_storeImpulses, &gpu->args, 16 * ARGS_SOLVED );
-    gpuBindStorage( d, 14, &gpu->impulsesOut );
-    gpuPush( d, cpuManifoldCount, 0, 0, 0 );
-    gpuDispatch( d, KERNEL_storeCpuImpulses, groupsOf( cpuManifoldCount ) );
+    gpuDispatchIndirect( d, KERNEL_storeWarmAndEvents, &gpu->args, 16 * ARGS_CONSTRAINTS );
+    if ( cpuManifoldCount > 0 )
+    {
+        gpuBindStorage( d, 14, &gpu->impulsesOut );
+        gpuPush( d, cpuManifoldCount, 0, 0, 0 );
+        gpuDispatch( d, KERNEL_storeCpuImpulses, groupsOf( cpuManifoldCount ) );
+    }
     gpuBarrier( d );
     gpuMark( d, "store" );
 
-    uint32_t allShapes = (uint32_t)world->shapes.count;
+    // 4. Active-only finish bodies + shapes
+    gpuBindStorage( d, 13, &gpu->args );
     gpuBindStorage( d, 14, &gpu->results[1 - gpu->current] );
     gpuBindStorage( d, 15, &gpu->fastOut );
-    gpuPush( d, bodyCount, 0, 0, 0 );
-    gpuDispatch( d, KERNEL_startWays, groupsOf( bodyCount ) );
-    gpuDispatch( d, KERNEL_finishBodies, groupsOf( bodyCount ) );
+    gpuDispatchIndirect( d, KERNEL_startWays, &gpu->args, 16 * ARGS_ACTIVE );
+    gpuDispatchIndirect( d, KERNEL_finishBodies, &gpu->args, 16 * ARGS_ACTIVE );
     gpuBarrier( d );
-    gpuBindStorage( d, 14, &gpu->boxesOut );
-    gpuPush( d, allShapes, 0, 0, 0 );
-    gpuDispatch( d, KERNEL_finishShapes, groupsOf( allShapes ) );
+    gpuDispatchIndirect( d, KERNEL_finishShapes, &gpu->args, 16 * ARGS_ACTIVE );
     gpuBarrier( d );
     gpuMark( d, "finish" );
-    gpuCut( d );
 
-    // Those that moved so far that they may have passed through something.
-    gpuBindStorage( d, 13, &gpu->args );
+    // 5. Continuous sweep for fast bodies
     gpuBarrierFromArgs( d, &gpu->args );
-    gpuDispatch( d, KERNEL_writeSweepArgs, 1 );
+    gpuDispatch( d, KERNEL_writeSweepArgs, 1u );
     gpuBarrierToArgs( d, &gpu->args );
-    gpuBindStorage( d, 13, &gpu->awakeBodies );
     gpuBindInput( d, 0, &gpu->hullData, 0 );
     gpuBindInput( d, 1, &gpu->staticNodes, 0 );
     if ( world->broadPhase.trees[b3_staticBody].proxyCount > 0 )
@@ -2767,37 +2805,38 @@ bool b3GpuBeginSolve( b3World* world, b3StepContext* context )
     gpuBindStorage( d, 14, &gpu->results[1 - gpu->current] );
     gpuDispatchIndirect( d, KERNEL_stopBodies, &gpu->args, 16 * ARGS_FAST_BODIES );
     gpuBarrier( d );
-    gpuBindStorage( d, 14, &gpu->boxesOut );
     gpuDispatchIndirect( d, KERNEL_finishFastShapes, &gpu->args, 16 * ARGS_FAST_SHAPES );
     gpuBarrier( d );
     gpuMark( d, "sweep" );
-    gpuCut( d );
-    // (who could sleep, for the next step: b3GpuPlanStep asks)
+
     if ( mayRest( world, gpu->step + 1 ) )
     {
-        gpuPush( d, bodyCount, 0, 0, 0 );
-        gpuDispatch( d, KERNEL_startIslands, groupsOf( bodyCount ) );
+        gpuBindStorage( d, 13, &gpu->awakeBodies );
+        gpuPush( d, (uint32_t)awakeBodyCount, 0, 0, 0 );
+        gpuDispatch( d, KERNEL_startIslands, groupsOf( (uint32_t)awakeBodyCount ) );
         gpuBarrier( d );
-        gpuDispatchIndirect( d, KERNEL_joinIslands, &gpu->args, 16 * ARGS_POOL );
+        gpuBindStorage( d, 13, &gpu->args );
+        gpuDispatchIndirect( d, KERNEL_joinIslands, &gpu->args, 16 * ARGS_CONSTRAINTS );
         gpuBarrier( d );
-        gpuDispatch( d, KERNEL_markRestless, groupsOf( bodyCount ) );
+        gpuBindStorage( d, 13, &gpu->awakeBodies );
+        gpuDispatch( d, KERNEL_markRestless, groupsOf( (uint32_t)awakeBodyCount ) );
         gpuBarrier( d );
-        gpuDispatch( d, KERNEL_countRestful, groupsOf( bodyCount ) );
+        gpuDispatch( d, KERNEL_countRestful, groupsOf( (uint32_t)awakeBodyCount ) );
         gpuBarrier( d );
     }
+
     gpuBindStorage( d, 14, &gpu->countersOut );
-    gpuDispatch( d, KERNEL_storeCounters, COUNTER_COUNT / 64 );
+    gpuPush( d, COUNTER_COUNT, 0, 0, 0 );
+    gpuDispatch( d, KERNEL_storeCounters, groupsOf( COUNTER_COUNT ) );
     gpuMark( d, "islands" );
+
     gpuFetch( d, &gpu->countersOut, COUNTER_COUNT * 4 );
-    gpuFetchStamped( d, &gpu->results[1 - gpu->current], (uint64_t)allBodies * sizeof( b3GpuPose ), sizeof( b3GpuPose ),
-                     offsetof( b3GpuPose, step ), gpu->step );
-    gpuFetchStamped( d, &gpu->boxesOut, (uint64_t)allShapes * sizeof( GpuAabb ), sizeof( GpuAabb ), offsetof( GpuAabb, moved ),
-                     gpu->step + 1 );
     gpuFetch( d, &gpu->fastOut, (uint64_t)b3MinInt( awakeBodyCount, FAST_FETCHED ) * sizeof( GpuFastBody ) );
     gpuFetch( d, &gpu->hitsOut, MOST_HITS * sizeof( GpuHit ) );
-    gpuFetch( d, &gpu->motionsOut, MOST_MOTIONS * sizeof( GpuMotion ) );
     gpuFetch( d, &gpu->wakesOut, MOST_WAKES * 4 );
-    gpuFetch( d, &gpu->impulsesOut, (uint64_t)cpuManifoldCount * sizeof( GpuCpuImpulse ) );
+    if ( cpuManifoldCount > 0 )
+        gpuFetch( d, &gpu->impulsesOut, (uint64_t)cpuManifoldCount * sizeof( GpuCpuImpulse ) );
+    gpuBarrierToShared( d, &gpu->results[1 - gpu->current] );
     gpuSubmit( d );
 
     world->profile.solverSetup = b3GetMilliseconds( setupTicks );
@@ -2805,8 +2844,8 @@ bool b3GpuBeginSolve( b3World* world, b3StepContext* context )
     context->constraintTicks = b3GetTicks();
     if ( gpu->paced )
     {
-        waitForSolveTask( gpu );  // (this thread: a worker would be missed for so long)
-        b3AddTask( context, b3_taskSolver, &nothingTask, gpu );  // (a stage has one at least)
+        waitForSolveTask( gpu );
+        b3AddTask( context, b3_taskSolver, &nothingTask, gpu );
     }
     else
     {
@@ -2815,14 +2854,15 @@ bool b3GpuBeginSolve( b3World* world, b3StepContext* context )
     return true;
 }
 
-// (before the last step. None for bodies that weren't awake)
-static b3BodyVelocity velocityBefore( const b3GpuWorld* gpu, int bodyId )
+static b3BodyVelocity velocityBefore( b3World* world, int bodyId )
 {
-    const b3GpuPose* before = (const b3GpuPose*)gpu->results[1 - gpu->current].mapped + bodyId;
-    return before->step == gpu->resultStep - 1 ? ( b3BodyVelocity ){ before->v, before->w } : ( b3BodyVelocity ){ 0 };
+    const b3GpuWorld* gpu = world->gpu;
+    const b3GpuPose* before = ensureResultsStaged( world, 1 - gpu->current );
+    if ( before == NULL || bodyId >= gpu->resultsStageCap[1 - gpu->current] )
+        return ( b3BodyVelocity ){ 0 };
+    return before[bodyId].step == gpu->resultStep - 1 ? ( b3BodyVelocity ){ before[bodyId].v, before[bodyId].w } : ( b3BodyVelocity ){ 0 };
 }
 
-// The impulses of the contacts the CPU found, for their next warm start.
 static void readCpuImpulses( b3World* world, b3StepContext* context )
 {
     b3GpuWorld* gpu = world->gpu;
@@ -2850,14 +2890,11 @@ static void readCpuImpulses( b3World* world, b3StepContext* context )
         }
         if ( hit && ( contact->flags & b3_simEnableHitEvent ) != 0 )
         {
-            // (b3BeginBullets makes the events)
             for ( int side = 0; side < 2; ++side )
             {
                 const b3Body* body = world->bodies.data + contact->edges[side].bodyId;
                 if ( body->setIndex == b3_awakeSet )
-                {
-                    context->hitVelocities[body->localIndex] = velocityBefore( gpu, contact->edges[side].bodyId );
-                }
+                    context->hitVelocities[body->localIndex] = velocityBefore( world, contact->edges[side].bodyId );
             }
             b3SetBit( &taskContext->hitEventBitSet, (uint32_t)contact->contactId );
             taskContext->hasHitEvents = true;
@@ -2865,8 +2902,7 @@ static void readCpuImpulses( b3World* world, b3StepContext* context )
     }
 }
 
-// What each pass took, on average over a second's steps.
-static void printPassTimes( b3GpuWorld* gpu, int between, int colors, int regionColors )
+static void printPassTimes( b3GpuWorld* gpu, const uint32_t* c )
 {
     static struct { const char* name; float ms; } sums[32];
     static int count, steps;
@@ -2874,45 +2910,22 @@ static void printPassTimes( b3GpuWorld* gpu, int between, int colors, int region
     for ( int i = 0; i < s->markCount; ++i )
     {
         int k = 0;
-        while ( k < count && strcmp( sums[k].name, s->markNames[i] ) != 0 )
-        {
-            k += 1;
-        }
-        if ( k == count )
-        {
-            sums[count++].name = s->markNames[i];
-        }
+        while ( k < count && strcmp( sums[k].name, s->markNames[i] ) != 0 ) k += 1;
+        if ( k == count ) sums[count++].name = s->markNames[i];
         sums[k].ms += s->markMs[i];
     }
-    if ( ++steps < 60 )
-    {
-        return;
-    }
+    if ( ++steps < 30 ) return;
     float total = 0.0f;
+    for ( int k = 0; k < count; ++k ) total += sums[k].ms;
+    printf( "gpu step: %.3f ms, active %u, tiles %u, frozen %u, large %u, cell %.3f, contacts %u (intra %u, bnd %u, bndOv %u, rQ %u, bQ %u, hullQ %u, warm %u):",
+            total / steps, c[CTR_ACTIVE], c[CTR_TILES], c[CTR_FROZEN], c[CTR_LARGE], gpu->cellSize, c[CTR_CONSTRAINTS], c[CTR_INTRA_RAW],
+            c[CTR_BOUNDARY], c[CTR_BND_COLOR_SIZE + BND_COLOR_COUNT], c[CTR_ROUND_QUEUE], c[CTR_BOX_QUEUE], c[CTR_HULL_QUEUE], c[CTR_WARM_USED] );
     for ( int k = 0; k < count; ++k )
     {
-        total += sums[k].ms;
-    }
-    printf( "gpu step: %.2f ms, %d resting and %d frozen bodies, %d contacts, %d solved, %d between %d regions, %d colors, %d within, + %d:", total / steps, gpu->restingCount, s->frozen, s->gpuContacts, s->solved,
-            between, gpu->regionCount, colors, regionColors, s->overflow );
-    for ( int k = 0; k < count; ++k )
-    {
-        printf( " %s %.2f", sums[k].name, sums[k].ms / steps );
+        printf( " %s %.3f", sums[k].name, sums[k].ms / steps );
         sums[k].ms = 0.0f;
     }
-    const uint32_t* counters = gpu->countersOut.mapped;
-    printf( "\n  by color" );
-    for ( int i = 0; i < COLOR_COUNT; ++i )
-    {
-        printf( " %d/%d", (int)( counters[COUNTER_COLOR_SIZE + i] - counters[COUNTER_BETWEEN_SIZE + i] ), (int)counters[COUNTER_BETWEEN_SIZE + i] );
-    }
-    printf( " (within/between regions)\n  cpu" );
-    for ( int i = 0; i < gpu->lapCount; ++i )
-    {
-        printf( " %s %.2f,", gpu->laps[i].name, gpu->laps[i].ms / steps );
-        gpu->laps[i].ms = 0.0f;
-    }
-    printf( " (fast bodies: %d, stopped %d, for the CPU %d)\n", s->fast, s->swept, s->finished );
+    printf( "\n" );
     fflush( stdout );
     steps = 0;
 }
@@ -2924,113 +2937,101 @@ void b3GpuFinishSolve( b3World* world, b3StepContext* context )
     gpu->hitCount = 0;
     gpu->fastCount = 0;
     b3AtomicStoreInt( &gpu->bulletCount, 0 );
-    if ( gpu->lost )
-    {
-        giveUp( world );
-        return;
-    }
-    gpu->current = 1 - gpu->current;
-    gpu->resultStep = gpu->step;
-    // (all: b3GpuSyncBody sees who isn't awake)
-    for ( int i = 0; i < world->bodies.count; ++i )
-    {
-        world->gpuTouched.stale[i].value = 1;
-    }
-    b3AtomicStoreInt( &world->gpuTouched.treesStale, 1 );
-    readCpuImpulses( world, context );
+    if ( gpu->lost ) { giveUp( world ); return; }
 
-    const uint32_t* counters = gpu->countersOut.mapped;
-    gpu->hitCount = b3MinInt( (int)counters[COUNTER_HITS], MOST_HITS );
-    gpu->fastCount = (int)counters[COUNTER_FAST];
+    gpu->current = 1 - gpu->current;
+    gpu->warmCurr = 1 - gpu->warmCurr;
+    gpu->resultStep = gpu->step;
+    gpu->resultsSlotStep[gpu->current] = gpu->step;
+    b3AtomicStoreInt( &gpu->resultsStageStep[gpu->current], 0 );
+    b3AtomicStoreInt( &gpu->boxesStageStep, 0 );
+    // O(1) stale invalidation via monotonic epoch (replaces O(N) loop over all bodies!)
+    int nextEpoch = world->gpuTouched.gpuEpoch + 1;
+    if ( nextEpoch <= 0 )
+    {
+        memset( world->gpuTouched.stale, 0, (size_t)gpu->bodyCapacity * sizeof( b3AtomicInt ) );
+        nextEpoch = 1;
+    }
+    world->gpuTouched.gpuEpoch = nextEpoch;
+    b3AtomicStoreInt( &world->gpuTouched.treesStale, 1 );
+
+    const uint32_t* c = gpu->countersOut.mapped;
+    if ( c[CTR_WARM_WRITTEN] > (uint32_t)gpu->constraintCapacity )
+    {
+        gpu->warmCleared[1 - gpu->warmCurr] = false;
+        gpu->warmWritten[1 - gpu->warmCurr] = 0;
+    }
+    else
+    {
+        gpu->warmWritten[1 - gpu->warmCurr] = c[CTR_WARM_WRITTEN];
+    }
+    gpu->lastContacts = (int)c[CTR_CONSTRAINTS];
+    {
+        uint32_t maxQ = c[CTR_CONSTRAINTS];
+        if ( c[CTR_BOX_QUEUE] > maxQ ) maxQ = c[CTR_BOX_QUEUE];
+        if ( c[CTR_ROUND_QUEUE] > maxQ ) maxQ = c[CTR_ROUND_QUEUE];
+        if ( c[CTR_HULL_QUEUE] > maxQ ) maxQ = c[CTR_HULL_QUEUE];
+        if ( c[CTR_INTRA_RAW] > maxQ ) maxQ = c[CTR_INTRA_RAW];
+        if ( c[CTR_BOUNDARY] > maxQ ) maxQ = c[CTR_BOUNDARY];
+        gpu->lastMaxQueue = (int)maxQ;
+    }
+    gpu->hitCount = b3MinInt( (int)c[CTR_HITS], (int)MOST_HITS );
+    gpu->fastCount = (int)c[CTR_FAST];
     if ( gpu->fastCount > FAST_FETCHED && gpuFetchNow( gpu->device, &gpu->fastOut, (uint64_t)gpu->fastCount * sizeof( GpuFastBody ) ) == false )
     {
         gpu->fastCount = FAST_FETCHED;
         gpu->lost = true;
     }
-    gpu->restingCount = (int)counters[COUNTER_RESTING];
-    gpu->movingCount = (int)counters[COUNTER_MOVING];
-    gpu->restfulCount = (int)counters[COUNTER_RESTFUL];
-    gpu->cellSize = findCellSize( counters + COUNTER_SIZES );
-    gpu->motionCount = b3MinInt( (int)counters[COUNTER_MOTIONS], MOST_MOTIONS );
-    gpu->wakeCount = b3MinInt( (int)counters[COUNTER_WAKES], MOST_WAKES );
-    gpu->poolHigh = (int)counters[COUNTER_POOL_HIGH];
-    gpu->poolFree = (int)counters[COUNTER_POOL_FREE];
-    if ( counters[COUNTER_DROPPED] > 0 )
+    // Pre-stage on single thread before readCpuImpulses and parallel Box3D finalize tasks.
+    if ( gpu->fastCount > 0 || gpu->hitCount > 0 || gpu->solvedCpuContacts > 0 )
+        ensureResultsStaged( world, 1 - gpu->current );
+    if ( gpu->fastCount > 0 )
     {
-        gpu->contactCapacity = b3MaxInt( 2 * gpu->contactCapacity, gpu->contactCapacity + 2 * (int)counters[COUNTER_DROPPED] );
+        ensureResultsStaged( world, gpu->current );
+        ensureBoxesStaged( world );
+    }
+    readCpuImpulses( world, context );
+    gpu->restingCount = (int)c[CTR_RESTING];
+    gpu->movingCount = (int)c[CTR_MOVING];
+    gpu->restfulCount = (int)c[CTR_RESTFUL];
+    gpu->frozenCount = (int)c[CTR_FROZEN];
+    gpu->wakeCount = b3MinInt( (int)c[CTR_WAKES], (int)MOST_WAKES );
+    if ( c[CTR_SIZES] > 0 || c[CTR_ACTIVE] > 0 )
+    {
+        float nextCell = findCellSize( c + CTR_SIZES );
+        if ( ( c[CTR_LARGE] > MOST_LARGE_SHAPES && nextCell > gpu->cellSize ) ||
+             nextCell > gpu->cellSize * 1.15f || nextCell < gpu->cellSize * 0.7f )
+        {
+            gpu->cellSize = nextCell;
+            gpu->frozenDirty = true;
+        }
+    }
+    if ( c[CTR_DROPPED] > 0 )
+    {
+        gpu->constraintCapacity = b3MaxInt( 2 * gpu->constraintCapacity, gpu->constraintCapacity + 2 * (int)c[CTR_DROPPED] );
         gpu->findAll = true;
     }
 
-    // (only so many colors are dispatched: a few more than there were)
-    int colorCount = 0, regionColorCount = 0;
-    for ( int i = 0; i < COLOR_COUNT; ++i )
-    {
-        gpu->colorSizes[i] = (int)counters[COUNTER_COLOR_SIZE + i];
-        gpu->betweenSizes[i] = (int)counters[COUNTER_BETWEEN_SIZE + i];
-    }
-    for ( int i = 0; i < OVERFLOW_COLOR; ++i )
-    {
-        uint32_t between = counters[COUNTER_BETWEEN_SIZE + i];
-        colorCount = between > 0 ? i + 1 : colorCount;
-        regionColorCount = counters[COUNTER_COLOR_SIZE + i] > between ? i + 1 : regionColorCount;
-    }
-    int overflow = (int)counters[COUNTER_COLOR_SIZE + OVERFLOW_COLOR];
-    gpu->colorLimit = overflow > 0 ? OVERFLOW_COLOR : b3MinInt( colorCount + 3, OVERFLOW_COLOR );
-    gpu->regionColorLimit = overflow > 0 ? OVERFLOW_COLOR : b3MinInt( regionColorCount + 3, OVERFLOW_COLOR );
-    gpu->colorRounds = overflow > 0 ? 24 : 8;
-
-    double work = (double)counters[COUNTER_SOLVED] * b3MaxInt( colorCount, regionColorCount );
-    bool useRegions = gpu->forceRegions != 0 ? gpu->forceRegions > 0 : work > ( gpu->useRegions ? REGIONS_UNTIL : REGIONS_FROM );
-    if ( useRegions != gpu->useRegions )
-    {
-        // (all contacts get new colors)
-        gpu->useRegions = useRegions;
-        gpu->nextSort = 0;
-        gpu->colorLimit = OVERFLOW_COLOR;
-        gpu->regionColorLimit = OVERFLOW_COLOR;
-        gpu->colorRounds = 24;
-    }
-
-    if ( (int)counters[COUNTER_MOTIONS] > MOST_MOTIONS )
-    {
-        gpu->motionSpeed *= 1.25f;
-    }
-    else if ( (int)counters[COUNTER_MOTIONS] < MOST_MOTIONS / 2 )
-    {
-        gpu->motionSpeed = b3MaxFloat( gpu->motionSpeed / 1.25f, gpu->slowestMotion );
-    }
-
     b3GpuStats* s = &gpu->stats;
-    int collided = 0;
-    for ( int i = 0; i < NARROW_PHASE_COUNT; ++i )
-    {
-        collided += (int)counters[i];
-    }
-    s->gpuContacts = gpu->poolHigh - gpu->poolFree;
+    s->gpuContacts = (int)c[CTR_CONSTRAINTS];
     s->cpuContacts = gpu->solvedCpuContacts;
-    s->solved = (int)counters[COUNTER_SOLVED];
-    s->recycled = s->gpuContacts - collided;
+    s->solved = (int)c[CTR_CONSTRAINTS];
+    s->recycled = (int)c[CTR_WARM_USED];
     s->finished = gpu->fastCount;
-    s->fast = (int)counters[COUNTER_FAST_BODIES];
-    s->swept = (int)counters[COUNTER_SWEPT];
-    s->frozen = (int)counters[COUNTER_FROZEN];
-    s->added = (int)counters[COUNTER_ADDED];
-    s->colors = b3MaxInt( colorCount, regionColorCount );
-    s->overflow = overflow;
+    s->fast = (int)c[CTR_FAST_BODIES];
+    s->swept = (int)c[CTR_SWEPT];
+    s->frozen = (int)c[CTR_FROZEN];
+    s->added = (int)c[CTR_BOUNDARY];
+    s->colors = 16;
+    s->overflow = (int)c[CTR_BOUNDARY];
     float idle = gpuTakeIdle( gpu->device );
     s->idle = gpu->paced ? idle : 0.0f;
     s->markCount = gpuGetMarks( gpu->device, s->markNames, s->markMs, 32 );
-    if ( gpu->printTimes )
-    {
-        printPassTimes( gpu, (int)counters[COUNTER_BETWEEN], colorCount, regionColorCount );
-    }
+    if ( gpu->printTimes ) printPassTimes( gpu, c );
     lap( gpu, "take results" );
 }
 
-int b3GpuGetFinalizeCount( const b3World* world )
-{
-    return world->gpu->fastCount;
-}
+int b3GpuGetFinalizeCount( const b3World* world ) { return world->gpu->fastCount; }
 
 int b3GpuPrepareFinalize( b3StepContext* context, int i )
 {
@@ -3039,8 +3040,10 @@ int b3GpuPrepareFinalize( b3StepContext* context, int i )
     const GpuFastBody* fast = (const GpuFastBody*)gpu->fastOut.mapped + i;
     int id = (int)fast->id;
     b3Body* body = world->bodies.data + id;
-    // Where it was before the step, then how it moved in it.
-    applyResult( world, body, (const b3GpuPose*)gpu->results[1 - gpu->current].mapped + id );
+    int prevSlot = 1 - gpu->current;
+    if ( gpu->resultsStage[prevSlot] != NULL && id < gpu->resultsStageCap[prevSlot] &&
+         gpu->resultsStage[prevSlot][id].step == gpu->resultStep - 1 )
+        applyResult( world, body, gpu->resultsStage[prevSlot] + id );
     b3BodyState* state = context->states + body->localIndex;
     uint32_t flags = state->flags | ( fast->state.flags & b3_isSpeedCapped );
     *state = fast->state;
@@ -3055,25 +3058,25 @@ void b3GpuTakeFinalized( b3World* world, int simIndex )
     const b3BodySim* sim = awakeSet->bodySims.data + simIndex;
     const b3BodyState* state = awakeSet->bodyStates.data + simIndex;
     const b3Body* body = world->bodies.data + sim->bodyId;
-    b3GpuPose* result = (b3GpuPose*)gpu->results[gpu->current].mapped + sim->bodyId;
-    *result = ( b3GpuPose ){
-        sim->transform.q, sim->transform.p, gpu->resultStep, state->linearVelocity, body->sleepTime, state->angularVelocity,
-        sim->flags | POSE_IS_NEWS };
-    world->gpuTouched.bodies[sim->bodyId] = 1;
-    b3AtomicStoreInt( world->gpuTouched.stale + sim->bodyId, 0 );
-    if ( ( sim->flags & ( b3_isBullet | b3_isFast ) ) == ( b3_isBullet | b3_isFast ) )
+    if ( gpu->resultsStage[gpu->current] != NULL && sim->bodyId < gpu->resultsStageCap[gpu->current] )
     {
-        // (b3SolveContinuous is still to come)
-        b3AtomicFetchAddInt( &gpu->bulletCount, 1 );
+        b3GpuPose* result = gpu->resultsStage[gpu->current] + sim->bodyId;
+        *result = ( b3GpuPose ){
+            sim->transform.q, sim->transform.p, gpu->resultStep, state->linearVelocity, body->sleepTime, state->angularVelocity,
+            sim->flags | POSE_IS_NEWS };
     }
+    world->gpuTouched.bodies[sim->bodyId] = 1;
+    for ( int shapeId = body->headShapeId; shapeId != B3_NULL_INDEX; shapeId = world->shapes.data[shapeId].nextShapeId )
+        world->gpuTouched.shapes[shapeId] |= b3_gpuTouchBounds;
+    gpu->props[sim->bodyId].id = UINT32_MAX;
+    b3AtomicStoreInt( world->gpuTouched.stale + sim->bodyId, world->gpuTouched.gpuEpoch );
+    if ( ( sim->flags & ( b3_isBullet | b3_isFast ) ) == ( b3_isBullet | b3_isFast ) )
+        b3AtomicFetchAddInt( &gpu->bulletCount, 1 );
 }
 
 bool b3GpuKeepsBounds( b3World* world, int shapeId )
 {
-    if ( b3GpuIsStepping( world ) == false )
-    {
-        return false;
-    }
+    if ( b3GpuIsStepping( world ) == false ) return false;
     world->gpu->treeDue[shapeId] = 1;
     return true;
 }
@@ -3089,13 +3092,10 @@ void b3GpuEndFinalize( b3World* world )
         {
             const b3Body* body = world->bodies.data + fast[i].id;
             if ( ( body->flags & b3_isBullet ) != 0 )
-            {
                 b3GpuTakeFinalized( world, body->localIndex );
-            }
         }
     }
     gpu->fastCount = 0;
-    // (those of the finalize tasks aren't all)
     b3Array_Clear( world->bodyMoveEvents );
     world->gpuTouched.eventsDue = gpu->lost == false;
     lap( gpu, "end finalize" );
@@ -3106,10 +3106,9 @@ static b3ShapeId makeShapeId( const b3World* world, uint32_t id )
     return ( b3ShapeId ){ (int)id + 1, world->worldId, world->shapes.data[id].generation };
 }
 
-static b3ContactHitEvent makeHit( const b3World* world, const GpuHit* hit )
+static b3ContactHitEvent makeHit( b3World* world, const GpuHit* hit )
 {
-    const b3GpuWorld* gpu = world->gpu;
-    b3BodyVelocity a = velocityBefore( gpu, (int)hit->bodyA ), b = velocityBefore( gpu, (int)hit->bodyB );
+    b3BodyVelocity a = velocityBefore( world, (int)hit->bodyA ), b = velocityBefore( world, (int)hit->bodyB );
     return ( b3ContactHitEvent ){
         .shapeIdA = makeShapeId( world, hit->shapeA ),
         .shapeIdB = makeShapeId( world, hit->shapeB ),
@@ -3129,42 +3128,28 @@ void b3GpuAddHits( b3World* world, b3StepContext* context )
 {
     B3_UNUSED( context );
     b3GpuWorld* gpu = world->gpu;
-    if ( gpu == NULL || gpu->stepping == false || gpu->hitsApart )
-    {
-        return;
-    }
+    if ( gpu == NULL || gpu->stepping == false || gpu->hitsApart ) return;
     const GpuHit* hits = gpu->hitsOut.mapped;
     for ( int i = 0; i < gpu->hitCount; ++i )
-    {
         b3Array_Push( world->contactHitEvents, makeHit( world, hits + i ) );
-    }
 }
 
 void b3World_KeepGpuHits( b3WorldId worldId, bool apart )
 {
     b3World* world = b3GetUnlockedWorldFromId( worldId );
-    if ( world != NULL && world->gpu != NULL )
-    {
-        world->gpu->hitsApart = apart;
-    }
+    if ( world != NULL && world->gpu != NULL ) world->gpu->hitsApart = apart;
 }
-
 int b3World_GetGpuHitCount( b3WorldId worldId )
 {
     const b3World* world = b3GetUnlockedWorldFromId( worldId );
     return world != NULL && world->gpu != NULL && world->gpu->hitsApart ? world->gpu->hitCount : 0;
 }
-
 bool b3World_GetGpuHit( b3WorldId worldId, int index, b3ContactHitEvent* event )
 {
-    const b3World* world = b3GetUnlockedWorldFromId( worldId );
+    b3World* world = b3GetUnlockedWorldFromId( worldId );
     const GpuHit* hit = (const GpuHit*)world->gpu->hitsOut.mapped + index;
-    // (its shapes may be gone since)
     const b3Shape* shapes = world->shapes.data;
-    if ( shapes[hit->shapeA].id != (int)hit->shapeA || shapes[hit->shapeB].id != (int)hit->shapeB )
-    {
-        return false;
-    }
+    if ( shapes[hit->shapeA].id != (int)hit->shapeA || shapes[hit->shapeB].id != (int)hit->shapeB ) return false;
     *event = makeHit( world, hit );
     return true;
 }
@@ -3179,16 +3164,11 @@ void b3World_SetGpuPace( b3WorldId worldId, float ms )
         gpuHurry( world->gpu->device, false );
     }
 }
-
 void b3World_HurryGpu( b3WorldId worldId )
 {
-    b3World* world = b3GetWorldFromId( worldId );  // (it may be stepping)
-    if ( world != NULL && world->gpu != NULL )
-    {
-        gpuHurry( world->gpu->device, true );
-    }
+    b3World* world = b3GetWorldFromId( worldId );
+    if ( world != NULL && world->gpu != NULL ) gpuHurry( world->gpu->device, true );
 }
-
 void b3World_SetGpuMotionSpeed( b3WorldId worldId, float minSpeed )
 {
     b3World* world = b3GetUnlockedWorldFromId( worldId );
@@ -3198,27 +3178,62 @@ void b3World_SetGpuMotionSpeed( b3WorldId worldId, float minSpeed )
         world->gpu->motionSpeed = b3MaxFloat( world->gpu->motionSpeed, minSpeed );
     }
 }
-
 int b3World_GetGpuMotions( b3WorldId worldId, b3GpuMotion* motions, int capacity )
 {
+    B3_UNUSED( worldId ); B3_UNUSED( motions ); B3_UNUSED( capacity );
+    return 0;
+}
+
+bool b3World_HasGpuPoses( b3WorldId worldId )
+{
+    const b3World* world = b3GetUnlockedWorldFromId( worldId );
+    return world != NULL && world->gpu != NULL && world->gpu->active && world->gpu->stats.active;
+}
+
+bool b3World_GetBodyMotion( b3WorldId worldId, b3BodyId bodyId, b3GpuBodyMotion* out )
+{
     b3World* world = b3GetUnlockedWorldFromId( worldId );
-    if ( world == NULL || world->gpu == NULL )
+    if ( world == NULL || out == NULL )
+        return false;
+    int id = bodyId.index1 - 1;
+    if ( id < 0 || id >= world->bodies.count )
+        return false;
+    const b3Body* body = world->bodies.data + id;
+    if ( body->id != id || body->generation != bodyId.generation )
+        return false;
+    const b3SolverSet* set = b3GetSolverSet( world, body->setIndex );
+    const b3BodySim* sim = set->bodySims.data + body->localIndex;
+    bool awake = body->setIndex == b3_awakeSet;
+    out->mass = body->mass;
+    out->gravityScale = sim->gravityScale;
+    out->awake = awake;
+    if ( awake && world->gpu != NULL && world->gpuTouched.stale != NULL &&
+         b3AtomicLoadInt( world->gpuTouched.stale + id ) != world->gpuTouched.gpuEpoch )
     {
-        return 0;
-    }
-    const GpuMotion* from = world->gpu->motionsOut.mapped;
-    int count = 0;
-    for ( int i = 0; i < world->gpu->motionCount && count < capacity; ++i )
-    {
-        GpuMotion m = from[i];
-        // (shapes may have gone since the step)
-        if ( world->shapes.data[m.shapeA].id == (int)m.shapeA && world->shapes.data[m.shapeB].id == (int)m.shapeB )
+        const b3GpuPose* r = latestResult( world, id );
+        if ( r != NULL )
         {
-            motions[count++] = ( b3GpuMotion ){
-                makeShapeId( world, m.shapeA ), makeShapeId( world, m.shapeB ), m.position, m.normal, m.slip, m.impulse };
+            out->transform = ( b3WorldTransform ){ r->p, r->q };
+            out->center = b3TransformWorldPoint( out->transform, sim->localCenter );
+            out->linearVelocity = r->v;
+            out->angularVelocity = r->w;
+            return true;
         }
     }
-    return count;
+    out->transform = sim->transform;
+    out->center = sim->center;
+    if ( awake )
+    {
+        const b3BodyState* state = set->bodyStates.data + body->localIndex;
+        out->linearVelocity = state->linearVelocity;
+        out->angularVelocity = state->angularVelocity;
+    }
+    else
+    {
+        out->linearVelocity = b3Vec3_zero;
+        out->angularVelocity = b3Vec3_zero;
+    }
+    return true;
 }
 
 b3GpuPoses b3World_GetGpuPoses( b3WorldId worldId )
@@ -3228,33 +3243,25 @@ b3GpuPoses b3World_GetGpuPoses( b3WorldId worldId )
     if ( world != NULL && world->gpu != NULL && world->gpu->active && world->gpu->stats.active )
     {
         const b3GpuWorld* gpu = world->gpu;
-        poses.last = gpu->results[gpu->current].mapped;
-        poses.before = gpu->results[1 - gpu->current].mapped;
+        poses.last = ensureResultsStaged( world, gpu->current );
+        poses.before = ensureResultsStaged( world, 1 - gpu->current );
         poses.step = gpu->resultStep;
         poses.count = b3MinInt( world->bodies.count, (int)( gpu->results[0].size / sizeof( b3GpuPose ) ) );
     }
     return poses;
 }
-
 void* b3World_ShareGpuPoses( b3WorldId worldId )
 {
     b3World* world = b3GetUnlockedWorldFromId( worldId );
     if ( world == NULL || world->gpu == NULL || world->gpu->active == false || world->gpu->stats.active == false )
-    {
         return NULL;
-    }
     return gpuShare( world->gpu->device, &world->gpu->results[world->gpu->current] );
 }
-
-// --- making and unmaking ---
 
 bool b3World_EnableGpu( b3WorldId worldId, int minContacts, char* error, int errorCapacity )
 {
     b3World* world = b3GetUnlockedWorldFromId( worldId );
-    if ( world == NULL )
-    {
-        return false;
-    }
+    if ( world == NULL ) return false;
     if ( world->gpu == NULL )
     {
         GpuDevice* device = gpuCreateDevice( error, errorCapacity );
@@ -3263,19 +3270,8 @@ bool b3World_EnableGpu( b3WorldId worldId, int minContacts, char* error, int err
     world->gpu->minContacts = b3MaxInt( minContacts, 1 );
     return true;
 }
-
-GpuDevice* b3CreateGpuDevice( char* error, int errorCapacity )
-{
-    return gpuCreateDevice( error, errorCapacity );
-}
-
-void b3DestroyGpuDevice( GpuDevice* device )
-{
-    if ( device != NULL )
-    {
-        gpuDestroyDevice( device );
-    }
-}
+GpuDevice* b3CreateGpuDevice( char* error, int errorCapacity ) { return gpuCreateDevice( error, errorCapacity ); }
+void b3DestroyGpuDevice( GpuDevice* device ) { if ( device != NULL ) gpuDestroyDevice( device ); }
 
 bool b3World_EnableGpuWith( b3WorldId worldId, int minContacts, GpuDevice* device )
 {
@@ -3289,50 +3285,37 @@ bool b3World_EnableGpuWith( b3WorldId worldId, int minContacts, GpuDevice* devic
         world->gpu = b3AllocZero( sizeof( b3GpuWorld ) );
         world->gpu->device = device;
         world->gpu->stats.enabled = true;
-        // (to compare: BOX3D_GPU_REGIONS=0 solves all contacts color by color, 1 always by region. BOX3D_GPU_TIMES=1 prints what each pass takes)
-        const char* regions = getenv( "BOX3D_GPU_REGIONS" );
-        world->gpu->forceRegions = regions == NULL ? 0 : regions[0] != '0' ? 1 : -1;
         world->gpu->printTimes = getenv( "BOX3D_GPU_TIMES" ) != NULL;
-        // (BOX3D_GPU_FREEZE=0: every body is solved, also those that lie still)
         const char* freeze = getenv( "BOX3D_GPU_FREEZE" );
         world->gpu->neverFreeze = freeze != NULL && atoi( freeze ) == 0;
         snprintf( world->gpu->stats.device, sizeof( world->gpu->stats.device ), "%s", gpuDeviceName( device ) );
         b3GpuForget( world );
     }
-    if ( world != NULL )
-    {
-        world->gpu->minContacts = b3MaxInt( minContacts, 1 );
-    }
+    if ( world != NULL ) world->gpu->minContacts = b3MaxInt( minContacts, 1 );
     return world != NULL;
 }
 
 void b3GpuDestroy( b3World* world )
 {
     b3GpuWorld* gpu = world->gpu;
-    if ( gpu == NULL )
-    {
-        return;
-    }
+    if ( gpu == NULL ) return;
     gpuWait( gpu->device );
     GpuBuffer* buffers[] = {
-        &gpu->bodies, &gpu->states, &gpu->masses, &gpu->bodyProps, &gpu->awakeBodies, &gpu->shapes, &gpu->aabbs,
-        &gpu->hullData, &gpu->staticNodes, &gpu->contacts, &gpu->contactStates, &gpu->manifolds, &gpu->pool,
-        &gpu->constraints, &gpu->frictionConstraints, &gpu->impulses, &gpu->solverStates, &gpu->unpushed, &gpu->grid, &gpu->gridBoxes, &gpu->pairTable, &gpu->bodyColors,
-        &gpu->claims,
-        &gpu->colorContacts, &gpu->lists, &gpu->counters, &gpu->args, &gpu->params, &gpu->poseUpload,
-        &gpu->propsUpload, &gpu->seedUpload, &gpu->seedManifoldUpload, &gpu->collideUpload, &gpu->solveUpload,
-        &gpu->countersOut, &gpu->results[0], &gpu->results[1], &gpu->boxesOut, &gpu->fastOut, &gpu->impulsesOut, &gpu->hitsOut, &gpu->motionsOut, &gpu->wakesOut,
-        &gpu->keptOut,
+        &gpu->bodies, &gpu->states, &gpu->masses, &gpu->bodyProps, &gpu->awakeBodies,
+        &gpu->shapes, &gpu->shapeMats, &gpu->aabbs, &gpu->hullData, &gpu->staticNodes,
+        &gpu->contactData,
+        &gpu->warm[0], &gpu->warm[1], &gpu->warmSlots[0], &gpu->warmSlots[1], &gpu->grid, &gpu->frozenGrid, &gpu->frozenEntries,
+        &gpu->solverStates, &gpu->intraContacts, &gpu->boundaryDelta, &gpu->tileMap,
+        &gpu->lists, &gpu->counters, &gpu->args,
+        &gpu->params, &gpu->poseUpload, &gpu->propsUpload, &gpu->collideUpload, &gpu->solveUpload,
+        &gpu->countersOut, &gpu->results[0], &gpu->results[1], &gpu->fastOut,
+        &gpu->impulsesOut, &gpu->hitsOut, &gpu->motionsOut, &gpu->wakesOut,
     };
     for ( int i = 0; i < (int)( sizeof( buffers ) / sizeof( buffers[0] ) ); ++i )
-    {
         gpuFreeBuffer( gpu->device, buffers[i] );
-    }
     gpuDestroyDevice( gpu->device );
 
-#define FREE_ARRAY( data, count, size )                                                                                \
-    if ( ( data ) != NULL )                                                                                            \
-    b3Free( data, (size_t)( count ) * ( size ) )
+#define FREE_ARRAY( data, count, size ) if ( ( data ) != NULL ) b3Free( data, (size_t)( count ) * ( size ) )
     FREE_ARRAY( world->gpuTouched.bodies, gpu->bodyCapacity, 1 );
     FREE_ARRAY( world->gpuTouched.shapes, gpu->shapeCapacity, 1 );
     FREE_ARRAY( gpu->props, gpu->bodyCapacity, sizeof( GpuBodyProps ) );
@@ -3345,6 +3328,10 @@ void b3GpuDestroy( b3World* world )
     FREE_ARRAY( gpu->hulls, gpu->hullTableSize, sizeof( HullEntry ) );
     FREE_ARRAY( gpu->hullWords, gpu->hullWordCapacity, 4 );
     FREE_ARRAY( gpu->cpuContactIds, gpu->cpuContactCapacity, sizeof( int ) );
+    FREE_ARRAY( gpu->resultsStage[0], gpu->resultsStageCap[0], sizeof( b3GpuPose ) );
+    FREE_ARRAY( gpu->resultsStage[1], gpu->resultsStageCap[1], sizeof( b3GpuPose ) );
+    FREE_ARRAY( gpu->boxesStage, gpu->boxesStageCap, sizeof( GpuAabb ) );
+    FREE_ARRAY( gpu->hashScratch, gpu->hashScratchCap, sizeof( uint64_t ) );
 #undef FREE_ARRAY
     b3Free( gpu, sizeof( b3GpuWorld ) );
     world->gpu = NULL;
@@ -3365,4 +3352,474 @@ b3GpuStats b3World_GetGpuStats( b3WorldId worldId )
 {
     b3World* world = b3GetUnlockedWorldFromId( worldId );
     return world != NULL && world->gpu != NULL ? world->gpu->stats : ( b3GpuStats ){ 0 };
+}
+
+uint64_t b3GpuRunDetMathTest( GpuDevice* device )
+{
+    if ( device == NULL ) return 0;
+    GpuBuffer out = { 0 }, params = { 0 };
+    if ( gpuReserve( device, &out, GPU_READBACK, 64, false ) == false ||
+         gpuReserve( device, &params, GPU_UPLOAD, 256, false ) == false )
+    {
+        gpuFreeBuffer( device, &out );
+        gpuFreeBuffer( device, &params );
+        return 0;
+    }
+    if ( params.mapped != NULL ) memset( params.mapped, 0, 256 );
+    gpuBegin( device );
+    gpuBindParams( device, &params );
+    gpuBindStorage( device, 12, &out );
+    gpuDispatch( device, KERNEL_detMathSelfTest, 1 );
+    gpuFetch( device, &out, 64 );
+    gpuSubmit( device );
+    uint64_t hash = 0;
+    if ( gpuWait( device ) && out.mapped != NULL )
+    {
+        const uint32_t* words = (const uint32_t*)out.mapped;
+        hash = (uint64_t)words[0] | ( (uint64_t)words[1] << 32 );
+    }
+    gpuFreeBuffer( device, &out );
+    gpuFreeBuffer( device, &params );
+    return hash;
+}
+
+uint64_t b3World_GetGpuStateHash( b3WorldId worldId )
+{
+    b3World* world = b3GetUnlockedWorldFromId( worldId );
+    if ( world == NULL || world->gpu == NULL || world->gpu->active == false )
+        return 0;
+    b3GpuWorld* gpu = world->gpu;
+    GpuDevice* d = gpu->device;
+    if ( gpu->listOpen )
+    {
+        gpuBarrierToShared( d, &gpu->results[1 - gpu->current] );
+        gpuSubmit( d );
+        gpu->listOpen = false;
+    }
+    if ( gpuWait( d ) == false )
+    {
+        gpu->lost = true;
+        return 0;
+    }
+    uint32_t count = (uint32_t)world->bodies.count;
+    uint32_t groups = ( count + 63u ) / 64u;
+    if ( groups == 0u )
+        return 0xcbf29ce484222325ULL;
+    if ( gpu->hashScratchCap < (int)groups )
+    {
+        int newCap = growCapacity( gpu->hashScratchCap, (int)groups );
+        gpu->hashScratch = growArray( gpu->hashScratch, gpu->hashScratchCap, newCap, sizeof( uint64_t ), 0 );
+        gpu->hashScratchCap = newCap;
+    }
+    gpuBegin( d );
+    bindWorld( gpu, 0 );
+    gpuPush( d, count, 0u, 0u, 0u );
+    gpuDispatch( d, KERNEL_hashWorldState, groups );
+    gpuSubmit( d );
+    if ( gpuWait( d ) == false ||
+         gpuReadbackBuffer( d, &gpu->tileMap, (uint64_t)gpu->bodyCapacity * 4u, gpu->hashScratch, (uint64_t)groups * sizeof( uint64_t ) ) == false )
+    {
+        gpu->lost = true;
+        return 0;
+    }
+    uint64_t h = 0xcbf29ce484222325ULL;
+    for ( uint32_t g = 0; g < groups; ++g )
+    {
+        h ^= gpu->hashScratch[g];
+        h *= 0x100000001b3ULL;
+    }
+    return h;
+}
+
+struct b3GpuSnapshot
+{
+    bool active;
+    GpuBuffer bodies, states, masses, bodyProps, awakeBodies;
+    GpuBuffer shapes, shapeMats, aabbs, bodyStill, hullData;
+    GpuBuffer warmPrev, warmSlotsPrev, frozenGrid, frozenEntries, results[2];
+
+    uint32_t step, resultStep, enteredStep, treeStep, cpuUntil, nextRest, restSteps;
+    uint32_t resultsSlotStep[2];
+    int current, warmCurr;
+    uint32_t warmTableSize;
+    uint32_t warmWritten[2];
+    bool warmCleared[2];
+    int lastContacts;
+    int lastMaxQueue;
+    uint32_t frozenGridCells;
+    bool frozenDirty;
+    int bodyCount, shapeCount, bodyCapacity, shapeCapacity;
+    int constraintCapacity;
+    uint32_t lastAwakeCount;
+    float cellSize;
+    bool restitution, findAll, thawAll, awakeChanged, woke, shapesWoke, cpuFindsAll;
+    int restingCount, movingCount, restfulCount, frozenCount, lastCpuContacts, wakeCount, hitCount;
+    int kindCounts[KIND_COUNT];
+    int treesStale;
+    bool eventsDue;
+    b3GpuStats stats;
+
+    GpuBodyProps* props;
+    uint8_t* listed;
+    uint8_t* staleClean;
+    uint8_t* shapeKinds;
+    uint8_t* shapeStatic;
+    uint8_t* treeDue;
+    uint8_t* touchedBodies;
+    uint8_t* touchedShapes;
+    HullEntry* hulls;
+    int hullTableSize, hullCount;
+    uint32_t* hullWords;
+    uint32_t hullWordCount, hullWordCapacity, hullWordsUploaded;
+    uint32_t wakesOut[MOST_WAKES];
+};
+
+bool b3GpuSnapshotIsActive( const b3GpuSnapshot* snap )
+{
+    return snap != NULL && snap->active;
+}
+
+static bool snapCopyVec( GpuDevice* d, GpuBuffer* dst, const GpuBuffer* src, uint64_t bytes, bool restore )
+{
+    if ( bytes == 0 )
+        return true;
+    if ( !restore && gpuReserve( d, dst, GPU_LOCAL, bytes, false ) == false )
+        return false;
+    return restore ? gpuCopyBuffer( d, (GpuBuffer*)src, 0, dst, 0, bytes )
+                   : gpuCopyBuffer( d, dst, 0, src, 0, bytes );
+}
+
+bool b3GpuCaptureSnapshot( b3World* world, b3GpuSnapshot** slot )
+{
+    if ( world == NULL || world->gpu == NULL || slot == NULL )
+        return false;
+    b3GpuWorld* gpu = world->gpu;
+    if ( *slot == NULL )
+        *slot = b3AllocZero( sizeof( b3GpuSnapshot ) );
+    b3GpuSnapshot* s = *slot;
+    s->active = gpu->active;
+    s->step = gpu->step;
+    s->cpuUntil = gpu->cpuUntil;
+    s->nextRest = gpu->nextRest;
+    s->restSteps = gpu->restSteps;
+    if ( gpu->active == false )
+        return false;
+
+    GpuDevice* d = gpu->device;
+    if ( gpu->listOpen )
+    {
+        gpuBarrierToShared( d, &gpu->results[1 - gpu->current] );
+        gpuSubmit( d );
+        gpu->listOpen = false;
+    }
+    if ( gpuWait( d ) == false )
+    {
+        gpu->lost = true;
+        return false;
+    }
+
+    uint64_t bodies = (uint64_t)gpu->bodyCapacity;
+    uint64_t shapes = (uint64_t)gpu->shapeCapacity;
+    uint64_t warmBytes = (uint64_t)gpu->warmTableSize * SIZE_WARM_ENTRY;
+    uint64_t warmSlotBytes = (uint64_t)gpu->warmWritten[1 - gpu->warmCurr] * 4u;
+    uint64_t hullBytes = (uint64_t)gpu->hullWordCount * 4u;
+    uint32_t gCells = gridCells( gpu );
+    uint64_t frozenGridBytes = ( (uint64_t)2 * gCells + shapes + 256u ) * 4u;
+
+    bool ok = true;
+    ok = ok && snapCopyVec( d, &s->bodies, &gpu->bodies, bodies * SIZE_BODY, false );
+    ok = ok && snapCopyVec( d, &s->states, &gpu->states, bodies * SIZE_STATE, false );
+    ok = ok && snapCopyVec( d, &s->masses, &gpu->masses, bodies * SIZE_MASS, false );
+    ok = ok && snapCopyVec( d, &s->bodyProps, &gpu->bodyProps, bodies * sizeof( GpuBodyProps ), false );
+    ok = ok && snapCopyVec( d, &s->awakeBodies, &gpu->awakeBodies, bodies * 4u, false );
+    ok = ok && snapCopyVec( d, &s->shapes, &gpu->shapes, shapes * sizeof( GpuShapeGeom ), false );
+    ok = ok && snapCopyVec( d, &s->shapeMats, &gpu->shapeMats, shapes * sizeof( GpuShapeMat ), false );
+    ok = ok && snapCopyVec( d, &s->aabbs, &gpu->aabbs, shapes * sizeof( GpuAabb ), false );
+    ok = ok && snapCopyVec( d, &s->bodyStill, &gpu->tileMap, bodies * 4u, false );
+    ok = ok && snapCopyVec( d, &s->hullData, &gpu->hullData, hullBytes, false );
+    ok = ok && snapCopyVec( d, &s->warmPrev, &gpu->warm[1 - gpu->warmCurr], warmBytes, false );
+    ok = ok && snapCopyVec( d, &s->warmSlotsPrev, &gpu->warmSlots[1 - gpu->warmCurr], warmSlotBytes, false );
+    ok = ok && snapCopyVec( d, &s->frozenGrid, &gpu->frozenGrid, frozenGridBytes, false );
+    ok = ok && snapCopyVec( d, &s->frozenEntries, &gpu->frozenEntries, shapes * sizeof( GpuAabb ), false );
+    ok = ok && snapCopyVec( d, &s->results[0], &gpu->results[0], bodies * sizeof( b3GpuPose ), false );
+    ok = ok && snapCopyVec( d, &s->results[1], &gpu->results[1], bodies * sizeof( b3GpuPose ), false );
+    if ( !ok )
+    {
+        s->active = false;
+        return false;
+    }
+
+    if ( s->bodyCapacity < gpu->bodyCapacity )
+    {
+        s->props = growArray( s->props, s->bodyCapacity, gpu->bodyCapacity, sizeof( GpuBodyProps ), 0 );
+        s->listed = growArray( s->listed, s->bodyCapacity, gpu->bodyCapacity, 1, 0 );
+        s->staleClean = growArray( s->staleClean, s->bodyCapacity, gpu->bodyCapacity, 1, 0 );
+        s->touchedBodies = growArray( s->touchedBodies, s->bodyCapacity, gpu->bodyCapacity, 1, 0 );
+        s->bodyCapacity = gpu->bodyCapacity;
+    }
+    if ( s->shapeCapacity < gpu->shapeCapacity )
+    {
+        s->shapeKinds = growArray( s->shapeKinds, s->shapeCapacity, gpu->shapeCapacity, 1, 0 );
+        s->shapeStatic = growArray( s->shapeStatic, s->shapeCapacity, gpu->shapeCapacity, 1, 0 );
+        s->treeDue = growArray( s->treeDue, s->shapeCapacity, gpu->shapeCapacity, 1, 0 );
+        s->touchedShapes = growArray( s->touchedShapes, s->shapeCapacity, gpu->shapeCapacity, 1, 0 );
+        s->shapeCapacity = gpu->shapeCapacity;
+    }
+    if ( s->hullTableSize < gpu->hullTableSize )
+    {
+        s->hulls = growArray( s->hulls, s->hullTableSize, gpu->hullTableSize, sizeof( HullEntry ), 0 );
+        s->hullTableSize = gpu->hullTableSize;
+    }
+    if ( s->hullWordCapacity < gpu->hullWordCount )
+    {
+        int newCap = growCapacity( (int)s->hullWordCapacity, (int)gpu->hullWordCount );
+        s->hullWords = growArray( s->hullWords, (int)s->hullWordCapacity, newCap, 4u, 0 );
+        s->hullWordCapacity = (uint32_t)newCap;
+    }
+    memcpy( s->props, gpu->props, (size_t)gpu->bodyCapacity * sizeof( GpuBodyProps ) );
+    memcpy( s->listed, gpu->listed, (size_t)gpu->bodyCapacity );
+    int epoch = world->gpuTouched.gpuEpoch;
+    for ( int i = 0; i < gpu->bodyCapacity; ++i )
+        s->staleClean[i] = world->gpuTouched.stale[i].value == epoch ? 1 : 0;
+    memcpy( s->touchedBodies, world->gpuTouched.bodies, (size_t)gpu->bodyCapacity );
+    memcpy( s->shapeKinds, gpu->shapeKinds, (size_t)gpu->shapeCapacity );
+    memcpy( s->shapeStatic, gpu->shapeStatic, (size_t)gpu->shapeCapacity );
+    memcpy( s->treeDue, gpu->treeDue, (size_t)gpu->shapeCapacity );
+    memcpy( s->touchedShapes, world->gpuTouched.shapes, (size_t)gpu->shapeCapacity );
+    memcpy( s->kindCounts, gpu->kindCounts, sizeof( s->kindCounts ) );
+    if ( gpu->hullTableSize > 0 )
+        memcpy( s->hulls, gpu->hulls, (size_t)gpu->hullTableSize * sizeof( HullEntry ) );
+    if ( gpu->hullWordCount > 0 )
+        memcpy( s->hullWords, gpu->hullWords, (size_t)gpu->hullWordCount * 4u );
+    s->hullCount = gpu->hullCount;
+    s->hullWordCount = gpu->hullWordCount;
+    s->hullWordsUploaded = gpu->hullWordsUploaded;
+    if ( gpu->wakeCount > 0 && gpu->wakesOut.mapped != NULL )
+        memcpy( s->wakesOut, gpu->wakesOut.mapped, (size_t)gpu->wakeCount * 4u );
+
+    s->resultStep = gpu->resultStep;
+    s->enteredStep = gpu->enteredStep;
+    s->resultsSlotStep[0] = gpu->resultsSlotStep[0];
+    s->resultsSlotStep[1] = gpu->resultsSlotStep[1];
+    s->treeStep = gpu->treeStep;
+    s->current = gpu->current;
+    s->warmCurr = gpu->warmCurr;
+    s->warmTableSize = gpu->warmTableSize;
+    s->warmWritten[0] = gpu->warmWritten[0];
+    s->warmWritten[1] = gpu->warmWritten[1];
+    s->warmCleared[0] = gpu->warmCleared[0];
+    s->warmCleared[1] = gpu->warmCleared[1];
+    s->lastContacts = gpu->lastContacts;
+    s->lastMaxQueue = gpu->lastMaxQueue;
+    s->frozenGridCells = gCells;
+    s->frozenDirty = gpu->frozenDirty;
+    s->bodyCount = world->bodies.count;
+    s->shapeCount = world->shapes.count;
+    s->constraintCapacity = gpu->constraintCapacity;
+    s->lastAwakeCount = gpu->lastAwakeCount;
+    s->cellSize = gpu->cellSize;
+    s->restitution = gpu->restitution;
+    s->findAll = gpu->findAll;
+    s->thawAll = gpu->thawAll;
+    s->awakeChanged = gpu->awakeChanged;
+    s->woke = gpu->woke;
+    s->shapesWoke = gpu->shapesWoke;
+    s->cpuFindsAll = gpu->cpuFindsAll;
+    s->restingCount = gpu->restingCount;
+    s->movingCount = gpu->movingCount;
+    s->restfulCount = gpu->restfulCount;
+    s->frozenCount = gpu->frozenCount;
+    s->lastCpuContacts = gpu->lastCpuContacts;
+    s->wakeCount = gpu->wakeCount;
+    s->hitCount = gpu->hitCount;
+    s->treesStale = b3AtomicLoadInt( &world->gpuTouched.treesStale );
+    s->eventsDue = world->gpuTouched.eventsDue;
+    s->stats = gpu->stats;
+    return true;
+}
+
+bool b3GpuRestoreSnapshot( b3World* world, const b3GpuSnapshot* s )
+{
+    if ( world == NULL || world->gpu == NULL || s == NULL )
+        return false;
+    b3GpuWorld* gpu = world->gpu;
+    if ( s->active == false )
+    {
+        b3GpuForget( world );
+        gpu->step = s->step;
+        gpu->cpuUntil = s->cpuUntil;
+        gpu->nextRest = s->nextRest;
+        gpu->restSteps = s->restSteps;
+        return true;
+    }
+    GpuDevice* d = gpu->device;
+    if ( gpu->listOpen )
+    {
+        gpuBarrierToShared( d, &gpu->results[1 - gpu->current] );
+        gpuSubmit( d );
+        gpu->listOpen = false;
+    }
+    if ( gpuWait( d ) == false )
+    {
+        gpu->lost = true;
+        return false;
+    }
+    reserveBodies( world, b3MaxInt( s->bodyCapacity, world->bodies.count ) );
+    reserveShapes( world, b3MaxInt( s->shapeCapacity, world->shapes.count ) );
+    gpu->constraintCapacity = s->constraintCapacity;
+    gpu->lastContacts = s->lastContacts;
+    gpu->lastMaxQueue = s->lastMaxQueue;
+    gpu->warmTableSize = s->warmTableSize;
+    if ( reserveAll( world ) == false ||
+         gpuReserve( d, &gpu->hullData, GPU_LOCAL, (uint64_t)b3MaxInt( (int)s->hullWordCount, 16 ) * 4u, true ) == false )
+    {
+        gpu->lost = true;
+        return false;
+    }
+    gpu->warmTableSize = s->warmTableSize;
+
+    uint64_t bodies = (uint64_t)s->bodyCapacity;
+    uint64_t shapes = (uint64_t)s->shapeCapacity;
+    uint64_t warmBytes = (uint64_t)s->warmTableSize * SIZE_WARM_ENTRY;
+    uint64_t warmSlotBytes = (uint64_t)s->warmWritten[1 - s->warmCurr] * 4u;
+    uint64_t hullBytes = (uint64_t)s->hullWordCount * 4u;
+    bool frozenGridMatch = gridCells( gpu ) == s->frozenGridCells;
+    uint64_t frozenGridBytes = frozenGridMatch ? ( (uint64_t)2 * s->frozenGridCells + shapes + 256u ) * 4u : 0u;
+
+    bool ok = true;
+    ok = ok && snapCopyVec( d, (GpuBuffer*)&s->bodies, &gpu->bodies, bodies * SIZE_BODY, true );
+    ok = ok && snapCopyVec( d, (GpuBuffer*)&s->states, &gpu->states, bodies * SIZE_STATE, true );
+    ok = ok && snapCopyVec( d, (GpuBuffer*)&s->masses, &gpu->masses, bodies * SIZE_MASS, true );
+    ok = ok && snapCopyVec( d, (GpuBuffer*)&s->bodyProps, &gpu->bodyProps, bodies * sizeof( GpuBodyProps ), true );
+    ok = ok && snapCopyVec( d, (GpuBuffer*)&s->awakeBodies, &gpu->awakeBodies, bodies * 4u, true );
+    ok = ok && snapCopyVec( d, (GpuBuffer*)&s->shapes, &gpu->shapes, shapes * sizeof( GpuShapeGeom ), true );
+    ok = ok && snapCopyVec( d, (GpuBuffer*)&s->shapeMats, &gpu->shapeMats, shapes * sizeof( GpuShapeMat ), true );
+    ok = ok && snapCopyVec( d, (GpuBuffer*)&s->aabbs, &gpu->aabbs, shapes * sizeof( GpuAabb ), true );
+    ok = ok && snapCopyVec( d, (GpuBuffer*)&s->bodyStill, &gpu->tileMap, bodies * 4u, true );
+    ok = ok && snapCopyVec( d, (GpuBuffer*)&s->hullData, &gpu->hullData, hullBytes, true );
+    ok = ok && snapCopyVec( d, (GpuBuffer*)&s->warmPrev, &gpu->warm[1 - s->warmCurr], warmBytes, true );
+    ok = ok && snapCopyVec( d, (GpuBuffer*)&s->warmSlotsPrev, &gpu->warmSlots[1 - s->warmCurr], warmSlotBytes, true );
+    if ( frozenGridMatch )
+    {
+        ok = ok && snapCopyVec( d, (GpuBuffer*)&s->frozenGrid, &gpu->frozenGrid, frozenGridBytes, true );
+        ok = ok && snapCopyVec( d, (GpuBuffer*)&s->frozenEntries, &gpu->frozenEntries, shapes * sizeof( GpuAabb ), true );
+    }
+    ok = ok && snapCopyVec( d, (GpuBuffer*)&s->results[0], &gpu->results[0], bodies * sizeof( b3GpuPose ), true );
+    ok = ok && snapCopyVec( d, (GpuBuffer*)&s->results[1], &gpu->results[1], bodies * sizeof( b3GpuPose ), true );
+    if ( !ok )
+        return false;
+
+    memcpy( gpu->props, s->props, (size_t)s->bodyCapacity * sizeof( GpuBodyProps ) );
+    memcpy( gpu->listed, s->listed, (size_t)s->bodyCapacity );
+    memcpy( world->gpuTouched.bodies, s->touchedBodies, (size_t)s->bodyCapacity );
+    memcpy( gpu->shapeKinds, s->shapeKinds, (size_t)s->shapeCapacity );
+    memcpy( gpu->shapeStatic, s->shapeStatic, (size_t)s->shapeCapacity );
+    memcpy( gpu->treeDue, s->treeDue, (size_t)s->shapeCapacity );
+    memcpy( world->gpuTouched.shapes, s->touchedShapes, (size_t)s->shapeCapacity );
+    memcpy( gpu->kindCounts, s->kindCounts, sizeof( gpu->kindCounts ) );
+    if ( gpu->hullTableSize < s->hullTableSize )
+    {
+        gpu->hulls = growArray( gpu->hulls, gpu->hullTableSize, s->hullTableSize, sizeof( HullEntry ), 0 );
+        gpu->hullTableSize = s->hullTableSize;
+    }
+    if ( s->hullTableSize > 0 )
+        memcpy( gpu->hulls, s->hulls, (size_t)s->hullTableSize * sizeof( HullEntry ) );
+    if ( gpu->hullWordCapacity < s->hullWordCount )
+    {
+        int newCap = growCapacity( (int)gpu->hullWordCapacity, (int)s->hullWordCount );
+        gpu->hullWords = growArray( gpu->hullWords, (int)gpu->hullWordCapacity, newCap, 4u, 0 );
+        gpu->hullWordCapacity = (uint32_t)newCap;
+    }
+    if ( s->hullWordCount > 0 )
+        memcpy( gpu->hullWords, s->hullWords, (size_t)s->hullWordCount * 4u );
+    gpu->hullCount = s->hullCount;
+    gpu->hullWordCount = s->hullWordCount;
+    gpu->hullWordsUploaded = s->hullWordsUploaded;
+    if ( s->wakeCount > 0 && gpu->wakesOut.mapped != NULL )
+        memcpy( gpu->wakesOut.mapped, s->wakesOut, (size_t)s->wakeCount * 4u );
+
+    gpu->step = s->step;
+    gpu->resultStep = s->resultStep;
+    gpu->enteredStep = s->enteredStep;
+    gpu->resultsSlotStep[0] = s->resultsSlotStep[0];
+    gpu->resultsSlotStep[1] = s->resultsSlotStep[1];
+    gpu->treeStep = s->treeStep;
+    gpu->cpuUntil = s->cpuUntil;
+    gpu->nextRest = s->nextRest;
+    gpu->restSteps = s->restSteps;
+    gpu->current = s->current;
+    gpu->warmCurr = s->warmCurr;
+    gpu->warmWritten[0] = s->warmWritten[0];
+    gpu->warmWritten[1] = s->warmWritten[1];
+    gpu->warmCleared[0] = s->warmCleared[0];
+    gpu->warmCleared[1] = s->warmCleared[1];
+    gpu->warmCleared[gpu->warmCurr] = false;
+    gpu->lastContacts = s->lastContacts;
+    gpu->lastAwakeCount = s->lastAwakeCount;
+    gpu->cellSize = s->cellSize;
+    gpu->restitution = s->restitution;
+    gpu->findAll = s->findAll;
+    gpu->thawAll = s->thawAll;
+    gpu->awakeChanged = s->awakeChanged;
+    gpu->woke = s->woke;
+    gpu->shapesWoke = s->shapesWoke;
+    gpu->cpuFindsAll = s->cpuFindsAll;
+    gpu->restingCount = s->restingCount;
+    gpu->movingCount = s->movingCount;
+    gpu->restfulCount = s->restfulCount;
+    gpu->frozenCount = s->frozenCount;
+    gpu->lastCpuContacts = s->lastCpuContacts;
+    gpu->wakeCount = s->wakeCount;
+    gpu->hitCount = s->hitCount;
+    gpu->stats = s->stats;
+    gpu->active = true;
+    gpu->stats.active = true;
+    gpu->frozenDirty = frozenGridMatch ? s->frozenDirty : true;
+    gpu->staticNodesUploaded = false;
+    b3AtomicStoreInt( &gpu->resultsStageStep[0], 0 );
+    b3AtomicStoreInt( &gpu->resultsStageStep[1], 0 );
+    b3AtomicStoreInt( &gpu->boxesStageStep, 0 );
+
+    int nextEpoch = world->gpuTouched.gpuEpoch + 1;
+    if ( nextEpoch <= 0 )
+    {
+        memset( world->gpuTouched.stale, 0, (size_t)gpu->bodyCapacity * sizeof( b3AtomicInt ) );
+        nextEpoch = 1;
+    }
+    world->gpuTouched.gpuEpoch = nextEpoch;
+    for ( int i = 0; i < s->bodyCapacity; ++i )
+        world->gpuTouched.stale[i].value = s->staleClean[i] ? nextEpoch : 0;
+    for ( int i = s->bodyCapacity; i < gpu->bodyCapacity; ++i )
+        world->gpuTouched.stale[i].value = nextEpoch;
+    b3AtomicStoreInt( &world->gpuTouched.treesStale, s->treesStale );
+    world->gpuTouched.eventsDue = s->eventsDue;
+    return true;
+}
+
+void b3GpuDestroySnapshot( b3World* world, b3GpuSnapshot* s )
+{
+    if ( s == NULL )
+        return;
+    if ( world != NULL && world->gpu != NULL && world->gpu->device != NULL )
+    {
+        GpuDevice* d = world->gpu->device;
+        GpuBuffer* buffers[] = {
+            &s->bodies, &s->states, &s->masses, &s->bodyProps, &s->awakeBodies,
+            &s->shapes, &s->shapeMats, &s->aabbs, &s->bodyStill, &s->hullData,
+            &s->warmPrev, &s->warmSlotsPrev, &s->frozenGrid, &s->frozenEntries, &s->results[0], &s->results[1],
+        };
+        for ( int i = 0; i < (int)( sizeof( buffers ) / sizeof( buffers[0] ) ); ++i )
+            gpuFreeBuffer( d, buffers[i] );
+    }
+    if ( s->props ) b3Free( s->props, (size_t)s->bodyCapacity * sizeof( GpuBodyProps ) );
+    if ( s->listed ) b3Free( s->listed, (size_t)s->bodyCapacity );
+    if ( s->staleClean ) b3Free( s->staleClean, (size_t)s->bodyCapacity );
+    if ( s->touchedBodies ) b3Free( s->touchedBodies, (size_t)s->bodyCapacity );
+    if ( s->shapeKinds ) b3Free( s->shapeKinds, (size_t)s->shapeCapacity );
+    if ( s->shapeStatic ) b3Free( s->shapeStatic, (size_t)s->shapeCapacity );
+    if ( s->treeDue ) b3Free( s->treeDue, (size_t)s->shapeCapacity );
+    if ( s->touchedShapes ) b3Free( s->touchedShapes, (size_t)s->shapeCapacity );
+    if ( s->hulls ) b3Free( s->hulls, (size_t)s->hullTableSize * sizeof( HullEntry ) );
+    if ( s->hullWords ) b3Free( s->hullWords, (size_t)s->hullWordCapacity * 4u );
+    b3Free( s, sizeof( b3GpuSnapshot ) );
 }

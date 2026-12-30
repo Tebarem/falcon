@@ -1182,6 +1182,7 @@ uint64_t PhysicsWorld::spawn(Shape shape, float3 position, float3 size, float3 v
     rb.index = index;
     b.entity = scene_->world().entity().set<WorldTransform>(wt).set<MeshInstance>({pool.mesh, b.slot}).set<RigidBody>(rb);
     b3Shape_SetUserData(shapeId, ownerData(ContactOwner::Entity, b.entity.id()));
+    posedDirty_ = true;
     activate(index);
     return b.entity.id();
 }
@@ -1282,6 +1283,7 @@ void PhysicsWorld::spawnPieces(const Piece* pieces, uint32_t count, uint64_t* en
         w.entity = b.entity.id();
         b.waking = uint32_t(waking_.size());
         waking_.push_back(w);
+        posedDirty_ = true;
         activate(index);
         if (entities)
             entities[i] = b.entity.id();
@@ -1343,6 +1345,7 @@ bool PhysicsWorld::removeBody(uint64_t entity)
     b.live = false;
     --liveBodies_;
     b3DestroyBody(b.id);
+    posedDirty_ = true;
     removed_.push_back(uint32_t(index));
     return true;
 }
@@ -1380,6 +1383,7 @@ bool PhysicsWorld::setBodyEnabled(uint64_t entity, bool enabled)
     unpose(b);
     b.hidden = !enabled;
     b.fresh = true;  // (streamed once more: hidden, or shown again)
+    posedDirty_ = true;
     activate(uint32_t(index));
     return true;
 }
@@ -1438,6 +1442,7 @@ void PhysicsWorld::unpose(Body& b)
         ++posedStep_.revision;
     }
     b.posed = 0;
+    posedDirty_ = true;
 }
 
 void PhysicsWorld::activate(uint32_t index)
@@ -1484,7 +1489,7 @@ void PhysicsWorld::applyWater()
             if (!b.live || b.id.index1 == 0 || float(b.curr.p.y) - length(b.half) > waterTop_)
                 continue;
             const float3 p = {float(b.curr.p.x), float(b.curr.p.y), float(b.curr.p.z)};
-            if (const WaterSample s = water_->sample(p); s.body >= 0 && s.depth >= -2.0f * std::max(b.half.x, std::max(b.half.y, b.half.z)))
+            if (water_->mayTouch(p, 2.0f * std::max(b.half.x, std::max(b.half.y, b.half.z))))
                 wet[block].push_back(i);
         }
     });
@@ -1501,6 +1506,11 @@ void PhysicsWorld::applyWater()
     for (const EntityBody& eb : entityBodies_)
         if (eb.floats && b3Body_IsEnabled(eb.id))
             floating.push_back({eb.id, eb.sphere, eb.half, eb.offset});
+#if defined(BOX3D_GPU)
+    // Pre-stage both GPU pose slots once on the main thread so worker threads read latestResult lock-free.
+    if (!floating.empty() && gpuMade_ && b3World_HasGpuPoses(world_))
+        (void)b3World_GetGpuPoses(world_);
+#endif
     // What the water does to each, by several threads (the height of the sea at a point is a sum of many waves);
     // then it is done to them, one after the other.
     std::vector<WaterPush> pushes(floating.size());
@@ -1513,11 +1523,9 @@ void PhysicsWorld::applyWater()
         const WaterPush& w = pushes[i];
         if (w.wakes)
             b3Body_SetAwake(id, true);
-        for (const WaterPush::Force& f : w.forces)
-            b3Body_ApplyForce(id, f.force, f.at, false);
-        if (w.damped)
-            b3Body_ApplyForceToCenter(id, w.damping, false);
-        if (w.turned)
+        if (w.pushed)
+            b3Body_ApplyForceToCenter(id, w.force, false);
+        if (w.hasTorque)
             b3Body_ApplyTorque(id, w.torque, false);
         if (!w.wet)
             continue;
@@ -1539,43 +1547,77 @@ PhysicsWorld::WaterPush PhysicsWorld::floatBody(b3BodyId id, bool sphere, float3
 {
     WaterPush push;
     constexpr float kG = 9.81f;
-    const b3WorldTransform t = b3Body_GetTransform(id);
+#if defined(BOX3D_GPU)
+    b3GpuBodyMotion bm;
+    if (!b3World_GetBodyMotion(world_, id, &bm))
+        return push;
+#else
+    struct {
+        b3WorldTransform transform;
+        b3Pos center;
+        b3Vec3 linearVelocity;
+        b3Vec3 angularVelocity;
+        float mass;
+        float gravityScale;
+        bool awake;
+    } bm;
+    bm.transform = b3Body_GetTransform(id);
+    const b3MassData md = b3Body_GetMassData(id);
+    bm.center = b3TransformWorldPoint(bm.transform, md.center);
+    bm.linearVelocity = b3Body_GetLinearVelocity(id);
+    bm.angularVelocity = b3Body_GetAngularVelocity(id);
+    bm.mass = md.mass;
+    bm.gravityScale = b3Body_GetGravityScale(id);
+    bm.awake = b3Body_IsAwake(id);
+#endif
+    const b3WorldTransform t = bm.transform;
     const b3Vec3 o0 = b3RotateVector(t.q, {offset.x, offset.y, offset.z});
     const float3 c = {float(t.p.x) + o0.x, float(t.p.y) + o0.y, float(t.p.z) + o0.z};  // the shape's centre
     const float reach = 2.0f * std::max(half.x, std::max(half.y, half.z));  // (full extent)
     if (c.y - length(half) > waterTop_)
         return push;  // (above any wave: most of what lies about in a scene that has the sea beside it)
-    const WaterSample centre = water_->sample(c);
-    if (centre.body < 0 || centre.depth < -reach)
-        return push;  // not in water (or well above it)
-    const WaterSystem::Body& wb = *water_->body(uint32_t(centre.body));
+    const int32_t bodyIdx = water_->findBodyAt(c.x, c.z);
+    if (bodyIdx < 0)
+        return push;
+    const WaterSystem::Body& wb = *water_->body(uint32_t(bodyIdx));
     if (!wb.desc.buoyancy)
         return push;
+    float minY = 0.0f, maxY = 0.0f;
+    water_->heightRange(wb, minY, maxY);
+    if (c.y - reach > maxY)
+        return push;  // well above this body's highest wave
+    const bool isRiver = wb.desc.shape == WaterShape::River;
+    const bool multiNonOcean = water_->count() > 1 && wb.desc.shape != WaterShape::Ocean;
+    bool haveCentreHeight = false;
+    float centreHeight = 0.0f;
+    float3 centreFlow = {wb.flowX, 0.0f, wb.flowZ};
+    if (isRiver) {
+        const WaterSample cs = water_->sample(c);
+        if (cs.body < 0 || cs.depth < -reach)
+            return push;
+        centreHeight = cs.height;
+        centreFlow = cs.flow;
+        haveCentreHeight = true;
+    } else if (c.y - reach > minY) {
+        centreHeight = water_->sampleHeight(wb, c.x, c.z);
+        haveCentreHeight = true;
+        if (centreHeight - c.y < -reach)
+            return push;  // not in water (or well above it)
+    }
     const WaterMaterial& m = wb.material;
-    const float mass = b3Body_GetMass(id);
+    const float mass = bm.mass;
     const bool moving = wb.waveCount > 0 || m.flowSpeed != 0.0f;
-    if (moving && !b3Body_IsAwake(id))
+    if (moving && !bm.awake)
         push.wakes = true;
-    float own = 1.0f;  // the share of the water's push the body itself takes (see below)
-    auto dragAt = [&](float3 p, float share, float volume) {
-        const b3Vec3 v = b3Body_GetWorldPointVelocity(id, toPos(p));
-        const WaterSample s = water_->sample(p);
-        const float3 rel = {v.x - s.flow.x * m.current, v.y, v.z - s.flow.z * m.current};
-        const float speed = length(rel);
-        if (speed < 1e-4f)
-            return;
-        const float area = std::cbrt(volume * volume);
-        float f = m.drag * share * m.density * (0.5f * area * speed + 2.0f * volume) * speed;
-        f = std::min(f, mass * share * speed / kStep) * own;  // (no reversal in one step)
-        const float3 force = rel * (-f / speed);
-        push.forces.push_back({{force.x, force.y, force.z}, toPos(p)});
+    auto pointVel = [&](float3 p) {
+        return b3Add(bm.linearVelocity, b3Cross(bm.angularVelocity, b3SubPos(toPos(p), bm.center)));
     };
     // The lift at points (the ball's centre, or each cell's), and how stiff it is: newtons per
     // metre the body sinks at the waterline. Each point's depth is taken where it will be at the
     // step's end: a spring pushing from where the body was adds energy at every bounce (a step
     // is long next to a light body's bob), one from where it is going takes it out.
     auto ahead = [&](float3 p) {
-        const b3Vec3 v = b3Body_GetWorldPointVelocity(id, toPos(p));
+        const b3Vec3 v = pointVel(p);
         return float3{p.x + v.x * kStep, p.y + v.y * kStep, p.z + v.z * kStep};
     };
     float3 at[27];
@@ -1585,7 +1627,20 @@ PhysicsWorld::WaterPush PhysicsWorld::floatBody(b3BodyId id, bool sphere, float3
     if (sphere) {
         const float r = half.x;
         const float3 q = ahead(c);
-        const float h = std::clamp(water_->sample(q).height - (q.y - r), 0.0f, 2.0f * r);
+        float sHeight = 0.0f;
+        if (q.y - r >= maxY) {
+            return push;
+        } else if (q.y + r <= minY && (wb.desc.shape == WaterShape::Ocean || water_->inside(wb, q.x, q.z))) {
+            sHeight = minY;
+        } else if (multiNonOcean) {
+            const WaterSample s = water_->sample(q);
+            if (s.body < 0)
+                return push;
+            sHeight = s.height;
+        } else {
+            sHeight = water_->sampleHeight(wb, q.x, q.z);
+        }
+        const float h = std::clamp(sHeight - (q.y - r), 0.0f, 2.0f * r);
         const float submerged = kPi * h * h * (3.0f * r - h) / 3.0f;
         volume = 4.0f / 3.0f * kPi * r * r * r;
         if (submerged <= 0.0f)
@@ -1611,12 +1666,25 @@ PhysicsWorld::WaterPush PhysicsWorld::floatBody(b3BodyId id, bool sphere, float3
             const b3Vec3 o = b3RotateVector(t.q, {local.x, local.y, local.z});
             const float3 p = {c.x + o.x, c.y + o.y, c.z + o.z};
             const float3 q = ahead(p);
-            const WaterSample s = water_->sample(q);
-            if (s.body < 0)
+            if (q.y - cellHalfY >= maxY)
                 continue;
-            const float share = std::clamp((s.height - (q.y - cellHalfY)) / (2.0f * cellHalfY), 0.0f, 1.0f);
-            if (share <= 0.0f)
-                continue;
+            float share;
+            if (q.y + cellHalfY <= minY && (wb.desc.shape == WaterShape::Ocean || water_->inside(wb, q.x, q.z))) {
+                share = 1.0f;
+            } else {
+                float sHeight;
+                if (multiNonOcean) {
+                    const WaterSample s = water_->sample(q);
+                    if (s.body < 0)
+                        continue;
+                    sHeight = s.height;
+                } else {
+                    sHeight = water_->sampleHeight(wb, q.x, q.z);
+                }
+                share = std::clamp((sHeight - (q.y - cellHalfY)) / (2.0f * cellHalfY), 0.0f, 1.0f);
+                if (share <= 0.0f)
+                    continue;
+            }
             if (share < 1.0f)
                 waterline += volume / (2.0f * cellHalfY);
             at[count] = p;
@@ -1634,33 +1702,52 @@ PhysicsWorld::WaterPush PhysicsWorld::floatBody(b3BodyId id, bool sphere, float3
     // water's push (lift, drag, damping) is scaled to the body's own share of that mass, about
     // its weight: the depth it floats at is kept.
     float lift = 0.0f;
-    push.forces.reserve(2 * count);
     for (uint32_t i = 0; i < count; ++i)
         lift += up[i];
     const float added = 0.5f * lift / kG;
     const float inertia = std::max(mass + added, stiffness * kStep * kStep);
-    own = mass / inertia;
-    const float weight = mass * kG * b3Body_GetGravityScale(id);
+    const float own = mass / inertia;
+    const float weight = mass * kG * bm.gravityScale;
     const float k = own + (1.0f - own) * std::max(weight, 0.0f) / lift;
+    auto addForceAt = [&](float3 p, b3Vec3 f) {
+        push.force = b3Add(push.force, f);
+        push.torque = b3Add(push.torque, b3Cross(b3SubPos(toPos(p), bm.center), f));
+        push.pushed = true;
+        push.hasTorque = true;
+    };
     for (uint32_t i = 0; i < count; ++i) {
-        push.forces.push_back({{0.0f, up[i] * k, 0.0f}, toPos(at[i])});
-        dragAt(at[i], shares[i], volume);
+        addForceAt(at[i], {0.0f, up[i] * k, 0.0f});
+        const b3Vec3 v = pointVel(at[i]);
+        const float3 flow = isRiver ? water_->sample(at[i]).flow : centreFlow;
+        const float3 rel = {v.x - flow.x * m.current, v.y, v.z - flow.z * m.current};
+        const float speed = length(rel);
+        if (speed >= 1e-4f) {
+            const float area = std::cbrt(volume * volume);
+            float f = m.drag * shares[i] * m.density * (0.5f * area * speed + 2.0f * volume) * speed;
+            f = std::min(f, mass * shares[i] * speed / kStep) * own;  // (no reversal in one step)
+            const float3 force = rel * (-f / speed);
+            addForceAt(at[i], {force.x, force.y, force.z});
+        }
     }
     // Heave: moving up or down through the surface makes waves that carry energy off: damped by
     // how much the waterline cuts, at 0.15 of critical (drag 1), so a drop bobs two or three
     // times, each smaller.
-    const b3Vec3 v = b3Body_GetLinearVelocity(id);
+    const b3Vec3 v = bm.linearVelocity;
     const float size = sphere ? half.x : std::cbrt(half.x * half.y * half.z);
-    const float3 surface = {c.x, centre.height, c.z};
+    if (!haveCentreHeight && (waterline > 0.0f || -v.y > 0.5f)) {
+        centreHeight = water_->sampleHeight(wb, c.x, c.z);
+        haveCentreHeight = true;
+    }
+    const float3 surface = {c.x, centreHeight, c.z};
     push.wet = true;
-    push.entry = {surface, -v.y, size, mass, centre.body};
+    push.entry = {surface, -v.y, size, mass, bodyIdx};
     push.stirs = waterline > 0.0f;
-    const float3 rel = {v.x - centre.flow.x * m.current, v.y, v.z - centre.flow.z * m.current};
-    push.stir = {bodyKey(id), surface, length(rel), std::sqrt(waterline / kPi), centre.body};
+    const float3 rel = {v.x - centreFlow.x * m.current, v.y, v.z - centreFlow.z * m.current};
+    push.stir = {bodyKey(id), surface, length(rel), std::sqrt(waterline / kPi), bodyIdx};
     if (waterline > 0.0f) {
-        const float c = std::min(0.3f * m.drag * std::sqrt(m.density * kG * waterline * inertia), inertia / kStep);
-        push.damped = true;
-        push.damping = {0.0f, -v.y * c * own, 0.0f};
+        const float damp = std::min(0.3f * m.drag * std::sqrt(m.density * kG * waterline * inertia), inertia / kStep);
+        push.force.y -= v.y * damp * own;
+        push.pushed = true;
     }
     // Its wake (ripples): the water it pushes through the surface in a step (waterline area x
     // vertical speed) raised around it, over twice its width (a whole plunge: a few cm to a few
@@ -1673,10 +1760,10 @@ PhysicsWorld::WaterPush PhysicsWorld::floatBody(b3BodyId id, bool sphere, float3
             push.splash = std::min(pushed + slide, 0.05f) * m.rippleStrength, push.splashRadius = radius;
     }
     if (sphere) {
-        const b3Vec3 w = b3Body_GetAngularVelocity(id);
+        const b3Vec3 w = bm.angularVelocity;
         const float r = half.x, damp = 0.5f * m.drag * shares[0] * mass * r * r;
-        push.turned = true;
-        push.torque = {-w.x * damp, -w.y * damp, -w.z * damp};
+        push.torque = b3Add(push.torque, {-w.x * damp, -w.y * damp, -w.z * damp});
+        push.hasTorque = true;
     }
     return push;
 }
@@ -1866,6 +1953,41 @@ void PhysicsWorld::publish(StepResults& r, double mainMs)
     std::optional<profiler::ScopedZone> zone(std::in_place, kPoses);
     // Many moving in the background: the renderer poses them (those it has a row of already). A move's item
     // is the one of the same number.
+    const bool posing = poseAllowed_ && (poseAlways_ || (pending_ && r.moveCount >= (posedBodies_.empty() ? 1024u : 512u)));
+#if defined(BOX3D_GPU)
+    if (posing && gpuMade_ && r.onGpu > 16384 && r.moves.empty() && !posedDirty_ && posedStep_.items.size() == r.onGpu &&
+        posedBodies_.size() == r.onGpu && (!water_ || !water_->count()) && b3World_GetGpuStats(world_).finished == 0) {
+        if (SDL_GPUBuffer* shared = static_cast<SDL_GPUBuffer*>(b3World_ShareGpuPoses(world_))) {
+            ++posedStep_.step;
+            ++posedStep_.revision;
+            posedStep_.changed.clear();
+            posedStep_.results = shared;
+            zone.reset();
+            writeEntityBodies(1.0f);
+            const double ms = double(SDL_GetTicksNS() - t0) * 1e-6;
+            mainMs_ = float(mainMs + ms);
+            stepMs_ = pending_ ? float(r.ms + ms) : mainMs_;
+            totalMs_ += double(stepMs_);
+            pending_ = false;
+            if (afterStep_) {
+                FX_ZONE_CAT("PhysicsWorld::afterStep", Physics);
+                afterStep_();
+            }
+            if (!kept_.empty()) {
+                const uint64_t hash = stateHash();
+                auto& slot = stepHashes_[stepIndex_ % stepHashes_.size()];
+                if (resimulating_ && slot.first == stepIndex_) {
+                    ++rollbackChecks_;
+                    if (slot.second != hash)
+                        ++rollbackMismatches_;
+                }
+                slot = {stepIndex_, hash};
+                keep();
+            }
+            return;
+        }
+    }
+#endif
 #if defined(BOX3D_GPU)
     const b3GpuPoses poses = r.onGpu && gpuMade_ ? b3World_GetGpuPoses(world_) : b3GpuPoses{};
     const uint32_t onGpu = poses.last ? std::min(r.onGpu, uint32_t(bodies_.size())) : 0;
@@ -1885,7 +2007,7 @@ void PhysicsWorld::publish(StepResults& r, double mainMs)
         return r.moves[i - onGpu];
     };
     const uint32_t moves = onGpu + uint32_t(r.moves.size());
-    const bool posing = poseAllowed_ && (poseAlways_ || (pending_ && r.moveCount >= (posedBodies_.empty() ? 1024u : 512u)));
+    posedDirty_ = false;
     posedBefore_.swap(posedBodies_);
     posedBodies_.assign(posing ? moves : 0, kNoBody);
     const uint32_t itemsBefore = uint32_t(posedStep_.items.size());
@@ -2102,12 +2224,6 @@ void PhysicsWorld::publish(StepResults& r, double mainMs)
 void PhysicsWorld::setRollbackWindow(uint32_t steps)
 {
     settle();
-#if defined(BOX3D_GPU)
-    if (steps && valid())  // (a tick simulated again must come out the same)
-        b3World_DisableGpu(world_), gpuMade_ = behind_ = false, posedStep_.results = nullptr;
-#endif
-    if (steps)
-        gpuMaking_.reset(), gpuLater_ = -1;
     dropKept();
     kept_.resize(steps);
     stepHashes_.assign(steps ? steps + 2 : 0, {~0ull, 0});
@@ -2342,6 +2458,7 @@ bool PhysicsWorld::teleport(uint64_t entity, float3 position, const float* rotat
         b.prev = b.curr = t;
         b.placed = launch_;
         b.fresh = true;
+        posedDirty_ = true;
         activate(uint32_t(index));
         WorldTransform wt = {};
         const fpak::InstanceGpu r = row(b, t);
@@ -2392,8 +2509,6 @@ bool PhysicsWorld::setGpuContacts(int contacts)
     if (!valid() || (contacts < 0 && !gpuMade_))
         return contacts < 0;
 #if defined(BOX3D_GPU)
-    if (!kept_.empty())  // (setRollbackWindow)
-        return contacts < 0;
 #if defined(__EMSCRIPTEN__)
     // (Its shaders take the browser seconds: the CPU goes on until they are there. useGpuWhenBig)
     if (!gpuMade_ && !(gpuMaking_ && gpuMaking_->done.load())) {
@@ -2436,7 +2551,7 @@ bool PhysicsWorld::setGpuContacts(int contacts)
 // Most worlds stay small, where the CPU is faster: they never pay for the GPU's side.
 void PhysicsWorld::useGpuWhenBig()
 {
-    if (gpuLater_ < 0 || !kept_.empty())
+    if (gpuLater_ < 0)
         return;
 #if defined(BOX3D_GPU)
 #if defined(__EMSCRIPTEN__)
@@ -3078,19 +3193,26 @@ void PhysicsWorld::collectMoves(StepResults& r) const
     r.moves.clear();
     r.moveCount = r.onGpu = 0;
 #if defined(BOX3D_GPU)
-    if (const b3GpuPoses poses = gpuMade_ ? b3World_GetGpuPoses(world_) : b3GpuPoses{}; poses.last) {
-        const auto find = [&](b3BodyId id) {
-            const int i = id.index1 - 1;
-            return i >= 0 && i < poses.count && poses.last[i].step == poses.step ? poses.last + i : nullptr;
-        };
-        r.onGpu = uint32_t(bodies_.size());
-        r.moveCount = uint32_t(b3World_GetAwakeBodyCount(world_));
-        for (const uint32_t i : movers_)  // (as they were when the step began: nothing changes them meanwhile)
-            if (const EntityBody& eb = entityBodies_[i]; eb.dynamic || eb.kinematic)
-                if (const b3GpuPose* const p = find(eb.id)) {
-                    r.moves.push_back({uint32_t(kEntityBodyTag | i), eb.id, {p->p, p->q}});
-                }
-        return;
+    if (gpuMade_ && b3World_HasGpuPoses(world_)) {
+        if (bodies_.size() > 16384 && movers_.empty() && !posedDirty_) {
+            r.onGpu = uint32_t(bodies_.size());
+            r.moveCount = uint32_t(b3World_GetAwakeBodyCount(world_));
+            return;
+        }
+        if (const b3GpuPoses poses = b3World_GetGpuPoses(world_); poses.last) {
+            const auto find = [&](b3BodyId id) {
+                const int i = id.index1 - 1;
+                return i >= 0 && i < poses.count && poses.last[i].step == poses.step ? poses.last + i : nullptr;
+            };
+            r.onGpu = uint32_t(bodies_.size());
+            r.moveCount = uint32_t(b3World_GetAwakeBodyCount(world_));
+            for (const uint32_t i : movers_)  // (as they were when the step began: nothing changes them meanwhile)
+                if (const EntityBody& eb = entityBodies_[i]; eb.dynamic || eb.kinematic)
+                    if (const b3GpuPose* const p = find(eb.id)) {
+                        r.moves.push_back({uint32_t(kEntityBodyTag | i), eb.id, {p->p, p->q}});
+                    }
+            return;
+        }
     }
 #endif
     const b3BodyEvents events = b3World_GetBodyEvents(world_);
@@ -3259,7 +3381,13 @@ bool PhysicsWorld::stepUnderWay() const { return stepThread_ && stepThread_->bus
 uint64_t PhysicsWorld::stateHash() const
 {
     settle();
-    return b3World_IsValid(world_) ? b3HashWorldState(b3GetWorldFromId(world_)) : 0;
+    if (!b3World_IsValid(world_))
+        return 0;
+#if defined(BOX3D_GPU)
+    if (gpuMade_ && b3World_HasGpuPoses(world_))
+        return b3World_GetGpuStateHash(world_);
+#endif
+    return b3HashWorldState(b3GetWorldFromId(world_));
 }
 
 // A step's results are for the next one's beginning. The GPU has that long for it: run at once, it took most of

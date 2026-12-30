@@ -25,7 +25,8 @@ void gerstner(const WaterSystem::Body& b, float x, float z, float t, float3& off
     for (uint32_t i = 0; i < b.waveCount; ++i) {
         const GerstnerWave& w = b.waves[i];
         const float theta = w.k * (w.dirX * x + w.dirZ * z) - w.omega * t + w.phase;
-        const float c = dmath::cos(theta), s = dmath::sin(theta);
+        float s, c;
+        dmath::sincos(theta, s, c);
         offset.x += w.steepness * w.amplitude * w.dirX * c;
         offset.y += w.amplitude * s;
         offset.z += w.steepness * w.amplitude * w.dirZ * c;
@@ -35,6 +36,21 @@ void gerstner(const WaterSystem::Body& b, float x, float z, float t, float3& off
         normal.y -= w.steepness * ka * s;
     }
     normal = normalize(normal);
+}
+
+// Displacement only (bit-exact with gerstner(), skips normal evaluation and normalize()).
+void gerstnerOffset(const WaterSystem::Body& b, float x, float z, float t, float& ox, float& oy, float& oz)
+{
+    ox = oy = oz = 0.0f;
+    for (uint32_t i = 0; i < b.waveCount; ++i) {
+        const GerstnerWave& w = b.waves[i];
+        const float theta = w.k * (w.dirX * x + w.dirZ * z) - w.omega * t + w.phase;
+        float s, c;
+        dmath::sincos(theta, s, c);
+        ox += w.steepness * w.amplitude * w.dirX * c;
+        oy += w.amplitude * s;
+        oz += w.steepness * w.amplitude * w.dirZ * c;
+    }
 }
 
 // Deterministic pseudo-random numbers in [0, 1) (waves must not change between runs).
@@ -129,14 +145,13 @@ void writeWaterBodyJson(JsonWriter& w, const char* key, const WaterBodyDesc& d)
 
 float2 waterBodyToWorld(const WaterSystem::Body& b, float2 local)
 {
-    return waterBodyToWorld(b, dmath::cos(b.yaw), dmath::sin(b.yaw), local);
+    return waterBodyToWorld(b, b.cosYaw, b.sinYaw, local);
 }
 
 float2 waterWorldToBody(const WaterSystem::Body& b, float x, float z)
 {
-    const float c = dmath::cos(b.yaw), s = dmath::sin(b.yaw);
     const float dx = x - b.position.x, dz = z - b.position.z;
-    return {dx * c - dz * s, dx * s + dz * c};
+    return {dx * b.cosYaw - dz * b.sinYaw, dx * b.sinYaw + dz * b.cosYaw};
 }
 
 void WaterSystem::clear()
@@ -198,6 +213,7 @@ void WaterSystem::setPose(uint32_t id, float3 position, float yaw)
         return;
     b.position = position;
     b.yaw = yaw;
+    dmath::sincos(b.yaw, b.sinYaw, b.cosYaw);
     ++revision_;
 }
 
@@ -272,6 +288,10 @@ void WaterSystem::resolve(Body& b)
             FX_WARN("water: overrides are malformed (%s)", e.what());
         }
     }
+    float fs, fc;
+    dmath::sincos(b.material.windDirection * kPi / 180.0f, fs, fc);
+    b.flowX = fc * b.material.flowSpeed;
+    b.flowZ = fs * b.material.flowSpeed;
     buildWaves(b);
     buildPath(b);
 }
@@ -279,6 +299,8 @@ void WaterSystem::resolve(Body& b)
 void WaterSystem::buildPath(Body& b)
 {
     b.path.clear();
+    b.pathMinY = 0.0f;
+    b.pathMaxY = 0.0f;
     const std::vector<float>& p = b.desc.points;
     const size_t n = p.size() / 2;
     if (b.desc.shape != WaterShape::River || n < 2)
@@ -290,6 +312,7 @@ void WaterSystem::buildPath(Body& b)
     };
     constexpr int kSteps = 8;
     float s = 0.0f;
+    bool first = true;
     for (size_t i = 0; i + 1 < n; ++i)
         for (int k = 0; k < (i + 2 == n ? kSteps + 1 : kSteps); ++k) {
             const float t = float(k) / float(kSteps), t2 = t * t, t3 = t2 * t;
@@ -300,6 +323,13 @@ void WaterSystem::buildPath(Body& b)
             if (!b.path.empty()) {
                 const Body::PathPoint& last = b.path.back();
                 s += std::sqrt((q.x - last.x) * (q.x - last.x) + (q.z - last.z) * (q.z - last.z));
+            }
+            if (first) {
+                b.pathMinY = b.pathMaxY = q.y;
+                first = false;
+            } else {
+                b.pathMinY = std::min(b.pathMinY, q.y);
+                b.pathMaxY = std::max(b.pathMaxY, q.y);
             }
             b.path.push_back({q.x, q.z, q.y, s});
         }
@@ -525,14 +555,13 @@ float WaterSystem::top() const
     return y;
 }
 
-WaterSample WaterSystem::sample(float3 p) const
+int32_t WaterSystem::findBodyAt(float x, float z) const
 {
-    WaterSample s;
     const Body* hit = nullptr;
     int32_t id = -1;
     for (size_t i = 0; i < bodies_.size(); ++i) {
         const Body& b = bodies_[i];
-        if (!b.alive || !b.visible || !inside(b, p.x, p.z))
+        if (!b.alive || !b.visible || !inside(b, x, z))
             continue;
         // Bodies inside others (a pool in the ocean): the smallest wins; the ocean always last.
         if (!hit || (hit->desc.shape == WaterShape::Ocean && b.desc.shape != WaterShape::Ocean)) {
@@ -540,8 +569,69 @@ WaterSample WaterSystem::sample(float3 p) const
             id = int32_t(i);
         }
     }
-    if (!hit)
+    return id;
+}
+
+void WaterSystem::heightRange(const Body& b, float& minY, float& maxY) const
+{
+    const float amp = usesOcean(b) ? 2.0f * ocean_.maxAmplitude : b.waveAmplitude;
+    minY = b.position.y + b.pathMinY - amp;
+    maxY = b.position.y + b.pathMaxY + amp;
+}
+
+float WaterSystem::sampleHeight(const Body& b, float x, float z) const
+{
+    const float t = float(simTime_);
+    float height;
+    if (usesOcean(b) && ocean_.valid()) {
+        height = b.position.y + ocean_.sampleHeight(x, z, t);
+    } else {
+        float ox, oy, oz;
+        float sx = x, sz = z;
+        for (int it = 0; it < 2; ++it) {
+            gerstnerOffset(b, sx, sz, t, ox, oy, oz);
+            sx = x - ox;
+            sz = z - oz;
+        }
+        gerstnerOffset(b, sx, sz, t, ox, oy, oz);
+        height = b.position.y + oy;
+    }
+    if (b.desc.shape == WaterShape::River) {
+        const float2 l = waterWorldToBody(b, x, z);
+        uint32_t i;
+        float u, d2;
+        if (nearestOnPath(b, l.x, l.y, i, u, d2)) {
+            const Body::PathPoint &a = b.path[i], &c = b.path[i + 1];
+            height += a.y + (c.y - a.y) * u;
+        }
+    }
+    return height;
+}
+
+bool WaterSystem::mayTouch(float3 p, float reach) const
+{
+    const int32_t id = findBodyAt(p.x, p.z);
+    if (id < 0)
+        return false;
+    const Body& b = bodies_[size_t(id)];
+    if (!b.desc.buoyancy)
+        return false;
+    float minY, maxY;
+    heightRange(b, minY, maxY);
+    if (p.y - reach > maxY)
+        return false;
+    if (p.y - reach <= minY)
+        return true;
+    return sampleHeight(b, p.x, p.z) - p.y >= -reach;
+}
+
+WaterSample WaterSystem::sample(float3 p) const
+{
+    WaterSample s;
+    const int32_t id = findBodyAt(p.x, p.z);
+    if (id < 0)
         return s;
+    const Body* hit = &bodies_[size_t(id)];
     const float t = float(simTime_);
     s.body = id;
     if (usesOcean(*hit) && ocean_.valid()) {
@@ -561,8 +651,7 @@ WaterSample WaterSystem::sample(float3 p) const
         s.height = hit->position.y + offset.y;
         s.normal = normal;
     }
-    const float flowAngle = hit->material.windDirection * kPi / 180.0f;
-    s.flow = {dmath::cos(flowAngle) * hit->material.flowSpeed, 0.0f, dmath::sin(flowAngle) * hit->material.flowSpeed};
+    s.flow = {hit->flowX, 0.0f, hit->flowZ};
     if (hit->desc.shape == WaterShape::River) {
         // Down the river: its height along the path, its flow along the path's direction (fastest
         // in the middle, slower toward the banks).

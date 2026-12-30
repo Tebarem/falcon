@@ -50,6 +50,11 @@ constexpr uint32_t kArgCull1 = 0, kArgCull2 = 16, kArgExpand1 = 32, kArgExpand2 
 constexpr uint32_t kArgDraw1 = 64, kArgDraw1Masked = 96, kArgDraw2 = 128, kArgDraw2Masked = 160;
 constexpr uint32_t kArgsBytes = 256;  // (192..256: the transparent pass's, culling.slang)
 constexpr uint32_t kCounterCount = 16;
+constexpr uint32_t kReadbackCountersOff = 0;
+constexpr uint32_t kReadbackVsmOff = kReadbackCountersOff + kCounterCount * 4;
+constexpr uint32_t kReadbackPickOff = kReadbackVsmOff + VirtualShadowMap::kCounterWords * 4;
+constexpr uint32_t kReadbackFeedbackOff = kReadbackPickOff + 16;
+constexpr uint32_t kReadbackBytes = kReadbackFeedbackOff + (1 + VirtualTextureSystem::kFeedbackCapacity) * 4;
 constexpr uint32_t kClustersPerChunk = 64;
 constexpr uint32_t kIndicesPerCluster = 128 * 3;
 constexpr uint32_t kFlagOcclusion = 1u << 0, kFlagCone = 1u << 1, kFlagForceRetest = 1u << 2, kFlagNoAlphaMask = 1u << 3;
@@ -356,14 +361,8 @@ bool GpuDrivenRenderer::init(const GpuDevice& gpu, const ScenePak& pak, VirtualT
         return false;
 
     for (uint32_t i = 0; i < kReadbackSlots; ++i) {
-        SDL_GPUTransferBufferCreateInfo t = {SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD, kCounterCount * 4, 0};
-        readback_[i] = gpumem::createTransferBuffer("Renderer", device_, &t, "cull stats readback");
-        t.size = (1 + VirtualTextureSystem::kFeedbackCapacity) * 4;
-        feedbackReadback_[i] = gpumem::createTransferBuffer("Renderer", device_, &t, "vt feedback readback");
-        t.size = VirtualShadowMap::kCounterWords * 4;
-        vsmReadback_[i] = gpumem::createTransferBuffer("Renderer", device_, &t, "shadow stats readback");
-        t.size = 16;
-        pickReadback_[i] = gpumem::createTransferBuffer("Renderer", device_, &t, "pick readback");
+        SDL_GPUTransferBufferCreateInfo t = {SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD, kReadbackBytes, 0};
+        readback_[i] = gpumem::createTransferBuffer("Renderer", device_, &t, "frame stats readback");
     }
     FX_INFO("gpu-driven: %u instances, %llu cluster instances, %u chunks, %u max visible clusters (%.0f MB index buffer)",
             instanceCount_, (unsigned long long)clusterInstances, maxChunks_, maxVisible_,
@@ -486,9 +485,6 @@ void GpuDrivenRenderer::shutdown()
         if (readbackFence_[i])
             SDL_ReleaseGPUFence(device_, readbackFence_[i]);
         gpumem::releaseTransferBuffer(device_, readback_[i]);
-        gpumem::releaseTransferBuffer(device_, pickReadback_[i]);
-        gpumem::releaseTransferBuffer(device_, feedbackReadback_[i]);
-        gpumem::releaseTransferBuffer(device_, vsmReadback_[i]);
     }
     for (SDL_GPUTexture* t : {visTexture_, depth_, color_, reactive_, reflectSource_, reflectWeight_, reflectNormal_, reflectMask_, reflectHits_, reflectFar_})
         gpumem::releaseTexture(device_, t);
@@ -825,52 +821,48 @@ void GpuDrivenRenderer::pollStats()
             else if (gpuprof::sectionMs(readbackTicket_[i], reflectName, ms))
                 reflectFrom_ = std::clamp(reflectFrom_ * std::clamp(std::pow(ms / kCrowdReflectMs, 0.1f), 0.98f, 1.05f), kReflectFrom, 1.0f);
         }
-        const uint32_t* c = static_cast<const uint32_t*>(SDL_MapGPUTransferBuffer(device_, readback_[i], false));
-        if (c && readbackFrame_[i] >= stats_.frame) {
-            const auto* v = static_cast<const uint32_t*>(SDL_MapGPUTransferBuffer(device_, vsmReadback_[i], false));
-            stats_ = {c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], c[8], c[9],
-                      v ? v[0] : 0, v ? v[1] : 0, v ? v[2] : 0, v ? v[3] : 0, v ? v[4] : 0, v ? v[5] : 0, v ? v[6] : 0,
-                      v ? v[9] : 0, c[14], c[15],
-                      readbackFrame_[i], true};
-            if (v) {
+        const uint8_t* mapped = static_cast<const uint8_t*>(SDL_MapGPUTransferBuffer(device_, readback_[i], false));
+        if (mapped) {
+            const uint32_t* c = reinterpret_cast<const uint32_t*>(mapped + kReadbackCountersOff);
+            if (readbackFrame_[i] >= stats_.frame) {
+                const uint32_t* v = reinterpret_cast<const uint32_t*>(mapped + kReadbackVsmOff);
+                stats_ = {c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], c[8], c[9],
+                          v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[9], c[14], c[15],
+                          readbackFrame_[i], true};
                 static const uint32_t shadowsName = profiler::intern("Shadows", profiler::Category::Rendering);
                 float shadowMs = -1.0f;
                 if (!gpuprof::sectionMs(readbackTicket_[i], shadowsName, shadowMs))
                     shadowMs = -1.0f;
                 vsm_->noteFrame(v, shadowMs);
-                SDL_UnmapGPUTransferBuffer(device_, vsmReadback_[i]);
+                vsm_->noteRecordOverflow(stats_.vsmOverflow != 0);
+                // Scatter's smallest size on screen: raised at once by about what the visible clusters
+                // wanted over the budget (their counts go on past it), lowered slowly (and only well
+                // under it) so the edge where far grass ends doesn't come and go.
+                const uint32_t used = stats_.visible1 + stats_.visible2 + stats_.masked1 + stats_.masked2;
+                if ((stats_.overflow & 3) || used > maxVisible_ / 10 * 9) {
+                    const float over = std::sqrt(float(used) / (float(maxVisible_) * 0.8f));
+                    scatterPixels_ = std::min(std::max(scatterPixels_, 2.0f) * std::clamp(over, 1.1f, 2.0f), 512.0f);
+                    scatterCalm_ = 0;
+                } else if (scatterPixels_ > 0.0f && used < maxVisible_ / 10 * 6 && ++scatterCalm_ >= 30) {
+                    scatterPixels_ = scatterPixels_ * 0.9f < 2.0f ? 0.0f : scatterPixels_ * 0.9f;
+                    scatterCalm_ = 0;
+                }
             }
-            vsm_->noteRecordOverflow(stats_.vsmOverflow != 0);
-            // Scatter's smallest size on screen: raised at once by about what the visible clusters
-            // wanted over the budget (their counts go on past it), lowered slowly (and only well
-            // under it) so the edge where far grass ends doesn't come and go.
-            const uint32_t used = stats_.visible1 + stats_.visible2 + stats_.masked1 + stats_.masked2;
-            if ((stats_.overflow & 3) || used > maxVisible_ / 10 * 9) {
-                const float over = std::sqrt(float(used) / (float(maxVisible_) * 0.8f));
-                scatterPixels_ = std::min(std::max(scatterPixels_, 2.0f) * std::clamp(over, 1.1f, 2.0f), 512.0f);
-                scatterCalm_ = 0;
-            } else if (scatterPixels_ > 0.0f && used < maxVisible_ / 10 * 6 && ++scatterCalm_ >= 30) {
-                scatterPixels_ = scatterPixels_ * 0.9f < 2.0f ? 0.0f : scatterPixels_ * 0.9f;
-                scatterCalm_ = 0;
-            }
-        }
-        if (c)
-            SDL_UnmapGPUTransferBuffer(device_, readback_[i]);
-        if (pickSlotRequest_[i] != 0) {
-            if (const auto* p = static_cast<const uint32_t*>(SDL_MapGPUTransferBuffer(device_, pickReadback_[i], false))) {
+            if (pickSlotRequest_[i] != 0) {
+                const uint32_t* p = reinterpret_cast<const uint32_t*>(mapped + kReadbackPickOff);
                 if (pickSlotRequest_[i] == pickRequest_) {  // a newer click supersedes older answers
                     pickSlot_ = p[0];
                     pickCluster_ = p[1];
                     pickTriangle_ = p[2];
                     pickAnswered_ = pickRequest_;
                 }
-                SDL_UnmapGPUTransferBuffer(device_, pickReadback_[i]);
+                pickSlotRequest_[i] = 0;
             }
-            pickSlotRequest_[i] = 0;
-        }
-        if (const auto* fb = static_cast<const uint32_t*>(SDL_MapGPUTransferBuffer(device_, feedbackReadback_[i], false))) {
+            const uint32_t* fb = reinterpret_cast<const uint32_t*>(mapped + kReadbackFeedbackOff);
             vt_->consumeFeedback(fb, readbackFrame_[i]);
-            SDL_UnmapGPUTransferBuffer(device_, feedbackReadback_[i]);
+            SDL_UnmapGPUTransferBuffer(device_, readback_[i]);
+        } else {
+            pickSlotRequest_[i] = 0;
         }
         scatter_.finishDownloads(i);
         SDL_ReleaseGPUFence(device_, readbackFence_[i]);
@@ -2234,17 +2226,17 @@ void GpuDrivenRenderer::render(SDL_GPUCommandBuffer* cmd, uint32_t displayWidth,
         FX_GPU_PASS(cmd, "stats readback");
         SDL_GPUCopyPass* copy = SDL_BeginGPUCopyPass(cmd);
         const SDL_GPUBufferRegion src = {counters_, 0, kCounterCount * 4};
-        const SDL_GPUTransferBufferLocation dst = {readback_[i], 0};
+        const SDL_GPUTransferBufferLocation dst = {readback_[i], kReadbackCountersOff};
         SDL_DownloadFromGPUBuffer(copy, &src, &dst);
         const SDL_GPUBufferRegion fbSrc = {vt_->feedbackList(), 0, (1 + VirtualTextureSystem::kFeedbackCapacity) * 4};
-        const SDL_GPUTransferBufferLocation fbDst = {feedbackReadback_[i], 0};
+        const SDL_GPUTransferBufferLocation fbDst = {readback_[i], kReadbackFeedbackOff};
         SDL_DownloadFromGPUBuffer(copy, &fbSrc, &fbDst);
         const SDL_GPUBufferRegion vsmSrc = {vsm_->state(), vsm_->counterOffset() * 4, VirtualShadowMap::kCounterWords * 4};
-        const SDL_GPUTransferBufferLocation vsmDst = {vsmReadback_[i], 0};
+        const SDL_GPUTransferBufferLocation vsmDst = {readback_[i], kReadbackVsmOff};
         SDL_DownloadFromGPUBuffer(copy, &vsmSrc, &vsmDst);
         if (pickNow && i == freeSlot) {
             const SDL_GPUBufferRegion pickSrc = {pickBuffer_, 0, 16};
-            const SDL_GPUTransferBufferLocation pickDst = {pickReadback_[i], 0};
+            const SDL_GPUTransferBufferLocation pickDst = {readback_[i], kReadbackPickOff};
             SDL_DownloadFromGPUBuffer(copy, &pickSrc, &pickDst);
             pickSlotRequest_[i] = pickDispatched_;
         }

@@ -1,4 +1,5 @@
 // Hulls as gpu_world.c's packHull leaves them, and the simplexes with which distances to them are found.
+#pragma once
 #include "physics_types.slang"
 
 struct Hull
@@ -70,11 +71,11 @@ FullEdge fullEdge(Hull h, uint i)
 
 uint supportVertex(Hull h, float3 direction)
 {
-    uint best = 0;
+    uint best = 0u;
     float bestDot = -FLT_MAX;
-    for (uint i = 0; i < h.pointCount; ++i)
+    for (uint i = 0u; i < h.pointCount; ++i)
     {
-        float d = dot(hullPoint(h, i), direction);
+        float d = detDot(hullPoint(h, i), direction);
         if (d > bestDot)
         {
             bestDot = d;
@@ -85,11 +86,11 @@ uint supportVertex(Hull h, float3 direction)
 }
 uint supportFace(Hull h, float3 direction)
 {
-    uint best = 0;
+    uint best = 0u;
     float bestDot = -FLT_MAX;
-    for (uint i = 0; i < h.faceCount; ++i)
+    for (uint i = 0u; i < h.faceCount; ++i)
     {
-        float d = dot(hullPlane(h, i).xyz, direction);
+        float d = detDot(hullPlane(h, i).xyz, direction);
         if (d > bestDot)
         {
             bestDot = d;
@@ -119,45 +120,47 @@ struct Simplex
 float2 edgeWeights(float3 a, float3 b)
 {
     float3 ab = b - a;
-    return float2(dot(b, ab), -dot(a, ab));
+    return float2(detDot(b, ab), -detDot(a, ab));
 }
 float4 triangleWeights(float3 a, float3 b, float3 c)
 {
-    float3 n = cross(b - a, c - a);
-    return float4(dot(cross(b, c), n), dot(cross(c, a), n), dot(cross(a, b), n), dot(n, n));
+    float3 n = detCross(b - a, c - a);
+    return float4(detDot(detCross(b, c), n), detDot(detCross(c, a), n), detDot(detCross(a, b), n), detDot(n, n));
 }
 
 bool keep1(inout Simplex s, SimplexVertex a)
 {
-    s.count = 1;
+    s.count = 1u;
     s.v[0] = a;
-    s.v[0].weight = 1;
+    s.v[0].weight = 1.0;
     return true;
 }
 bool keep2(inout Simplex s, SimplexVertex a, SimplexVertex b, float2 weights)
 {
     float3 ab = b.w - a.w;
-    float divisor = dot(ab, ab);
-    s.count = 2;
+    float divisor = detDot(ab, ab);
+    s.count = 2u;
     s.v[0] = a;
     s.v[1] = b;
-    if (divisor <= 0)
+    if (divisor <= 0.0)
         return false;
-    s.v[0].weight = weights.x / divisor;
-    s.v[1].weight = weights.y / divisor;
+    float invD = detRcp(divisor);
+    s.v[0].weight = weights.x * invD;
+    s.v[1].weight = weights.y * invD;
     return true;
 }
 bool keep3(inout Simplex s, SimplexVertex a, SimplexVertex b, SimplexVertex c, float4 weights)
 {
-    s.count = 3;
+    s.count = 3u;
     s.v[0] = a;
     s.v[1] = b;
     s.v[2] = c;
-    if (weights.w <= 0)
+    if (weights.w <= 0.0)
         return false;
-    s.v[0].weight = weights.x / weights.w;
-    s.v[1].weight = weights.y / weights.w;
-    s.v[2].weight = weights.z / weights.w;
+    float invW = detRcp(weights.w);
+    s.v[0].weight = weights.x * invW;
+    s.v[1].weight = weights.y * invW;
+    s.v[2].weight = weights.z * invW;
     return true;
 }
 
@@ -193,7 +196,7 @@ bool solve3(inout Simplex s)
 
 float triple(float3 a, float3 b, float3 c)
 {
-    return dot(a, cross(b, c));
+    return detDot(a, detCross(b, c));
 }
 
 bool solve4(inout Simplex s)
@@ -235,12 +238,13 @@ bool solve4(inout Simplex s)
     if (t.x < 0 && all(bcd.xyz > 0))
         return keep3(s, b, c, d, bcd);
     divisor *= side;
-    if (divisor <= 0)
+    if (divisor <= 0.0)
         return false;
-    s.v[0].weight = t.x / divisor;
-    s.v[1].weight = t.y / divisor;
-    s.v[2].weight = t.z / divisor;
-    s.v[3].weight = t.w / divisor;
+    float invD = detRcp(divisor);
+    s.v[0].weight = t.x * invD;
+    s.v[1].weight = t.y * invD;
+    s.v[2].weight = t.z * invD;
+    s.v[3].weight = t.w * invD;
     return true;
 }
 

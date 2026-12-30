@@ -25,16 +25,27 @@ void cs_histogram(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex)
 {
     bins[gi] = 0;
     GroupMemoryBarrierWithGroupSync();
-    if (tid.x < u.screen.x && tid.y < u.screen.y)
+    const uint2 base = tid.xy * 2;
+    const float2 invScreen = 1.0 / float2(u.screen.xy);
+    [unroll]
+    for (uint oy = 0; oy < 2; ++oy)
     {
-        const float l = luminance(hdr.SampleLevel((float2(tid.xy) + 0.5) / float2(u.screen.xy), 0.0).rgb);
-        if (l > 1e-5)
+        [unroll]
+        for (uint ox = 0; ox < 2; ++ox)
         {
-            const uint bin = uint(saturate((log2(l) - u.range.x) * u.range.y) * 254.0) + 1;  // bin 0: black
-            InterlockedAdd(bins[bin], 1);
+            const uint2 p = base + uint2(ox, oy);
+            if (p.x < u.screen.x && p.y < u.screen.y)
+            {
+                const float l = luminance(hdr.SampleLevel((float2(p) + 0.5) * invScreen, 0.0).rgb);
+                if (l > 1e-5)
+                {
+                    const uint bin = uint(saturate((log2(l) - u.range.x) * u.range.y) * 254.0) + 1;  // bin 0: black
+                    InterlockedAdd(bins[bin], 1);
+                }
+                else
+                    InterlockedAdd(bins[0], 1);
+            }
         }
-        else
-            InterlockedAdd(bins[0], 1);
     }
     GroupMemoryBarrierWithGroupSync();
     if (bins[gi] != 0)

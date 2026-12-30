@@ -382,7 +382,7 @@ void PostProcess::measureExposure(SDL_GPUCommandBuffer* cmd, SDL_GPUTexture* hdr
     SDL_BindGPUComputePipeline(pass, histogramPass_);
     const SDL_GPUTextureSamplerBinding in = {hdr, point_};
     SDL_BindGPUComputeSamplers(pass, 0, &in, 1);
-    SDL_DispatchGPUCompute(pass, (width + 15) / 16, (height + 15) / 16, 1);
+    SDL_DispatchGPUCompute(pass, (width + 31) / 32, (height + 31) / 32, 1);
     SDL_EndGPUComputePass(pass);
     FX_GPU_PASS(cmd, "exposure");
     pass = SDL_BeginGPUComputePass(cmd, nullptr, 0, &state, 1);

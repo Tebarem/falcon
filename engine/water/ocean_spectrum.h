@@ -30,7 +30,7 @@ struct OceanSpectrum {
     std::vector<float> omega[kCascades];
     // The strongest waves over all cascades: wavenumber, h0(k), conj(h0(-k)), omega.
     struct Wave {
-        float kx, kz, h0r, h0i, h0mr, h0mi, omega;
+        float kx, kz, k, h0r, h0i, h0mr, h0mi, omega;
     };
     std::vector<Wave> cpuWaves;
     // Their h(k, t) at one time, for the many samples of a step.
@@ -50,6 +50,8 @@ struct OceanSpectrum {
     // The displaced surface's height and normal over world (x, z) at time t, from cpuWaves
     // (the still-surface point found by two fixed-point steps, as for the Gerstner waves).
     void sample(float x, float z, float t, float& height, float3& normal) const;
+    // Height only (skips normal evaluation and normalization; bit-exact with sample()).
+    float sampleHeight(float x, float z, float t) const;
 };
 
 }  // namespace fx

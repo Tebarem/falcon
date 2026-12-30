@@ -88,9 +88,17 @@ struct CompositeUniforms
 
 struct WaterShadows : IShadowMaps
 {
-    VsmParams vsm() { return view.vsm; }
+    float4 lightX() { return view.vsm.lightX; }
+    float4 lightY() { return view.vsm.lightY; }
+    float4 lightZ() { return view.vsm.lightZ; }
+    float4 world() { return view.vsm.world; }
+    uint4 config() { return view.vsm.config; }
+    float4 lod() { return view.vsm.lod; }
+    uint4 local() { return view.vsm.local; }
+    int2 center(uint level) { return view.vsm.centers[level].xy; }
+    uint slotLiveLight(uint slot) { return view.vsm.slotLights[slot >> 2][slot & 3]; }
     float3 sunDirection() { return view.sunDirection.xyz; }
-    uint resident(uint entry) { return residentPage(view.vsm, vsmState, entry); }
+    uint resident(uint entry, uint tag) { return residentTagged(vsmState, view.vsm.config.y, view.vsm.layout.x, entry, tag); }
     float compare(float2 uv, float ref) { return vsmAtlas.SampleCmpLevelZero(uv, ref); }
 };
 

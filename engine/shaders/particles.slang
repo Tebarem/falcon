@@ -68,9 +68,17 @@ static const uint kFlagTrail = 1u << 7;
 
 struct ParticleShadows : IShadowMaps
 {
-    VsmParams vsm() { return uv.vsm; }
+    float4 lightX() { return uv.vsm.lightX; }
+    float4 lightY() { return uv.vsm.lightY; }
+    float4 lightZ() { return uv.vsm.lightZ; }
+    float4 world() { return uv.vsm.world; }
+    uint4 config() { return uv.vsm.config; }
+    float4 lod() { return uv.vsm.lod; }
+    uint4 local() { return uv.vsm.local; }
+    int2 center(uint level) { return uv.vsm.centers[level].xy; }
+    uint slotLiveLight(uint slot) { return uv.vsm.slotLights[slot >> 2][slot & 3]; }
     float3 sunDirection() { return uv.sunDirection.xyz; }
-    uint resident(uint entry) { return residentPage(uv.vsm, vsmState, entry); }
+    uint resident(uint entry, uint tag) { return residentTagged(vsmState, uv.vsm.config.y, uv.vsm.layout.x, entry, tag); }
     float compare(float2 c, float ref) { return vsmAtlas.SampleCmpLevelZero(c, ref); }
 };
 

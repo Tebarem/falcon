@@ -6,11 +6,14 @@
 #include <windows.h>
 #include <wrl/client.h>
 
+#include <atomic>
 #include <cstdio>
 #include <cstring>
 #include <deque>
 #include <mutex>
 #include <thread>
+#include <unordered_map>
+#include <vector>
 
 // (made from the shaders by the build: k_<entry>, an array of DXIL words)
 #include "physics_shaders.h"
@@ -19,8 +22,11 @@ using Microsoft::WRL::ComPtr;
 
 namespace {
 
-constexpr int kStorageSlots = 24, kInputSlots = 5, kMaxMarks = 32, kLists = 32;
+constexpr int kStorageSlots = 25, kInputSlots = 4, kMaxMarks = 32, kLists = 32;
 constexpr UINT kPushParam = 0, kParamsParam = 1, kStorageParam = 2, kInputParam = kStorageParam + kStorageSlots;
+
+std::atomic<void*> s_sdlDevice{nullptr};
+std::atomic<const GpuD3D12HostHooks*> s_hooks{nullptr};
 
 struct Marks
 {
@@ -125,7 +131,7 @@ struct Pacer
     }
     void run()
     {
-        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
         SetThreadDescription(GetCurrentThread(), L"Physics GPU pacing");
         for (;;)
         {
@@ -176,6 +182,35 @@ struct GpuDevice
     ComPtr<ID3D12PipelineState> pipelines[KERNEL_COUNT];
     ComPtr<ID3D12QueryHeap> queries;
     ComPtr<ID3D12Resource> queryResults;
+    ComPtr<ID3D12Resource> readbackStage;
+    uint64_t readbackStageSize = 0;
+    void* hostSdl = nullptr;
+    ID3D12CommandQueue* directQueue = nullptr;  // owned by SDL
+    // Main-thread-only 3-slot staging ring for directQueue reads of GPU_SHARED buffers.
+    struct SharedSlot
+    {
+        void* handle = nullptr;
+        ID3D12Resource* res = nullptr;
+        uint64_t size = 0;
+        UINT64 doneFence = 0;
+        ComPtr<ID3D12CommandAllocator> alloc;
+    };
+    static constexpr int kSharedSlots = 3;
+    SharedSlot sharedRing[kSharedSlots];
+    int sharedNext = 0;
+    ComPtr<ID3D12GraphicsCommandList> copyList;
+    ComPtr<ID3D12Fence> directFence;
+    HANDLE directEvent = nullptr;
+    UINT64 directFenceValue = 0;
+    UINT64 waitedDirectFence = 0;
+    bool debugInfoQueue = false;
+    // Per-command-list D3D12 resource state tracking (all resources start & end in COMMON).
+    struct BufferState
+    {
+        D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_COMMON;
+        bool explicitState = false;
+    };
+    std::unordered_map<ID3D12Resource*, BufferState> listStates;
     UINT64 fenceValue = 0;
     UINT64 frequency = 1;
     int kernel = -1;
@@ -197,6 +232,8 @@ struct GpuDevice
     double busyMs = 0.0;
     ~GpuDevice()
     {
+        if (directEvent)
+            CloseHandle(directEvent);
         if (finished)
             CloseHandle(finished);
     }
@@ -226,6 +263,7 @@ bool createResource(GpuDevice* d, GpuBufferKind kind, UINT64 size, ID3D12Resourc
     switch (kind)
     {
     case GPU_LOCAL:
+    case GPU_SHARED:
         heap.Type = D3D12_HEAP_TYPE_DEFAULT;
         desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
         break;
@@ -274,7 +312,7 @@ bool createRootSignature(GpuDevice* d, char* error, int capacity)
     return SUCCEEDED(hr) || fail(error, capacity, "root signature", hr);
 }
 
-bool createPipelines(GpuDevice* d, char* error, int capacity)
+bool createPipelines(GpuDevice* d, char* error, int capacity, bool trace)
 {
     static const struct
     {
@@ -286,12 +324,29 @@ bool createPipelines(GpuDevice* d, char* error, int capacity)
         GPU_KERNELS(X)
 #undef X
     };
+    LARGE_INTEGER freq = {}, t0 = {}, t1 = {};
+    QueryPerformanceFrequency(&freq);
     for (int i = 0; i < KERNEL_COUNT; ++i)
     {
+        if (trace)
+        {
+            std::fprintf(stderr, "[d3d12-trace] PSO %d/%d %s (%zu bytes) begin\n", i + 1, KERNEL_COUNT,
+                         kernels[i].name, kernels[i].size);
+            std::fflush(stderr);
+            QueryPerformanceCounter(&t0);
+        }
         D3D12_COMPUTE_PIPELINE_STATE_DESC desc = {};
         desc.pRootSignature = d->root.Get();
         desc.CS = {kernels[i].code, kernels[i].size};
         HRESULT hr = d->device->CreateComputePipelineState(&desc, IID_PPV_ARGS(&d->pipelines[i]));
+        if (trace)
+        {
+            QueryPerformanceCounter(&t1);
+            const double ms = double(t1.QuadPart - t0.QuadPart) * 1000.0 / double(freq.QuadPart);
+            std::fprintf(stderr, "[d3d12-trace] PSO %d/%d %s done (%.1f ms, hr=0x%08lx)\n", i + 1, KERNEL_COUNT,
+                         kernels[i].name, ms, static_cast<unsigned long>(hr));
+            std::fflush(stderr);
+        }
         if (FAILED(hr))
             return fail(error, capacity, kernels[i].name, hr);
     }
@@ -300,38 +355,78 @@ bool createPipelines(GpuDevice* d, char* error, int capacity)
 
 bool createAll(GpuDevice* d, char* error, int capacity)
 {
+    const bool trace = GetEnvironmentVariableA("BOX3D_GPU_TRACE_INIT", nullptr, 0) > 0;
+    auto mark = [&](const char* msg) {
+        if (trace)
+        {
+            std::fprintf(stderr, "[d3d12-trace] %s\n", msg);
+            std::fflush(stderr);
+        }
+    };
+    mark("CreateDXGIFactory2 begin");
     ComPtr<IDXGIFactory6> factory;
     HRESULT hr = CreateDXGIFactory2(0, IID_PPV_ARGS(&factory));
     if (FAILED(hr))
         return fail(error, capacity, "DXGI factory", hr);
-    if (GetEnvironmentVariableA("BOX3D_GPU_DEBUG", nullptr, 0) > 0)
+    void* const hostSdl = s_sdlDevice.load();
+    const GpuD3D12HostHooks* const hooks = s_hooks.load();
+    if (hostSdl && hooks && hooks->getDevice)
     {
-        ComPtr<ID3D12Debug1> debug;
-        if (SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&debug))))
+        if (ID3D12Device* hostDev = static_cast<ID3D12Device*>(hooks->getDevice(hostSdl)))
         {
-            debug->EnableDebugLayer();
-            debug->SetEnableGPUBasedValidation(TRUE);
+            d->device = hostDev;
+            d->hostSdl = hostSdl;
+            d->directQueue = hooks->getDirectQueue ? static_cast<ID3D12CommandQueue*>(hooks->getDirectQueue(hostSdl)) : nullptr;
+            ComPtr<IDXGIAdapter1> adapter;
+            if (SUCCEEDED(factory->EnumAdapterByLuid(d->device->GetAdapterLuid(), IID_PPV_ARGS(&adapter))))
+            {
+                DXGI_ADAPTER_DESC1 info = {};
+                adapter->GetDesc1(&info);
+                WideCharToMultiByte(CP_UTF8, 0, info.Description, -1, d->name, int(sizeof(d->name)) - 1, nullptr, nullptr);
+            }
+            mark("Reusing host SDL3 D3D12 device");
         }
     }
-    ComPtr<IDXGIAdapter1> adapter;
-    hr = factory->EnumAdapterByGpuPreference(0, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, IID_PPV_ARGS(&adapter));
-    if (FAILED(hr))
-        return fail(error, capacity, "no adapter", hr);
-    DXGI_ADAPTER_DESC1 info = {};
-    adapter->GetDesc1(&info);
-    if (info.Flags & DXGI_ADAPTER_FLAG_SOFTWARE)
-        return fail(error, capacity, "only a software adapter", E_NOINTERFACE);
-    WideCharToMultiByte(CP_UTF8, 0, info.Description, -1, d->name, int(sizeof(d->name)) - 1, nullptr, nullptr);
-    hr = D3D12CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&d->device));
-    if (FAILED(hr))
-        return fail(error, capacity, "D3D12 device", hr);
-    // (with BOX3D_GPU_DEBUG: what the debug layer finds stops the program)
-    ComPtr<ID3D12InfoQueue> messages;
-    if (SUCCEEDED(d->device.As(&messages)))
+    if (!d->device)
     {
-        messages->SetBreakOnSeverity(D3D12_MESSAGE_SEVERITY_CORRUPTION, TRUE);
-        messages->SetBreakOnSeverity(D3D12_MESSAGE_SEVERITY_ERROR, TRUE);
+        if (GetEnvironmentVariableA("BOX3D_GPU_DEBUG", nullptr, 0) > 0)
+        {
+            mark("EnableDebugLayer begin");
+            ComPtr<ID3D12Debug1> debug;
+            if (SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&debug))))
+            {
+                debug->EnableDebugLayer();
+                if (GetEnvironmentVariableA("BOX3D_GPU_GBV", nullptr, 0) > 0)
+                    debug->SetEnableGPUBasedValidation(TRUE);
+            }
+        }
+        mark("EnumAdapterByGpuPreference begin");
+        ComPtr<IDXGIAdapter1> adapter;
+        hr = factory->EnumAdapterByGpuPreference(0, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, IID_PPV_ARGS(&adapter));
+        if (FAILED(hr))
+            return fail(error, capacity, "no adapter", hr);
+        DXGI_ADAPTER_DESC1 info = {};
+        adapter->GetDesc1(&info);
+        if (info.Flags & DXGI_ADAPTER_FLAG_SOFTWARE)
+            return fail(error, capacity, "only a software adapter", E_NOINTERFACE);
+        WideCharToMultiByte(CP_UTF8, 0, info.Description, -1, d->name, int(sizeof(d->name)) - 1, nullptr, nullptr);
+        mark("D3D12CreateDevice begin");
+        hr = D3D12CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&d->device));
+        if (FAILED(hr))
+            return fail(error, capacity, "D3D12 device", hr);
+        mark("D3D12CreateDevice done");
     }
+    // (with BOX3D_GPU_DEBUG: break only when a debugger is attached so headless tests do not hang in WER)
+    if (IsDebuggerPresent())
+    {
+        ComPtr<ID3D12InfoQueue> messages;
+        if (SUCCEEDED(d->device.As(&messages)))
+        {
+            messages->SetBreakOnSeverity(D3D12_MESSAGE_SEVERITY_CORRUPTION, TRUE);
+            messages->SetBreakOnSeverity(D3D12_MESSAGE_SEVERITY_ERROR, TRUE);
+        }
+    }
+    d->debugInfoQueue = GetEnvironmentVariableA("BOX3D_GPU_DEBUG", nullptr, 0) > 0;
     D3D12_FEATURE_DATA_SHADER_MODEL model = {D3D_SHADER_MODEL_6_0};
     if (FAILED(d->device->CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, &model, sizeof(model))) ||
         model.HighestShaderModel < D3D_SHADER_MODEL_6_0)
@@ -340,9 +435,10 @@ bool createAll(GpuDevice* d, char* error, int capacity)
     if (SUCCEEDED(d->device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS16, &options, sizeof(options))))
         d->uploadToGpu = options.GPUUploadHeapSupported;
 
+    mark("CreateCommandQueue begin");
     D3D12_COMMAND_QUEUE_DESC queue = {};
     queue.Type = D3D12_COMMAND_LIST_TYPE_COMPUTE;
-    queue.Priority = D3D12_COMMAND_QUEUE_PRIORITY_HIGH;
+    queue.Priority = D3D12_COMMAND_QUEUE_PRIORITY_NORMAL;
     hr = d->device->CreateCommandQueue(&queue, IID_PPV_ARGS(&d->queue));
     for (Submission& s : d->submissions)
         if (SUCCEEDED(hr))
@@ -356,10 +452,13 @@ bool createAll(GpuDevice* d, char* error, int capacity)
         hr = d->device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&d->fence));
     if (FAILED(hr))
         return fail(error, capacity, "compute queue", hr);
+    d->finished = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     d->queue->GetTimestampFrequency(&d->frequency);
 
-    if (!createRootSignature(d, error, capacity) || !createPipelines(d, error, capacity))
+    mark("createRootSignature begin");
+    if (!createRootSignature(d, error, capacity) || !createPipelines(d, error, capacity, trace))
         return false;
+    mark("createPipelines done");
 
     D3D12_INDIRECT_ARGUMENT_DESC argument = {};
     argument.Type = D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH;
@@ -398,11 +497,24 @@ UINT firstQuery(int submission)
 // Until a submission is done; its marks go to the device's. False when the device was lost.
 bool finish(GpuDevice* d, Submission& s)
 {
-    // Spinning: a step is a millisecond or so, and waking from an event takes a good part of that.
-    while (d->fence->GetCompletedValue() < s.fenceValue)
+    UINT64 done = d->fence->GetCompletedValue();
+    for (int spin = 0; spin < 1024 && done < s.fenceValue; ++spin)
+    {
         for (int i = 0; i < 32; ++i)
             _mm_pause();
-    if (d->fence->GetCompletedValue() == UINT64_MAX)
+        done = d->fence->GetCompletedValue();
+    }
+    while (done < s.fenceValue)
+    {
+        if (done == UINT64_MAX)
+            return false;
+        if (d->finished && SUCCEEDED(d->fence->SetEventOnCompletion(s.fenceValue, d->finished)))
+            WaitForSingleObject(d->finished, 5000);
+        else
+            Sleep(1);
+        done = d->fence->GetCompletedValue();
+    }
+    if (done == UINT64_MAX)
         return false;
     if (!s.pending)
         return true;
@@ -430,15 +542,107 @@ bool finish(GpuDevice* d, Submission& s)
     return true;
 }
 
-void transition(GpuDevice* d, const GpuBuffer* buffer, D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after)
+bool waitDirectFence(GpuDevice* d, UINT64 target)
 {
+    if (!d || !d->directFence || target == 0)
+        return true;
+    UINT64 done = d->directFence->GetCompletedValue();
+    while (done < target)
+    {
+        if (done == UINT64_MAX)
+            return false;
+        if (d->directEvent && SUCCEEDED(d->directFence->SetEventOnCompletion(target, d->directEvent)))
+            WaitForSingleObject(d->directEvent, 5000);
+        else
+            Sleep(1);
+        done = d->directFence->GetCompletedValue();
+    }
+    return done != UINT64_MAX;
+}
+
+void drainInfoQueue(GpuDevice* d)
+{
+    if (!d || !d->debugInfoQueue || !d->device)
+        return;
+    ComPtr<ID3D12InfoQueue> iq;
+    if (FAILED(d->device.As(&iq)))
+        return;
+    const UINT64 count = iq->GetNumStoredMessages();
+    for (UINT64 i = 0; i < count; ++i)
+    {
+        SIZE_T len = 0;
+        if (FAILED(iq->GetMessage(i, nullptr, &len)) || len == 0)
+            continue;
+        std::vector<uint8_t> buf(len);
+        auto* msg = reinterpret_cast<D3D12_MESSAGE*>(buf.data());
+        if (FAILED(iq->GetMessage(i, msg, &len)))
+            continue;
+        if (msg->Severity == D3D12_MESSAGE_SEVERITY_CORRUPTION || msg->Severity == D3D12_MESSAGE_SEVERITY_ERROR)
+        {
+            std::fprintf(stderr, "[d3d12-debug] (id=%d) %s\n", int(msg->ID), msg->pDescription ? msg->pDescription : "");
+            std::fflush(stderr);
+        }
+    }
+    iq->ClearStoredMessages();
+}
+
+void ensureState(GpuDevice* d, const GpuBuffer* buffer, D3D12_RESOURCE_STATES want, bool isExplicit)
+{
+    if (!d || !buffer || !buffer->resource)
+        return;
+    if (buffer->kind == GPU_UPLOAD && !d->uploadToGpu)
+        return;  // permanently GENERIC_READ
+    ID3D12Resource* res = static_cast<ID3D12Resource*>(buffer->resource);
+    auto it = d->listStates.find(res);
+    if (it == d->listStates.end())
+    {
+        if (!isExplicit)
+        {
+            // Implicit promotion from COMMON on first use in this command list.
+            d->listStates.emplace(res, GpuDevice::BufferState{want, false});
+            return;
+        }
+        if (want == D3D12_RESOURCE_STATE_COMMON)
+            return;  // already in COMMON; no-op
+        D3D12_RESOURCE_BARRIER b = {};
+        b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        b.Transition.pResource = res;
+        b.Transition.StateBefore = D3D12_RESOURCE_STATE_COMMON;
+        b.Transition.StateAfter = want;
+        b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        d->list->ResourceBarrier(1, &b);
+        d->listStates.emplace(res, GpuDevice::BufferState{want, true});
+        return;
+    }
+    GpuDevice::BufferState& cur = it->second;
+    if (cur.state == want)
+    {
+        if (isExplicit && want == D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
+        {
+            D3D12_RESOURCE_BARRIER b = {};
+            b.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+            b.UAV.pResource = res;
+            d->list->ResourceBarrier(1, &b);
+        }
+        return;
+    }
     D3D12_RESOURCE_BARRIER barriers[2] = {};
-    barriers[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-    barriers[0].Transition.pResource = static_cast<ID3D12Resource*>(buffer->resource);
-    barriers[0].Transition.StateBefore = before;
-    barriers[0].Transition.StateAfter = after;
-    barriers[1].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
-    d->list->ResourceBarrier(2, barriers);
+    UINT count = 0;
+    if (cur.state == D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
+    {
+        barriers[count].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+        barriers[count].UAV.pResource = res;
+        ++count;
+    }
+    barriers[count].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    barriers[count].Transition.pResource = res;
+    barriers[count].Transition.StateBefore = cur.state;
+    barriers[count].Transition.StateAfter = want;
+    barriers[count].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+    ++count;
+    d->list->ResourceBarrier(count, barriers);
+    cur.state = want;
+    cur.explicitState = true;
 }
 
 } // namespace
@@ -457,6 +661,24 @@ void gpuDestroyDevice(GpuDevice* d)
     if (!d)
         return;
     gpuWait(d);
+    if (d->directFence && d->directFenceValue > 0)
+        waitDirectFence(d, d->directFenceValue);
+    if (d->hostSdl)
+    {
+        if (const GpuD3D12HostHooks* hooks = s_hooks.load(); hooks && hooks->releaseSharedBuffer)
+        {
+            for (GpuDevice::SharedSlot& slot : d->sharedRing)
+            {
+                if (slot.handle)
+                {
+                    hooks->releaseSharedBuffer(d->hostSdl, slot.handle);
+                    slot.handle = nullptr;
+                    slot.res = nullptr;
+                    slot.size = 0;
+                }
+            }
+        }
+    }
     delete d;
 }
 
@@ -475,25 +697,29 @@ bool gpuReserve(GpuDevice* d, GpuBuffer* buffer, GpuBufferKind kind, uint64_t si
     size = (size > room ? size : room);
     size = ((size > 65536 ? size : 65536) + 65535) & ~uint64_t(65535);
 
-    ComPtr<ID3D12Resource> made;
-    if (!createResource(d, kind, size, &made))
-        return false;
     GpuBuffer grown = {};
     grown.kind = kind;
     grown.size = size;
+    // Keep GPU_SHARED buffers as pure compute-owned D3D12 GPU_LOCAL resources so the physics
+    // background thread never calls SDL_CreateGPUBuffer/SDL_ReleaseGPUBuffer directly.
+    const GpuBufferKind allocKind = (kind == GPU_SHARED) ? GPU_LOCAL : kind;
+    ComPtr<ID3D12Resource> made;
+    if (!createResource(d, allocKind, size, &made))
+        return false;
+    ID3D12Resource* resPtr = made.Get();
     grown.address = made->GetGPUVirtualAddress();
-    if (kind != GPU_LOCAL)
+    if (allocKind == GPU_UPLOAD || allocKind == GPU_READBACK)
     {
         D3D12_RANGE none = {0, 0};
-        if (FAILED(made->Map(0, kind == GPU_UPLOAD ? &none : nullptr, &grown.mapped)))
+        if (FAILED(made->Map(0, allocKind == GPU_UPLOAD ? &none : nullptr, &grown.mapped)))
             return false;
     }
     if (keep && buffer->resource)
     {
-        if (kind == GPU_LOCAL)
+        if (allocKind == GPU_LOCAL)
         {
             gpuBegin(d);
-            d->list->CopyBufferRegion(made.Get(), 0, static_cast<ID3D12Resource*>(buffer->resource), 0, buffer->size);
+            d->list->CopyBufferRegion(resPtr, 0, static_cast<ID3D12Resource*>(buffer->resource), 0, buffer->size);
             gpuSubmit(d);
             if (!gpuWait(d))
                 return false;
@@ -509,14 +735,24 @@ bool gpuReserve(GpuDevice* d, GpuBuffer* buffer, GpuBufferKind kind, uint64_t si
     return true;
 }
 
-void gpuFreeBuffer(GpuDevice*, GpuBuffer* buffer)
+void gpuFreeBuffer(GpuDevice* d, GpuBuffer* buffer)
 {
+    if (buffer->kind == GPU_SHARED && d && d->directFence && d->directFenceValue > 0)
+        waitDirectFence(d, d->directFenceValue);
     if (buffer->resource)
         static_cast<ID3D12Resource*>(buffer->resource)->Release();
     *buffer = {};
 }
 
-void gpuUseDeviceOf(void*) {}
+void gpuSetD3D12HostHooks(const GpuD3D12HostHooks* hooks)
+{
+    s_hooks.store(hooks);
+}
+
+void gpuUseDeviceOf(void* sdlDevice)
+{
+    s_sdlDevice.store(sdlDevice);
+}
 void gpuYield(float) {}
 void gpuWakeYielding(void) {}
 
@@ -525,9 +761,91 @@ bool gpuChecksArgs(const GpuDevice*)
     return false;
 }
 
-void* gpuShare(GpuDevice*, const GpuBuffer*)
+void* gpuShare(GpuDevice* d, const GpuBuffer* buffer)
 {
-    return nullptr;
+    // Main-thread-only: copies `buffer` (COMMON) into a 3-slot SDL-owned staging ring on directQueue
+    // with full bidirectional fence sync (compute -> direct here; direct -> compute in gpuSubmit).
+    if (!d || !buffer || !buffer->resource || !buffer->size || !d->hostSdl || !d->directQueue)
+        return nullptr;
+    const GpuD3D12HostHooks* hooks = s_hooks.load();
+    if (!hooks || !hooks->createSharedBuffer || !hooks->releaseSharedBuffer)
+        return nullptr;
+
+    if (!d->directFence)
+    {
+        if (FAILED(d->device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&d->directFence))))
+            return nullptr;
+    }
+    if (!d->directEvent)
+    {
+        d->directEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        if (!d->directEvent)
+            return nullptr;
+    }
+    for (GpuDevice::SharedSlot& s : d->sharedRing)
+    {
+        if (!s.alloc && FAILED(d->device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&s.alloc))))
+            return nullptr;
+    }
+    if (!d->copyList)
+    {
+        if (FAILED(d->device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, d->sharedRing[0].alloc.Get(), nullptr,
+                                                IID_PPV_ARGS(&d->copyList))))
+            return nullptr;
+        d->copyList->Close();
+    }
+
+    GpuDevice::SharedSlot& slot = d->sharedRing[d->sharedNext];
+    d->sharedNext = (d->sharedNext + 1) % GpuDevice::kSharedSlots;
+    if (!waitDirectFence(d, slot.doneFence))
+        return nullptr;
+
+    if (!slot.handle || slot.size < buffer->size)
+    {
+        if (slot.handle)
+        {
+            hooks->releaseSharedBuffer(d->hostSdl, slot.handle);
+            slot.handle = nullptr;
+            slot.res = nullptr;
+            slot.size = 0;
+        }
+        uint32_t state = 0;
+        void* rawRes = nullptr;
+        void* handle = hooks->createSharedBuffer(d->hostSdl, buffer->size, &rawRes, &state);
+        if (!handle || !rawRes)
+            return nullptr;
+        slot.handle = handle;
+        slot.res = static_cast<ID3D12Resource*>(rawRes);
+        slot.size = buffer->size;
+    }
+
+    if (d->fence && d->fenceValue > 0)
+        d->directQueue->Wait(d->fence.Get(), d->fenceValue);
+
+    if (FAILED(slot.alloc->Reset()) || FAILED(d->copyList->Reset(slot.alloc.Get(), nullptr)))
+        return nullptr;
+    D3D12_RESOURCE_BARRIER toDst = {};
+    toDst.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    toDst.Transition.pResource = slot.res;
+    toDst.Transition.StateBefore = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    toDst.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
+    toDst.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+    d->copyList->ResourceBarrier(1, &toDst);
+
+    d->copyList->CopyBufferRegion(slot.res, 0, static_cast<ID3D12Resource*>(buffer->resource), 0, buffer->size);
+
+    D3D12_RESOURCE_BARRIER toSrv = toDst;
+    toSrv.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+    toSrv.Transition.StateAfter = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    d->copyList->ResourceBarrier(1, &toSrv);
+    if (FAILED(d->copyList->Close()))
+        return nullptr;
+
+    ID3D12CommandList* lists[] = {d->copyList.Get()};
+    d->directQueue->ExecuteCommandLists(1, lists);
+    d->directQueue->Signal(d->directFence.Get(), ++d->directFenceValue);
+    slot.doneFence = d->directFenceValue;
+    return slot.handle;
 }
 
 bool gpuIsShared(const GpuDevice*)
@@ -551,6 +869,7 @@ static void beginList(GpuDevice* d)
     s.slice = -1;
     s.allocator->Reset();
     d->list->Reset(s.allocator.Get(), nullptr);
+    d->listStates.clear();
     d->list->SetComputeRootSignature(d->root.Get());
     d->kernel = -1;
     s.marks.count = 0;
@@ -617,12 +936,14 @@ void gpuBindParams(GpuDevice* d, const GpuBuffer* buffer)
 
 void gpuBindStorage(GpuDevice* d, int slot, const GpuBuffer* buffer)
 {
+    ensureState(d, buffer, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, false);
     d->storage[slot] = buffer->address;
     d->list->SetComputeRootUnorderedAccessView(kStorageParam + UINT(slot), buffer->address);
 }
 
 void gpuBindInput(GpuDevice* d, int slot, const GpuBuffer* buffer, uint64_t offset)
 {
+    ensureState(d, buffer, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, false);
     d->inputs[slot] = buffer->address + offset;
     d->list->SetComputeRootShaderResourceView(kInputParam + UINT(slot), buffer->address + offset);
 }
@@ -652,6 +973,7 @@ void gpuDispatch(GpuDevice* d, GpuKernel kernel, uint32_t groups)
 
 void gpuDispatchIndirect(GpuDevice* d, GpuKernel kernel, const GpuBuffer* args, uint64_t offset)
 {
+    ensureState(d, args, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, false);
     setKernel(d, kernel);
     d->list->ExecuteIndirect(d->dispatchSignature.Get(), 1, static_cast<ID3D12Resource*>(args->resource), offset,
                              nullptr, 0);
@@ -666,17 +988,75 @@ void gpuBarrier(GpuDevice* d)
 
 void gpuBarrierToArgs(GpuDevice* d, const GpuBuffer* buffer)
 {
-    transition(d, buffer, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+    ensureState(d, buffer, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, true);
 }
 
 void gpuBarrierFromArgs(GpuDevice* d, const GpuBuffer* buffer)
 {
-    transition(d, buffer, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    ensureState(d, buffer, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, true);
 }
 
 void gpuBarrierToInput(GpuDevice* d, const GpuBuffer* buffer)
 {
-    transition(d, buffer, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    ensureState(d, buffer, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, true);
+}
+
+void gpuBarrierToShared(GpuDevice* d, const GpuBuffer* buffer)
+{
+    ensureState(d, buffer, D3D12_RESOURCE_STATE_COMMON, true);
+}
+
+bool gpuCopyBuffer(GpuDevice* d, const GpuBuffer* dst, uint64_t dstOff, const GpuBuffer* src, uint64_t srcOff, uint64_t size)
+{
+    if (!size)
+        return true;
+    if (!dst || !dst->resource || !src || !src->resource)
+        return false;
+    gpuBegin(d);
+    d->list->CopyBufferRegion(static_cast<ID3D12Resource*>(dst->resource), dstOff,
+                              static_cast<ID3D12Resource*>(src->resource), srcOff, size);
+    gpuSubmit(d);
+    return gpuWait(d);
+}
+
+bool gpuReadbackBuffer(GpuDevice* d, const GpuBuffer* src, uint64_t srcOff, void* dstCpu, uint64_t size)
+{
+    if (!size)
+        return true;
+    if (!src || !src->resource || !dstCpu)
+        return false;
+    if (d->readbackStageSize < size)
+    {
+        if (!gpuWait(d))
+            return false;
+        d->readbackStage.Reset();
+        uint64_t allocSize = ((size > 65536 ? size : 65536) + 65535) & ~uint64_t(65535);
+        D3D12_HEAP_PROPERTIES heap = {};
+        heap.Type = D3D12_HEAP_TYPE_READBACK;
+        D3D12_RESOURCE_DESC desc = {};
+        desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        desc.Width = allocSize;
+        desc.Height = desc.DepthOrArraySize = desc.MipLevels = 1;
+        desc.SampleDesc.Count = 1;
+        desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        if (FAILED(d->device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST,
+                                                      nullptr, IID_PPV_ARGS(&d->readbackStage))))
+            return false;
+        d->readbackStageSize = allocSize;
+    }
+    gpuBegin(d);
+    d->list->CopyBufferRegion(d->readbackStage.Get(), 0, static_cast<ID3D12Resource*>(src->resource), srcOff, size);
+    gpuSubmit(d);
+    if (!gpuWait(d))
+        return false;
+    void* ptr = nullptr;
+    D3D12_RANGE range = {0, size_t(size)};
+    if (FAILED(d->readbackStage->Map(0, &range, &ptr)))
+        return false;
+    memcpy(dstCpu, ptr, size_t(size));
+    D3D12_RANGE none = {0, 0};
+    d->readbackStage->Unmap(0, &none);
+    return true;
 }
 
 void gpuMark(GpuDevice* d, const char* name)
@@ -691,10 +1071,34 @@ void gpuMark(GpuDevice* d, const char* name)
 void gpuSubmit(GpuDevice* d)
 {
     Submission& s = d->submissions[d->now];
+    // Return any explicitly transitioned resources back to COMMON before closing the list.
+    std::vector<D3D12_RESOURCE_BARRIER> toCommon;
+    for (const auto& [res, st] : d->listStates)
+    {
+        if (st.explicitState && st.state != D3D12_RESOURCE_STATE_COMMON)
+        {
+            D3D12_RESOURCE_BARRIER b = {};
+            b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            b.Transition.pResource = res;
+            b.Transition.StateBefore = st.state;
+            b.Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
+            b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+            toCommon.push_back(b);
+        }
+    }
+    if (!toCommon.empty())
+        d->list->ResourceBarrier(UINT(toCommon.size()), toCommon.data());
+    d->listStates.clear();
+
     const UINT first = firstQuery(d->now);
     d->list->ResolveQueryData(d->queries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, first, UINT(s.marks.count) + 1,
                               d->queryResults.Get(), first * sizeof(UINT64));
     d->list->Close();
+    if (d->directFence && d->directFenceValue > d->waitedDirectFence)
+    {
+        d->queue->Wait(d->directFence.Get(), d->directFenceValue);
+        d->waitedDirectFence = d->directFenceValue;
+    }
     if (d->paced)
     {
         if (const UINT64 gate = d->pacer.add(dueNext(d)))
@@ -715,6 +1119,7 @@ bool gpuWait(GpuDevice* d)
     bool ok = true;
     for (int i = 1; i <= kLists; ++i)  // (the older first)
         ok = finish(d, d->submissions[(d->now + i) % kLists]) && ok;
+    drainInfoQueue(d);
     return ok;
 }
 

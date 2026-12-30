@@ -374,10 +374,7 @@ private:
     bool wasFrozen_ = false;
 
     SDL_GPUTransferBuffer* readback_[kReadbackSlots] = {};
-    SDL_GPUTransferBuffer* feedbackReadback_[kReadbackSlots] = {};
-    SDL_GPUTransferBuffer* vsmReadback_[kReadbackSlots] = {};
     SDL_GPUFence* readbackFence_[kReadbackSlots] = {};
-    SDL_GPUTransferBuffer* pickReadback_[kReadbackSlots] = {};
     uint64_t pickSlotRequest_[kReadbackSlots] = {};  // request read back through the slot (0 = none)
     SDL_GPUBuffer* pickBuffer_ = nullptr;
     uint32_t pickX_ = 0, pickY_ = 0;

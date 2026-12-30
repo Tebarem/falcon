@@ -357,6 +357,7 @@ public:
     uint64_t stepsBegun() const { return launch_; }
     bool stepUnderWay() const;
     bool valid() const { return b3World_IsValid(world_); }
+
     // The hits of this update()'s steps, and the contacts touching after its last step that slide or
     // roll (thousands: the fastest).
     const std::vector<PhysicsImpact>& impacts() const { return impacts_; }
@@ -524,13 +525,8 @@ private:
     // centre `offset` from the body's origin in the body's space.
     // What the water does to a body in a step.
     struct WaterPush {
-        struct Force {
-            b3Vec3 force;
-            b3Pos at;
-        };
-        std::vector<Force> forces;
-        b3Vec3 damping, torque;
-        bool wet = false, wakes = false, damped = false, turned = false, stirs = false;
+        b3Vec3 force = {}, torque = {};
+        bool pushed = false, hasTorque = false, wet = false, wakes = false, stirs = false;
         float splash = 0.0f, splashRadius = 0.0f;  // (at stir.point)
         WaterEntry entry;                          // (if it wasn't in the water before)
         WaterStir stir;
@@ -602,6 +598,7 @@ private:
     std::vector<uint32_t> posedBodies_, posedBefore_;
     std::vector<InstanceUpdate> left_;
     bool poseAllowed_ = false, poseAlways_ = false;
+    bool posedDirty_ = true;  // a body was spawned, removed, hidden, teleported or unposed since last publish
     void unpose(Body& b);  // (where it is: extract streams it from here on)
     std::vector<uint32_t> removed_;  // bodies that fell below the kill plane: hide their slot
     uint64_t spawnCount_ = 0;

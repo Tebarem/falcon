@@ -53,6 +53,77 @@ std::set<uint32_t> writtenVariables(const std::vector<uint32_t>& words)
     return written;
 }
 
+// Inject OpDecorate %id NoContraction on every floating-point arithmetic instruction so
+// Vulkan/Metal/AMD/NVIDIA/Intel drivers cannot contract OpFMul + OpFAdd/OpFSub into FMA.
+void addNoContraction(std::vector<uint32_t>& words)
+{
+    size_t insertAt = 5;
+    std::set<uint32_t> decorated;
+    std::vector<uint32_t> toDecorate;
+    std::set<uint32_t> seen;
+    for (size_t at = 5; at < words.size();) {
+        const uint32_t op = words[at] & 0xffffu, count = words[at] >> 16;
+        if (!count || at + count > words.size())
+            break;
+        switch (op) {
+        case spv::OpCapability:
+        case spv::OpExtension:
+        case spv::OpExtInstImport:
+        case spv::OpMemoryModel:
+        case spv::OpEntryPoint:
+        case spv::OpExecutionMode:
+        case spv::OpExecutionModeId:
+        case spv::OpString:
+        case spv::OpSourceExtension:
+        case spv::OpSource:
+        case spv::OpSourceContinued:
+        case spv::OpName:
+        case spv::OpMemberName:
+        case spv::OpModuleProcessed:
+        case spv::OpDecorate:
+        case spv::OpMemberDecorate:
+        case spv::OpDecorationGroup:
+        case spv::OpGroupDecorate:
+        case spv::OpGroupMemberDecorate:
+        case spv::OpDecorateId:
+        case 5632u:  // OpDecorateString
+        case 5633u:  // OpMemberDecorateString
+            insertAt = at + count;
+            if (op == spv::OpDecorate && count >= 3 && words[at + 2] == uint32_t(spv::DecorationNoContraction))
+                decorated.insert(words[at + 1]);
+            break;
+        case spv::OpFAdd:
+        case spv::OpFSub:
+        case spv::OpFMul:
+        case spv::OpFDiv:
+        case spv::OpVectorTimesScalar:
+        case spv::OpMatrixTimesScalar:
+        case spv::OpVectorTimesMatrix:
+        case spv::OpMatrixTimesVector:
+        case spv::OpMatrixTimesMatrix:
+        case spv::OpOuterProduct:
+        case spv::OpDot:
+            if (count >= 3 && seen.insert(words[at + 2]).second)
+                toDecorate.push_back(words[at + 2]);
+            break;
+        default:
+            break;
+        }
+        at += count;
+    }
+    std::vector<uint32_t> decs;
+    decs.reserve(toDecorate.size() * 3);
+    for (uint32_t id : toDecorate) {
+        if (!decorated.count(id)) {
+            decs.push_back((3u << 16) | uint32_t(spv::OpDecorate));
+            decs.push_back(id);
+            decs.push_back(uint32_t(spv::DecorationNoContraction));
+        }
+    }
+    if (!decs.empty())
+        words.insert(words.begin() + ptrdiff_t(insertAt), decs.begin(), decs.end());
+}
+
 }  // namespace
 
 // Whether WGSL writes to a buffer: an element (or a part of one) assigned to, or its address taken (atomics).
@@ -116,6 +187,7 @@ bool bindForSdl(Kernel& kernel, std::string& why)
     using spirv_cross::CompilerMSL;
     std::vector<uint32_t> words(kernel.spirv.size() / 4);
     std::memcpy(words.data(), kernel.spirv.data(), words.size() * 4);
+    addNoContraction(words);
     const std::set<uint32_t> written = writtenVariables(words);
 
     unsigned reads = 0, writes = 0;
@@ -173,6 +245,7 @@ bool bindForSdl(Kernel& kernel, std::string& why)
               std::to_string(kMostPerSet) + " of each";
         return false;
     }
+    kernel.spirv.resize(words.size() * 4);
     std::memcpy(kernel.spirv.data(), words.data(), words.size() * 4);
 
     // [[buffer]]: the two uniforms, what is read, what is written.
@@ -181,6 +254,7 @@ bool bindForSdl(Kernel& kernel, std::string& why)
     options.platform = CompilerMSL::Options::macOS;
     options.set_msl_version(3, 0);
     options.enable_decoration_binding = false;
+    options.invariant_float_math = true;
     msl.set_msl_options(options);
     const auto bind = [&](unsigned set, unsigned index, unsigned buffer) {
         spirv_cross::MSLResourceBinding b;

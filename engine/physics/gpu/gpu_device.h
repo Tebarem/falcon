@@ -14,6 +14,7 @@ extern "C" {
 
 // (file, entry point)
 #define GPU_KERNELS(X)                                                                                                 \
+    X(det_math_test, detMathSelfTest)                                                                                  \
     X(upload_physics, uploadBodyProps)                                                                                 \
     X(upload_physics, uploadBodyPoses)                                                                                 \
     X(upload_physics, uploadShapes)                                                                                    \
@@ -21,62 +22,63 @@ extern "C" {
     X(upload_physics, uploadWords)                                                                                     \
     X(upload_physics, clearWords)                                                                                      \
     X(upload_physics, clearCounters)                                                                                   \
+    X(upload_physics, clearWarmTable)                                                                                  \
+    X(upload_physics, clearWarmSlots)                                                                                  \
     X(upload_physics, storeCounters)                                                                                   \
-    X(find_contacts, resetPool)                                                                                        \
-    X(find_contacts, keepContacts)                                                                                     \
-    X(find_contacts, seedContacts)                                                                                     \
-    X(find_contacts, settlePool)                                                                                       \
-    X(find_contacts, insertShapes)                                                                                     \
-    X(find_contacts, sumCells)                                                                                         \
-    X(find_contacts, placeShapes)                                                                                      \
-    X(find_contacts, writeFindArgs)                                                                                    \
-    X(find_contacts, findPairs)                                                                                        \
-    X(find_contacts, findLargePairs)                                                                                   \
-    X(find_contacts, findStaticPairs)                                                                                  \
-    X(find_contacts, storeContacts)                                                                                    \
-    X(freeze_bodies, noteSpeeds)                                                                                       \
-    X(freeze_bodies, spreadUnrest)                                                                                     \
-    X(freeze_bodies, spreadFurther)                                                                                    \
     X(freeze_bodies, freezeBodies)                                                                                     \
-    X(narrow_phase, cullContacts)                                                                                      \
-    X(narrow_phase, writeNarrowPhaseArgs)                                                                              \
-    X(narrow_phase, collideRound)                                                                                      \
-    X(narrow_phase, collideHullAndRound)                                                                               \
-    X(narrow_phase, collideHullPairs)                                                                                  \
-    X(narrow_phase, collideLargeHullPairs)                                                                             \
-    X(sort_regions, forgetPlaces)                                                                                      \
-    X(sort_regions, makeRegionKeys)                                                                                    \
-    X(sort_regions, countDigits)                                                                                       \
-    X(sort_regions, moveByDigit)                                                                                       \
-    X(sort_regions, takePlaces)                                                                                        \
-    X(color_contacts, markCpuColors)                                                                                   \
-    X(color_contacts, keepColors)                                                                                      \
-    X(color_contacts, writeTouchingArgs)                                                                               \
-    X(color_contacts, writeColorArgs)                                                                                  \
-    X(color_contacts, proposeColors)                                                                                   \
-    X(color_contacts, claimColors)                                                                                     \
-    X(color_contacts, overflowColors)                                                                                  \
-    X(color_contacts, countStretches)                                                                                  \
-    X(color_contacts, writeColorRanges)                                                                                \
-    X(color_contacts, sortByColor)                                                                                     \
-    X(contact_solver, takeBodies)                                                                                      \
-    X(contact_solver, prepareContacts)                                                                                 \
-    X(contact_solver, prepareCpuContacts)                                                                              \
-    X(contact_solver, integrateVelocities)                                                                             \
-    X(contact_solver, integratePositions)                                                                              \
-    X(contact_solver, pushContacts)                                                                                    \
-    X(contact_solver, relaxContacts)                                                                                   \
-    X(contact_solver, restituteContacts)                                                                               \
-    X(contact_solver, pushOverflow)                                                                                    \
-    X(contact_solver, relaxOverflow)                                                                                   \
-    X(contact_solver, restituteOverflow)                                                                               \
-    X(contact_solver, storeImpulses)                                                                                   \
-    X(contact_solver, storeCpuImpulses)                                                                                \
-    X(solve_regions, solveRegions)                                                                                     \
-    X(solve_regions, restituteRegions)                                                                                 \
+    X(freeze_bodies, countFrozenShapes)                                                                                \
+    X(freeze_bodies, placeFrozenShapes)                                                                                \
+    X(freeze_bodies, clearFrozenGrid)                                                                                  \
+    X(sort_tiles, clearTileMap)                                                                                        \
+    X(sort_tiles, countActiveGroups)                                                                                   \
+    X(sort_tiles, scanBlocks)                                                                                          \
+    X(sort_tiles, addBlockOffsets)                                                                                     \
+    X(sort_tiles, scatterActive)                                                                                       \
+    X(sort_tiles, radixHistogram)                                                                                      \
+    X(sort_tiles, radixScatter)                                                                                        \
+    X(sort_tiles, gatherSortedAndReset)                                                                                \
+    X(sort_tiles, copyInactiveStates)                                                                                  \
+    X(sort_tiles, clearActiveGrid)                                                                                     \
+    X(sort_tiles, countActiveShapes)                                                                                   \
+    X(sort_tiles, copyCellCounts)                                                                                      \
+    X(sort_tiles, copyFrozenCellCounts)                                                                                \
+    X(sort_tiles, storeFrozenOffsets)                                                                                  \
+    X(sort_tiles, placeActiveShapes)                                                                                   \
+    X(broad_narrow, broadActive)                                                                                       \
+    X(broad_narrow, broadFrozen)                                                                                       \
+    X(broad_narrow, broadLarge)                                                                                        \
+    X(broad_narrow, broadStatic)                                                                                       \
+    X(broad_narrow, narrowRound)                                                                                       \
+    X(broad_narrow, narrowBox)                                                                                         \
+    X(broad_narrow, writeBroadArgs)                                                                                    \
+    X(broad_narrow, writeSolveArgs)                                                                                    \
+    X(narrow_phase, collideHullQueue)                                                                                  \
+    X(tile_solver, prepTileScan)                                                                                       \
+    X(tile_solver, storeTileOffsets)                                                                                   \
+    X(tile_solver, scatterIntraContacts)                                                                               \
+    X(tile_solver, prepTiles)                                                                                          \
+    X(tile_solver, tileSubstep)                                                                                        \
+    X(boundary_solver, prepareCpuContacts)                                                                             \
+    X(boundary_solver, clearBoundaryClaims)                                                                            \
+    X(boundary_solver, initBoundaryColors)                                                                             \
+    X(boundary_solver, proposeBoundaryColors)                                                                          \
+    X(boundary_solver, claimBoundaryColors)                                                                            \
+    X(boundary_solver, finishBoundaryColors)                                                                           \
+    X(boundary_solver, writeBoundaryColorArgs)                                                                         \
+    X(boundary_solver, scatterBoundaryColors)                                                                          \
+    X(boundary_solver, applyBoundaryWarmStart)                                                                         \
+    X(boundary_solver, boundaryPushColor)                                                                              \
+    X(boundary_solver, boundaryRelaxColor)                                                                             \
+    X(boundary_solver, boundaryPushOverflow)                                                                           \
+    X(boundary_solver, boundaryRelaxOverflow)                                                                          \
+    X(boundary_solver, applyBoundaryDelta)                                                                             \
+    X(boundary_solver, restituteBouncy)                                                                                \
+    X(boundary_solver, storeWarmAndEvents)                                                                             \
+    X(boundary_solver, storeCpuImpulses)                                                                               \
     X(finish_step, startWays)                                                                                          \
     X(finish_step, finishBodies)                                                                                       \
     X(finish_step, finishShapes)                                                                                       \
+    X(finish_step, hashWorldState)                                                                                     \
     X(sweep_bodies, writeSweepArgs)                                                                                    \
     X(sweep_bodies, sweepShapes)                                                                                       \
     X(sweep_bodies, stopBodies)                                                                                        \
@@ -99,12 +101,14 @@ typedef enum GpuBufferKind
     GPU_LOCAL,     // the GPU's own
     GPU_UPLOAD,    // written by the CPU (in order: it may be write-combined), read by shaders
     GPU_READBACK,  // written by shaders, read by the CPU
+    GPU_SHARED,    // GPU-resident VRAM written by compute and directly readable by the renderer (no CPU mirror)
 } GpuBufferKind;
 
 typedef struct GpuBuffer
 {
     void* resource;
-    void* mapped;  // (upload, readback)
+    void* mapped;        // (upload, readback)
+    void* sharedHandle;  // SDL_GPUBuffer* when allocated via host D3D12 hooks
     uint64_t address;
     uint64_t size;
     GpuBufferKind kind;
@@ -112,7 +116,17 @@ typedef struct GpuBuffer
 
 typedef struct GpuDevice GpuDevice;
 
-// The renderer's device (an SDL_GPUDevice), for those that share it; null before it goes. D3D12's makes its own.
+// Host interop hooks (registered by the renderer on D3D12 so Box3D and physbench stay SDL3-free).
+typedef struct GpuD3D12HostHooks
+{
+    void* (*getDevice)(void* sdlDevice);
+    void* (*getDirectQueue)(void* sdlDevice);
+    void* (*createSharedBuffer)(void* sdlDevice, uint64_t size, void** outD3D12Resource, uint32_t* outState);
+    void  (*releaseSharedBuffer)(void* sdlDevice, void* sdlBuffer);
+} GpuD3D12HostHooks;
+void gpuSetD3D12HostHooks(const GpuD3D12HostHooks* hooks);
+
+// The renderer's device (an SDL_GPUDevice), for those that share it; null before it goes.
 void gpuUseDeviceOf(void* sdlDevice);
 // In a browser, on the page's main thread: does what steps on other threads have for the GPU, and gives the thread back to
 // the browser, for so long or until there is something new (gpuWakeYielding, from any thread). Who waits for a step there
@@ -154,6 +168,12 @@ void gpuBarrierToArgs(GpuDevice* device, const GpuBuffer* buffer);
 // (and back, before shaders write it again)
 void gpuBarrierFromArgs(GpuDevice* device, const GpuBuffer* buffer);
 void gpuBarrierToInput(GpuDevice* device, const GpuBuffer* buffer);
+// Transitions a GPU_SHARED buffer back to COMMON so a direct graphics queue can promote/read it cleanly.
+void gpuBarrierToShared(GpuDevice* device, const GpuBuffer* buffer);
+// VRAM-to-VRAM copy (must be called when no command list is recording).
+bool gpuCopyBuffer(GpuDevice* device, const GpuBuffer* dst, uint64_t dstOff, const GpuBuffer* src, uint64_t srcOff, uint64_t size);
+// On-demand readback of any GPU_LOCAL/GPU_SHARED buffer slice into CPU memory.
+bool gpuReadbackBuffer(GpuDevice* device, const GpuBuffer* src, uint64_t srcOff, void* dstCpu, uint64_t size);
 // Marks the time since the last mark (or gpuBegin) under a name (a literal).
 void gpuMark(GpuDevice* device, const char* name);
 void gpuSubmit(GpuDevice* device);

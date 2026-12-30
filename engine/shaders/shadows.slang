@@ -9,10 +9,71 @@ import vsm;
 
 public interface IShadowMaps
 {
-    VsmParams vsm();
-    float3 sunDirection();               // toward the sun
-    uint resident(uint entry);           // residentPage(vsm, state, entry): physical page, or ~0
-    float compare(float2 uv, float ref); // the atlas's depth compare (bilinear), uv over the atlas
+    float4 lightX();
+    float4 lightY();
+    float4 lightZ();
+    float4 world();
+    uint4 config();
+    float4 lod();
+    uint4 local();
+    int2 center(uint level);
+    uint slotLiveLight(uint slot);
+    float3 sunDirection();                    // toward the sun
+    uint resident(uint entry, uint tag);      // physical page, or ~0
+    float compare(float2 uv, float ref);      // the atlas's depth compare (bilinear), uv over the atlas
+}
+
+float smLevelWorldSize<S : IShadowMaps>(S sm, uint level) { return sm.world().x * float(1u << level); }
+float smPageWorldSize<S : IShadowMaps>(S sm, uint level) { return smLevelWorldSize(sm, level) / float(kPagesPerSide); }
+float2 smLightXY<S : IShadowMaps>(S sm, float3 p) { return float2(dot(p, sm.lightX().xyz), dot(p, sm.lightY().xyz)); }
+float smLightDepth<S : IShadowMaps>(S sm, float3 p) { return 1.0 - (dot(p, sm.lightZ().xyz) - sm.lightZ().w) * sm.world().y; }
+
+bool smInWindow<S : IShadowMaps>(S sm, uint level, int2 page)
+{
+    const int2 d = page - sm.center(level);
+    return all(d >= -int(kPagesPerSide / 2)) && all(d < int(kPagesPerSide / 2));
+}
+
+float smLevelCoord<S : IShadowMaps>(S sm, float distance)
+{
+    const float footprint = distance * sm.world().z;
+    const float texel0 = sm.world().x / float(kLevelTexels);
+    return log2(max(footprint / texel0, 1e-6)) + sm.world().w;
+}
+
+uint smDesiredLevel<S : IShadowMaps>(S sm, float distance)
+{
+    return uint(clamp(ceil(smLevelCoord(sm, distance)), 0.0, float(sm.config().x - 1)));
+}
+
+float smLevelBlend<S : IShadowMaps>(S sm, uint k, float coord, float2 xy)
+{
+    if (k + 1 >= sm.config().x)
+        return 0.0;
+    const float byDistance = saturate((coord - float(k) + kLevelBlendBand) / kLevelBlendBand);
+    const float2 pos = xy / smPageWorldSize(sm, k) - float2(sm.center(k));
+    const float2 edge = min(pos + float(kPagesPerSide / 2), float(kPagesPerSide / 2) - pos);
+    const float byWindow = saturate(1.0 - (min(edge.x, edge.y) - 1.0) * 0.5);
+    return max(byDistance, byWindow);
+}
+
+uint smLocalEntry<S : IShadowMaps>(S sm, uint slot, uint face, uint mip, uint2 page)
+{
+    return sm.local().y + (slot * 6 + face) * kEntriesPerFace + faceMipOffset(mip) + page.y * facePages(mip) + page.x;
+}
+
+float smLocalNear<S : IShadowMaps>(S sm, LightGpu l) { return clamp(l.positionRange.w * sm.lod().y, 1e-3, 0.1); }
+
+float smFaceMipCoord<S : IShadowMaps>(S sm, ShadowFace f, float z, float cameraDistance)
+{
+    const float texel0 = 2.0 * z * f.tanHalf / float(kLevelTexels);
+    const float footprint = cameraDistance * sm.world().z;
+    return log2(max(footprint / texel0, 1e-6)) + sm.world().w;
+}
+
+uint smDesiredFaceMip<S : IShadowMaps>(S sm, ShadowFace f, float z, float cameraDistance)
+{
+    return uint(clamp(ceil(smFaceMipCoord(sm, f, z, cameraDistance)), 0.0, float(kFaceMips - 1)));
 }
 
 // One bilinear depth-compare tap of sun level k at virtual texel coordinate c (world-anchored:
@@ -20,7 +81,7 @@ public interface IShadowMaps
 // neighbour page that is not resident falls back to the edge of the centre page.
 uint sunPage<S : IShadowMaps>(S sm, uint k, int2 page)
 {
-    return inWindow(sm.vsm(), k, page) ? sm.resident(pageEntry(k, page)) : 0xffffffffu;
+    return smInWindow(sm, k, page) ? sm.resident(pageEntry(k, page), pageTag(page)) : 0xffffffffu;
 }
 
 float sunTap<S : IShadowMaps>(S sm, uint k, float2 c, int2 centerPage, uint centerPhys, float ref)
@@ -46,16 +107,15 @@ float sunTap<S : IShadowMaps>(S sm, uint k, float2 c, int2 centerPage, uint cent
 bool sunLevelShadow<S : IShadowMaps>(S sm, uint k, float3 p, float3 n, float lightBias, out float visibility)
 {
     visibility = 1.0;
-    const VsmParams v = sm.vsm();
-    const float texel = levelWorldSize(v, k) / float(kLevelTexels);
+    const float texel = smLevelWorldSize(sm, k) / float(kLevelTexels);
     const float3 q = p + n * (texel * 2.0) + sm.sunDirection() * (texel * lightBias);
-    const float2 uv = lightXY(v, q) / texel;
+    const float2 uv = smLightXY(sm, q) / texel;
     const int2 centerPage = int2(floor(uv / float(kVsmPageTexels)));
     const uint centerPhys = sunPage(sm, k, centerPage);
     if (centerPhys == 0xffffffffu)
         return false;
     // (Behind all that casts, past the scene's depth range: lit where the page is empty.)
-    const float ref = max(lightDepth(v, q), 0.0);
+    const float ref = max(smLightDepth(sm, q), 0.0);
 
     const float2 base = floor(uv + 0.5);
     const float2 s = uv + 0.5 - base;
@@ -82,16 +142,16 @@ bool sunLevelShadow<S : IShadowMaps>(S sm, uint k, float3 p, float3 n, float lig
 public float sunShadow<S : IShadowMaps>(S sm, float3 p, float3 n, float distance, float lightBias, out uint levelUsed)
 {
     levelUsed = 0xffffffffu;
-    const VsmParams v = sm.vsm();
-    const float kf = levelCoord(v, distance);
-    const float2 xy = lightXY(v, p);
-    for (uint k = desiredLevel(v, distance); k < v.config.x; ++k)
+    const float kf = smLevelCoord(sm, distance);
+    const float2 xy = smLightXY(sm, p);
+    const uint levelCount = sm.config().x;
+    for (uint k = smDesiredLevel(sm, distance); k < levelCount; ++k)
     {
         float a;
         if (!sunLevelShadow(sm, k, p, n, lightBias, a))
             continue;
         levelUsed = k;
-        const float w = levelBlend(v, k, kf, xy);
+        const float w = smLevelBlend(sm, k, kf, xy);
         float b;
         if (w > 0.0 && sunLevelShadow(sm, k + 1, p, n, lightBias, b))
             a = lerp(a, b, w);
@@ -106,7 +166,7 @@ uint facePage<S : IShadowMaps>(S sm, uint slot, uint f, uint m, int2 page)
 {
     if (any(page < 0) || any(page >= int(facePages(m))))
         return 0xffffffffu;
-    return sm.resident(localEntry(sm.vsm(), slot, f, m, uint2(page)));
+    return sm.resident(smLocalEntry(sm, slot, f, m, uint2(page)), 0u);
 }
 
 float faceTap<S : IShadowMaps>(S sm, uint slot, uint f, uint m, float2 c, int2 centerPage, uint centerPhys, float ref)
@@ -133,7 +193,7 @@ bool localFaceShadow<S : IShadowMaps>(S sm, LightGpu l, uint slot, uint f, Shado
 {
     visibility = 1.0;
     const float3 lp = l.positionRange.xyz;
-    const float zNear = localNear(sm.vsm(), l);
+    const float zNear = smLocalNear(sm, l);
     const uint pages = facePages(m);
     const float texel = 2.0 * z * face.tanHalf / float(pages * kVsmPageTexels);
     const float3 fq = faceProject(face, lp, p + n * (texel * 2.0));
@@ -170,15 +230,14 @@ bool localFaceShadow<S : IShadowMaps>(S sm, LightGpu l, uint slot, uint f, Shado
 // next mip near the switch.
 public float localShadow<S : IShadowMaps>(S sm, LightGpu l, uint slot, float3 p, float3 n, float cameraDistance)
 {
-    const VsmParams v = sm.vsm();
     const float3 lp = l.positionRange.xyz;
     const uint f = pickFace(l, p - lp);
     const ShadowFace face = shadowFace(l, f);
     const float3 fp = faceProject(face, lp, p);
-    if (fp.z <= localNear(v, l))
+    if (fp.z <= smLocalNear(sm, l))
         return 1.0;
-    const float mf = faceMipCoord(v, face, fp.z, cameraDistance);
-    for (uint m = desiredFaceMip(v, face, fp.z, cameraDistance); m < kFaceMips; ++m)
+    const float mf = smFaceMipCoord(sm, face, fp.z, cameraDistance);
+    for (uint m = smDesiredFaceMip(sm, face, fp.z, cameraDistance); m < kFaceMips; ++m)
     {
         float a;
         if (!localFaceShadow(sm, l, slot, f, face, m, p, n, fp.z, a))
@@ -199,10 +258,10 @@ public void shadeShadowedLights<S : IShadowMaps>(S sm, ByteAddressBuffer lights,
                                                  float3 albedo, float metallic, float roughness, float cameraDistance, inout float3 hdr,
                                                  inout uint visited)
 {
-    const VsmParams v = sm.vsm();
-    for (uint s = 0; s < v.local.x; ++s)
+    const uint count = sm.local().x;
+    for (uint s = 0; s < count; ++s)
     {
-        const LightGpu l = loadLight(lights, slotLiveLight(v, s));
+        const LightGpu l = loadLight(lights, sm.slotLiveLight(s));
         const float3 dl = l.positionRange.xyz - wpos;
         const float d2 = dot(dl, dl);
         if (d2 >= l.positionRange.w * l.positionRange.w)
@@ -211,7 +270,7 @@ public void shadeShadowedLights<S : IShadowMaps>(S sm, ByteAddressBuffer lights,
         const float atten = distanceAttenuation(d2, l.positionRange.w) * spotAttenuation(l, toLight);
         if (atten <= 0.0 || dot(n, toLight) <= 0.0)
             continue;
-        const LightGpu shadow = loadLight(lights, slotLight(v, s));  // (as its pages were rendered)
+        const LightGpu shadow = loadLight(lights, kShadowLightBase + s);  // (as its pages were rendered)
         hdr += l.color.rgb * atten * localShadow(sm, shadow, s, wpos, n, cameraDistance) * brdf(albedo, metallic, roughness, shadingN, vdir, toLight);
         ++visited;
     }

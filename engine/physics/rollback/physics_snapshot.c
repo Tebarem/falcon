@@ -13,6 +13,9 @@
 #endif
 
 #include "physics_snapshot.h"
+#if defined( BOX3D_GPU )
+#include "../gpu/gpu_world.h"
+#endif
 
 #include "bitset.h"
 #include "body.h"
@@ -555,6 +558,9 @@ struct fxPhysicsSnapshot
 	b3RecBuffer buffer;
 	const b3HullData** hulls;
 	int hullCount, hullCapacity;
+#if defined( BOX3D_GPU )
+	b3GpuSnapshot* gpu;
+#endif
 };
 
 static void fxHoldHull( fxPhysicsSnapshot* snap, b3World* world, const b3HullData* hull )
@@ -1028,11 +1034,14 @@ static void b3FreeLiveSimElements( b3World* world )
 	}
 }
 
-static int fxSerialize( b3World* world, b3RecBuffer* buf, fxPhysicsSnapshot* snap )
+static int fxSerialize( b3World* world, b3RecBuffer* buf, fxPhysicsSnapshot* snap, bool keepGpu )
 {
 	int startSize = buf->size;
 
-	b3GpuLeave( world );
+	if ( keepGpu == false )
+	{
+		b3GpuLeave( world );
+	}
 
 	// Snapshot header
 	b3SnapHeader hdr;
@@ -1137,7 +1146,7 @@ static int fxSerialize( b3World* world, b3RecBuffer* buf, fxPhysicsSnapshot* sna
 	return buf->size - startSize;
 }
 
-static bool fxDeserialize( const uint8_t* data, int size, b3World* world )
+static bool fxDeserialize( const uint8_t* data, int size, b3World* world, bool hasGpuSnap )
 {
 	if ( data == NULL || size < (int)sizeof( b3SnapHeader ) )
 	{
@@ -1385,7 +1394,10 @@ static bool fxDeserialize( const uint8_t* data, int size, b3World* world )
 
 	b3DesNames( r, &world->names );
 
-	b3GpuForget( world );
+	if ( hasGpuSnap == false )
+	{
+		b3GpuForget( world );
+	}
 
 	return r->ok;
 }
@@ -1404,13 +1416,39 @@ int fxCapturePhysics( b3WorldId worldId, fxPhysicsSnapshot* snap )
 	b3World* world = b3GetWorldFromId( worldId );
 	fxReleaseHulls( snap, world );
 	snap->buffer.size = 0;
-	return fxSerialize( world, &snap->buffer, snap );
+	bool keepGpu = false;
+#if defined( BOX3D_GPU )
+	if ( world->gpu != NULL )
+	{
+		keepGpu = b3GpuCaptureSnapshot( world, &snap->gpu );
+	}
+	else if ( snap->gpu != NULL )
+	{
+		b3GpuDestroySnapshot( world, snap->gpu );
+		snap->gpu = NULL;
+	}
+#endif
+	return fxSerialize( world, &snap->buffer, snap, keepGpu );
 }
 
 bool fxRestorePhysics( b3WorldId worldId, const fxPhysicsSnapshot* snap )
 {
 	b3World* world = b3GetWorldFromId( worldId );
-	return snap->buffer.size > 0 && fxDeserialize( snap->buffer.data, snap->buffer.size, world );
+	bool hasGpuSnap = false;
+#if defined( BOX3D_GPU )
+	hasGpuSnap = b3GpuSnapshotIsActive( snap->gpu );
+#endif
+	if ( snap->buffer.size <= 0 || fxDeserialize( snap->buffer.data, snap->buffer.size, world, hasGpuSnap ) == false )
+	{
+		return false;
+	}
+#if defined( BOX3D_GPU )
+	if ( snap->gpu != NULL && b3GpuRestoreSnapshot( world, snap->gpu ) == false )
+	{
+		return false;
+	}
+#endif
+	return true;
 }
 
 void fxDestroyPhysicsSnapshot( b3WorldId worldId, fxPhysicsSnapshot* snap )
@@ -1421,7 +1459,15 @@ void fxDestroyPhysicsSnapshot( b3WorldId worldId, fxPhysicsSnapshot* snap )
 	}
 	if ( b3World_IsValid( worldId ) )
 	{
-		fxReleaseHulls( snap, b3GetWorldFromId( worldId ) );
+		b3World* world = b3GetWorldFromId( worldId );
+		fxReleaseHulls( snap, world );
+#if defined( BOX3D_GPU )
+		if ( snap->gpu != NULL )
+		{
+			b3GpuDestroySnapshot( world, snap->gpu );
+			snap->gpu = NULL;
+		}
+#endif
 	}
 	if ( snap->hulls != NULL )
 	{

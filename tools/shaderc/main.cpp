@@ -465,9 +465,14 @@ int main(int argc, char** argv)
     targets[kDxil].format = SLANG_DXIL;
     targets[kDxil].profile = global->findProfile("sm_6_6");
 
-    slang::CompilerOptionEntry options[1] = {};
+    slang::CompilerOptionEntry options[2] = {};
     options[0].name = slang::CompilerOptionName::Optimization;
-    options[0].value.intValue0 = SLANG_OPTIMIZATION_LEVEL_HIGH;
+    // (Slang -O1/-O3 run spirv-opt algebraic factoring like a*c + b*c -> (a+b)*c even under
+    // precise mode before NoContraction is injected; use NONE for deterministic physics kernels
+    // while GPU drivers optimize the SPIR-V/MSL while honoring NoContraction.)
+    options[0].value.intValue0 = args.kernels.empty() ? SLANG_OPTIMIZATION_LEVEL_HIGH : SLANG_OPTIMIZATION_LEVEL_NONE;
+    options[1].name = slang::CompilerOptionName::FloatingPointMode;
+    options[1].value.intValue0 = SLANG_FLOATING_POINT_MODE_PRECISE;
 
     const std::string rootStr = fs::path(args.root).generic_string();
     std::vector<const char*> searchPaths = {rootStr.c_str()};
@@ -481,7 +486,8 @@ int main(int argc, char** argv)
     sessionDesc.searchPathCount = SlangInt(searchPaths.size());
     sessionDesc.defaultMatrixLayoutMode = SLANG_MATRIX_LAYOUT_COLUMN_MAJOR;
     sessionDesc.compilerOptionEntries = options;
-    sessionDesc.compilerOptionEntryCount = 1;
+    // (physics kernels require cross-GPU bit-exact math: disable FP contraction on SPIR-V & WGSL)
+    sessionDesc.compilerOptionEntryCount = args.kernels.empty() ? 1 : 2;
 
     // (kernels: a dispatch's own few numbers are a uniform, not push constants)
     const slang::PreprocessorMacroDesc portable = {"FALCON_PORTABLE", "1"};

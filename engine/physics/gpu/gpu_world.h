@@ -125,6 +125,34 @@ bool b3World_GetGpuHit(b3WorldId worldId, int index, b3ContactHitEvent* event);
 // tell that from work.
 void b3SetGpuWaitCallback(void (*callback)(bool begin));
 
+// Cross-GPU bit-exact self-test for det_math.slang (4,096 deterministic edge cases reduced to a 64-bit hash).
+uint64_t b3GpuRunDetMathTest(struct GpuDevice* device);
+
+// O(1) check whether the GPU currently holds valid poses without triggering readback.
+bool b3World_HasGpuPoses(b3WorldId worldId);
+// Read-only body kinematics getter that avoids B3_GPU_SYNC_BODY / B3_GPU_USE_BODY side effects.
+typedef struct b3GpuBodyMotion
+{
+    b3WorldTransform transform;
+    b3Pos center;
+    b3Vec3 linearVelocity;
+    b3Vec3 angularVelocity;
+    float mass;
+    float gravityScale;
+    bool awake;
+} b3GpuBodyMotion;
+bool b3World_GetBodyMotion(b3WorldId worldId, b3BodyId bodyId, b3GpuBodyMotion* out);
+// Deterministic 64-bit canonical world state hash computed directly on the GPU.
+uint64_t b3World_GetGpuStateHash(b3WorldId worldId);
+
+// VRAM-to-VRAM rollback snapshot for deterministic GPU physics.
+struct b3World;
+typedef struct b3GpuSnapshot b3GpuSnapshot;
+bool b3GpuCaptureSnapshot(struct b3World* world, b3GpuSnapshot** slot);
+bool b3GpuSnapshotIsActive(const b3GpuSnapshot* snap);
+bool b3GpuRestoreSnapshot(struct b3World* world, const b3GpuSnapshot* snap);
+void b3GpuDestroySnapshot(struct b3World* world, b3GpuSnapshot* snap);
+
 #ifdef __cplusplus
 }
 #endif

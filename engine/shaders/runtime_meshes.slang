@@ -38,9 +38,17 @@ struct MeshUniforms
 
 struct MeshShadows : IShadowMaps
 {
-    VsmParams vsm() { return uf.vsm; }
+    float4 lightX() { return uf.vsm.lightX; }
+    float4 lightY() { return uf.vsm.lightY; }
+    float4 lightZ() { return uf.vsm.lightZ; }
+    float4 world() { return uf.vsm.world; }
+    uint4 config() { return uf.vsm.config; }
+    float4 lod() { return uf.vsm.lod; }
+    uint4 local() { return uf.vsm.local; }
+    int2 center(uint level) { return uf.vsm.centers[level].xy; }
+    uint slotLiveLight(uint slot) { return uf.vsm.slotLights[slot >> 2][slot & 3]; }
     float3 sunDirection() { return uf.sunDirection.xyz; }
-    uint resident(uint entry) { return residentPage(uf.vsm, vsmState, entry); }
+    uint resident(uint entry, uint tag) { return residentTagged(vsmState, uf.vsm.config.y, uf.vsm.layout.x, entry, tag); }
     float compare(float2 c, float ref) { return vsmAtlas.SampleCmpLevelZero(c, ref); }
 };
 

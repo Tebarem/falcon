@@ -69,9 +69,17 @@ struct TransparentUniforms
 
 struct TransparentShadows : IShadowMaps
 {
-    VsmParams vsm() { return tf.vsm; }
+    float4 lightX() { return tf.vsm.lightX; }
+    float4 lightY() { return tf.vsm.lightY; }
+    float4 lightZ() { return tf.vsm.lightZ; }
+    float4 world() { return tf.vsm.world; }
+    uint4 config() { return tf.vsm.config; }
+    float4 lod() { return tf.vsm.lod; }
+    uint4 local() { return tf.vsm.local; }
+    int2 center(uint level) { return tf.vsm.centers[level].xy; }
+    uint slotLiveLight(uint slot) { return tf.vsm.slotLights[slot >> 2][slot & 3]; }
     float3 sunDirection() { return tf.sunDirection.xyz; }
-    uint resident(uint entry) { return residentPage(tf.vsm, vsmState, entry); }
+    uint resident(uint entry, uint tag) { return residentTagged(vsmState, tf.vsm.config.y, tf.vsm.layout.x, entry, tag); }
     float compare(float2 uv, float ref) { return vsmAtlas.SampleCmpLevelZero(uv, ref); }
 };
 

@@ -11,7 +11,7 @@ using namespace fxgpu;
 
 namespace {
 
-constexpr int kSlots = 29;  // (as in physics_types.slang: u0..u15, t0..t4, u16..u23)
+constexpr int kSlots = 30;  // (as in physics_types.slang: u0..u15, t0..t4, u16..u24)
 constexpr int kInputSlot = 16;
 constexpr int kInputs = 5;
 
@@ -100,7 +100,7 @@ bool gpuReserve(GpuDevice* d, GpuBuffer* buffer, GpuBufferKind kind, uint64_t si
     made->kind = kind;
     made->size = size;
     made->id = ++d->lastId;
-    if (kind != GPU_LOCAL)
+    if (kind != GPU_LOCAL && kind != GPU_SHARED)
     {
         made->memory.reset(new (std::nothrow) uint8_t[size]());
         if (!made->memory)
@@ -109,9 +109,9 @@ bool gpuReserve(GpuDevice* d, GpuBuffer* buffer, GpuBufferKind kind, uint64_t si
     if (keep && buffer->resource)
     {
         Resource* old = static_cast<Resource*>(buffer->resource);
-        if (kind == GPU_LOCAL)
+        if (kind == GPU_LOCAL || kind == GPU_SHARED)
         {
-            d->next->copies.push_back({old, made.get(), old->size});
+            d->next->copies.push_back({old, made.get(), old->size, 0, 0});
         }
         else
         {
@@ -217,6 +217,34 @@ void gpuBarrier(GpuDevice*) {}
 void gpuBarrierToArgs(GpuDevice*, const GpuBuffer*) {}
 void gpuBarrierFromArgs(GpuDevice*, const GpuBuffer*) {}
 void gpuBarrierToInput(GpuDevice*, const GpuBuffer*) {}
+void gpuBarrierToShared(GpuDevice*, const GpuBuffer*) {}
+void gpuSetD3D12HostHooks(const GpuD3D12HostHooks*) {}
+
+bool gpuCopyBuffer(GpuDevice* d, const GpuBuffer* dst, uint64_t dstOff, const GpuBuffer* src, uint64_t srcOff, uint64_t size)
+{
+    if (!size)
+        return true;
+    if (!dst || !dst->resource || !src || !src->resource)
+        return false;
+    gpuBegin(d);
+    d->next->copies.push_back({static_cast<Resource*>(src->resource), static_cast<Resource*>(dst->resource), size, srcOff, dstOff});
+    gpuSubmit(d);
+    return gpuWait(d);
+}
+
+bool gpuReadbackBuffer(GpuDevice* d, const GpuBuffer* src, uint64_t srcOff, void* dstCpu, uint64_t size)
+{
+    if (!size)
+        return true;
+    if (!src || !src->resource || !dstCpu)
+        return false;
+    gpuBegin(d);
+    List& list = *d->next;
+    list.fetches.push_back({static_cast<Resource*>(src->resource), size, 0, 0, 0, list.fetchSize, srcOff, dstCpu});
+    list.fetchSize += (size + 15) & ~uint64_t(15);
+    gpuSubmit(d);
+    return gpuWait(d);
+}
 
 void gpuMark(GpuDevice* d, const char* name)
 {
@@ -269,6 +297,11 @@ static void take(const List& list)
     for (const Fetch& f : list.fetches)
     {
         const uint8_t* from = list.fetched + f.at;
+        if (f.dstCpu)
+        {
+            memcpy(f.dstCpu, from, f.size);
+            continue;
+        }
         uint8_t* to = f.from->memory.get();
         if (f.stride == 0)
         {

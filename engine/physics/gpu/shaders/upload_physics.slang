@@ -1,9 +1,9 @@
-// What changed on the CPU goes into the GPU's copy of the world.
+// Host-to-GPU delta uploads for the compact SoA layout (Body, State, Mass, BodyProps, ShapeGeom, ShapeMat, Aabb).
 #include "physics_types.slang"
 
 [[vk::binding(17, 0)]] StructuredBuffer<BodyPose> posesIn : register(t1);
 [[vk::binding(17, 0)]] StructuredBuffer<BodyProps> propsIn : register(t1);
-[[vk::binding(17, 0)]] StructuredBuffer<Shape> shapesIn : register(t1);
+[[vk::binding(17, 0)]] StructuredBuffer<ShapeUpload> shapesIn : register(t1);
 [[vk::binding(17, 0)]] StructuredBuffer<Aabb> aabbsIn : register(t1);
 [[vk::binding(17, 0)]] StructuredBuffer<uint> wordsIn : register(t1);
 
@@ -17,6 +17,7 @@ void uploadBodyProps(uint i : SV_DispatchThreadID)
         return;
     BodyProps p = propsIn[i];
     bodyProps[p.id] = p;
+    bodies[p.id].headShape = p.headShape;
 }
 
 [shader("compute")]
@@ -29,23 +30,24 @@ void uploadBodyPoses(uint i : SV_DispatchThreadID)
     BodyProps props = bodyProps[p.id];
 
     Body body;
-    body.q = p.q;
-    body.p = p.center - rotate(p.q, props.localCenter);
+    body.q = detNormalizeQuat(p.q);
+    body.p = p.center - rotate(body.q, props.localCenter);
     body.flags = p.flags;
     body.center = p.center;
     body.sleepTime = p.sleepTime;
     body.maxExtent = props.maxExtent;
-    body.pad1 = 0;
-    // One that starts to move here (frozen until now, asleep, new) thaws in this step: its contacts get their colors
-    // anew (freeze_bodies.slang).
-    if ((p.flags & BODY_AWAKE) != 0 && (p.flags & BODY_DYNAMIC) != 0 && (bodies[p.id].flags & BODY_DYNAMIC) == 0)
-        body.flags ^= BODY_DYNAMIC | BODY_FROZEN;
+    body.headShape = props.headShape;
+    if ((bodies[p.id].flags & BODY_FROZEN) != 0u)
+    {
+        tileMap[bodyStillAt(p.id)] = THAWED | IS_ACTIVE;
+        InterlockedAdd(counters[CTR_FROZEN_CHANGED], 1u);
+    }
     bodies[p.id] = body;
-    bodyProps[p.id].stillTime = 0;
+    bodyProps[p.id].stillTime = 0.0;
 
     Mass mass;
     mass.invMass = props.invMass;
-    turnInertia(mass, props, p.q);
+    turnInertia(mass, props, body.q);
     mass.flags = body.flags;
     masses[p.id] = mass;
 
@@ -62,8 +64,9 @@ void uploadShapes(uint i : SV_DispatchThreadID)
 {
     if (i >= push.count)
         return;
-    Shape s = shapesIn[i];
-    shapes[s.id] = s;
+    ShapeUpload u = shapesIn[i];
+    shapes[u.id] = u.geom;
+    shapeMats[u.id] = u.mat;
 }
 
 [shader("compute")]
@@ -76,7 +79,6 @@ void uploadAabbs(uint i : SV_DispatchThreadID)
     aabbs[a.id] = a;
 }
 
-// (words for anywhere: the hulls, the static tree, which bodies are awake)
 [shader("compute")]
 [numthreads(64, 1, 1)]
 void uploadWords(uint i : SV_DispatchThreadID)
@@ -89,19 +91,44 @@ void uploadWords(uint i : SV_DispatchThreadID)
 [numthreads(64, 1, 1)]
 void clearWords(uint i : SV_DispatchThreadID)
 {
-    for (uint k = 16 * i; k < min(16 * i + 16, push.count); ++k)
-        wordsOut[k] = 0;
+    for (uint k = 16u * i; k < min(16u * i + 16u, push.count); ++k)
+        wordsOut[k] = 0u;
 }
 
 [shader("compute")]
 [numthreads(64, 1, 1)]
 void clearCounters(uint i : SV_DispatchThreadID)
 {
-    counters[i] = 0;
+    if (i < push.count)
+        counters[i] = 0u;
 }
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void clearWarmTable(uint i : SV_DispatchThreadID)
+{
+    if (i < push.count)
+    {
+        WarmEntry empty = (WarmEntry)0;
+        warmCurr[i] = empty;
+    }
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void clearWarmSlots(uint i : SV_DispatchThreadID)
+{
+    if (i < push.count)
+    {
+        uint at = wordsOut[i];
+        warmCurr[at].keyLo = 0u;
+    }
+}
+
 [shader("compute")]
 [numthreads(64, 1, 1)]
 void storeCounters(uint i : SV_DispatchThreadID)
 {
-    wordsOut[i] = i == COUNTER_POOL_HIGH ? pool[POOL_HIGH] : i == COUNTER_POOL_FREE ? pool[POOL_FREE] : counters[i];
+    if (i < push.count)
+        wordsOut[i] = counters[i];
 }

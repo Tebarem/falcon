@@ -1,7 +1,7 @@
 // Visibility-buffer resolve: per pixel, rebuild the triangle, intersect the camera ray with
 // it (exact barycentrics, robust for triangles crossing the near plane), derive UV gradients
 // analytically from the neighbouring pixels' rays, sample the virtual texture, and shade.
-// Also writes virtual texture feedback for 1 in 16 pixels (rotating every frame).
+// Also writes virtual texture feedback for 1 in 64 pixels (rotating every frame).
 
 import scene_types;
 import skinning;
@@ -177,20 +177,25 @@ Surface sampleSurface(MaterialGpu m, float2 uv, float2 dUVdx, float2 dUVdy, uint
     s.mipWanted = m0;
     s.mipUsed = a.mip;
 
-    // Feedback: 1 pixel in each 4x4 tile per frame, deduplicated per page with a bitmask.
+    // Feedback: 1 pixel in each 8x8 tile per frame, deduplicated per page with a bitmask.
     const uint frame = view.params.w;
-    if (((pixel.x + frame) & 3) == 0 && ((pixel.y + (frame >> 2)) & 3) == 0)
+    if (((pixel.x + (frame & 7u)) & 7u) == 0u && ((pixel.y + ((frame >> 3u) & 7u)) & 7u) == 0u)
     {
         float2 unused;
         const uint e = vtEntry(m, m0, wrapped, unused);
-        uint old;
-        feedbackMask.InterlockedOr((e >> 5) * 4, 1u << (e & 31), old);
-        if ((old & (1u << (e & 31))) == 0)
+        const uint wordAddr = (e >> 5) * 4;
+        const uint bit = 1u << (e & 31);
+        if ((feedbackMask.Load(wordAddr) & bit) == 0u)
         {
-            uint slot;
-            feedbackList.InterlockedAdd(0, 1, slot);
-            if (slot < view.vtParams.y)
-                feedbackList.Store((1 + slot) * 4, e);
+            uint old;
+            feedbackMask.InterlockedOr(wordAddr, bit, old);
+            if ((old & bit) == 0u)
+            {
+                uint slot;
+                feedbackList.InterlockedAdd(0, 1, slot);
+                if (slot < view.vtParams.y)
+                    feedbackList.Store((1 + slot) * 4, e);
+            }
         }
     }
     return s;
@@ -508,9 +513,17 @@ DecalShade shadeDecals(uint2 pixel, float3 wpos, float3 wposX, float3 wposY, flo
 // The virtual shadow map, for the shadow lookups (shadows.slang).
 struct ResolveShadows : IShadowMaps
 {
-    VsmParams vsm() { return view.vsm; }
+    float4 lightX() { return view.vsm.lightX; }
+    float4 lightY() { return view.vsm.lightY; }
+    float4 lightZ() { return view.vsm.lightZ; }
+    float4 world() { return view.vsm.world; }
+    uint4 config() { return view.vsm.config; }
+    float4 lod() { return view.vsm.lod; }
+    uint4 local() { return view.vsm.local; }
+    int2 center(uint level) { return view.vsm.centers[level].xy; }
+    uint slotLiveLight(uint slot) { return view.vsm.slotLights[slot >> 2][slot & 3]; }
     float3 sunDirection() { return view.sunDirection.xyz; }
-    uint resident(uint entry) { return residentPage(view.vsm, vsmState, entry); }
+    uint resident(uint entry, uint tag) { return residentTagged(vsmState, view.vsm.config.y, view.vsm.layout.x, entry, tag); }
     float compare(float2 uv, float ref) { return vsmAtlas.SampleCmpLevelZero(uv, ref); }
 };
 
@@ -525,66 +538,47 @@ struct ResolveProbes : IProbeTextures
 // i * scale + offset). The 2x2 nearest texels, weighted bilinearly and by how close the point
 // each one shaded lies to this pixel's surface plane, so nothing bleeds across depth edges.
 // When none fits (thin geometry between samples) the best-fitting texel wins alone.
-struct AmbientTaps
+void aoTapWeight(uint2 texel, float bil, float depth, uint scale, uint2 size, float3 wpos, float3 n, float z, out float w, out float rel)
 {
-    float weight[4];
-};
-
-AmbientTaps ambientTaps(float4 depths, uint2 texel[4], uint scale, float2 f, float3 wpos, float3 n, float z)
-{
-    AmbientTaps t;
-    const uint2 size = view.params.xy;
-    const float bil[4] = { (1.0 - f.x) * (1.0 - f.y), f.x * (1.0 - f.y), (1.0 - f.x) * f.y, f.x * f.y };
-    float best = 1e30, sum = 0.0;
-    uint bestTap = 0;
-    [unroll]
-    for (uint k = 0; k < 4; ++k)
-    {
-        const uint2 q = min(texel[k] * scale + view.ambient.zw, size - 1);
-        const float3 d = rayDir(float2(q) + 0.5);
-        const float3 sp = view.cameraPos.xyz + d * (depths[k] / dot(d, view.cameraForward.xyz));
-        const float rel = abs(dot(sp - wpos, n)) / (0.01 * z + 0.002);
-        const float w = depths[k] >= 65504.0 ? 0.0 : max(bil[k], 0.01) * exp2(-rel * rel);
-        t.weight[k] = w;
-        sum += w;
-        if (rel < best)
-        {
-            best = rel;
-            bestTap = k;
-        }
-    }
-    [unroll]
-    for (uint k = 0; k < 4; ++k)
-        t.weight[k] = sum > 1e-3 ? t.weight[k] / sum : (k == bestTap ? 1.0 : 0.0);
-    return t;
-}
-
-void ambientTexels(uint2 pixel, uint scale, out uint2 texel[4], out float2 f)
-{
-    const uint2 reduced = (view.params.xy + scale - 1) / scale;
-    const float2 x = (float2(pixel) - float2(view.ambient.zw)) / float(scale);
-    const float2 b = floor(x);
-    f = x - b;
-    const int2 lo = int2(b), hi = int2(reduced) - 1;
-    texel[0] = uint2(clamp(lo, int2(0, 0), hi));
-    texel[1] = uint2(clamp(lo + int2(1, 0), int2(0, 0), hi));
-    texel[2] = uint2(clamp(lo + int2(0, 1), int2(0, 0), hi));
-    texel[3] = uint2(clamp(lo + int2(1, 1), int2(0, 0), hi));
+    const uint2 q = min(texel * scale + view.ambient.zw, size - 1);
+    const float3 d = rayDir(float2(q) + 0.5);
+    const float3 sp = view.cameraPos.xyz + d * (depth / dot(d, view.cameraForward.xyz));
+    rel = abs(dot(sp - wpos, n)) / (0.01 * z + 0.002);
+    w = depth >= 65504.0 ? 0.0 : max(bil, 0.01) * exp2(-rel * rel);
 }
 
 float upsampleAo(uint2 pixel, float3 wpos, float3 n, float z)
 {
     const uint scale = view.ambient.x;
-    uint2 texel[4];
-    float2 f;
-    ambientTexels(pixel, scale, texel, f);
-    const uint2 reduced = (view.params.xy + scale - 1) / scale;
-    float2 s[4];
-    [unroll]
-    for (uint k = 0; k < 4; ++k)
-        s[k] = aoTexture.SampleLevel((float2(texel[k]) + 0.5) / float2(reduced), 0.0);
-    const AmbientTaps t = ambientTaps(float4(s[0].y, s[1].y, s[2].y, s[3].y), texel, scale, f, wpos, n, z);
-    return s[0].x * t.weight[0] + s[1].x * t.weight[1] + s[2].x * t.weight[2] + s[3].x * t.weight[3];
+    const uint2 size = view.params.xy;
+    const uint2 reduced = (size + scale - 1) / scale;
+    const float2 x = (float2(pixel) - float2(view.ambient.zw)) / float(scale);
+    const float2 b = floor(x);
+    const float2 f = x - b;
+    const int2 lo = int2(b), hi = int2(reduced) - 1;
+    const uint2 t0 = uint2(clamp(lo, int2(0, 0), hi));
+    const uint2 t1 = uint2(clamp(lo + int2(1, 0), int2(0, 0), hi));
+    const uint2 t2 = uint2(clamp(lo + int2(0, 1), int2(0, 0), hi));
+    const uint2 t3 = uint2(clamp(lo + int2(1, 1), int2(0, 0), hi));
+    const float2 invReduced = 1.0 / float2(reduced);
+    const float2 s0 = aoTexture.SampleLevel((float2(t0) + 0.5) * invReduced, 0.0);
+    const float2 s1 = aoTexture.SampleLevel((float2(t1) + 0.5) * invReduced, 0.0);
+    const float2 s2 = aoTexture.SampleLevel((float2(t2) + 0.5) * invReduced, 0.0);
+    const float2 s3 = aoTexture.SampleLevel((float2(t3) + 0.5) * invReduced, 0.0);
+    float w0, w1, w2, w3;
+    float r0, r1, r2, r3;
+    aoTapWeight(t0, (1.0 - f.x) * (1.0 - f.y), s0.y, scale, size, wpos, n, z, w0, r0);
+    aoTapWeight(t1, f.x * (1.0 - f.y), s1.y, scale, size, wpos, n, z, w1, r1);
+    aoTapWeight(t2, (1.0 - f.x) * f.y, s2.y, scale, size, wpos, n, z, w2, r2);
+    aoTapWeight(t3, f.x * f.y, s3.y, scale, size, wpos, n, z, w3, r3);
+    const float sum = w0 + w1 + w2 + w3;
+    if (sum > 1e-3)
+        return (s0.x * w0 + s1.x * w1 + s2.x * w2 + s3.x * w3) / sum;
+    float bestR = r0, bestA = s0.x;
+    if (r1 < bestR) { bestR = r1; bestA = s1.x; }
+    if (r2 < bestR) { bestR = r2; bestA = s2.x; }
+    if (r3 < bestR) { bestA = s3.x; }
+    return bestA;
 }
 
 float3 acesFilm(float3 x)

@@ -108,8 +108,12 @@ void OceanSpectrum::build(const WaterMaterial& m, uint32_t size, uint32_t seed)
                     o[3] = -amp[j * 2 + 1];
                 }
                 const float mag = std::sqrt(o[0] * o[0] + o[1] * o[1]) + std::sqrt(o[2] * o[2] + o[3] * o[3]);
-                if (mag > 0.0f)
-                    all.push_back({mag, {(float(x) - float(n / 2)) * dk, (float(y) - float(n / 2)) * dk, o[0], o[1], o[2], o[3], omega[c][i]}});
+                if (mag > 0.0f) {
+                    const float kx = (float(x) - float(n / 2)) * dk;
+                    const float kz = (float(y) - float(n / 2)) * dk;
+                    const float k = std::sqrt(kx * kx + kz * kz);
+                    all.push_back({mag, {kx, kz, k, o[0], o[1], o[2], o[3], omega[c][i]}});
+                }
             }
     }
     std::sort(all.begin(), all.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
@@ -147,12 +151,12 @@ void OceanSpectrum::sample(float x, float z, float t, float& height, float3& nor
             const Wave& w = cpuWaves[i];
             const auto [hr, hi] = prepared ? phases[i] : phaseOf(w, t);
             const float ph = w.kx * sx + w.kz * sz;
-            const float cp = dmath::cos(ph), sp = dmath::sin(ph);
+            float sp, cp;
+            dmath::sincos(ph, sp, cp);
             const float re = hr * cp - hi * sp, im = hr * sp + hi * cp;  // h e^(i k.x)
-            const float k = std::sqrt(w.kx * w.kx + w.kz * w.kz);
             h += re;
-            dx += im * w.kx / k * choppiness;  // Re(-i k/|k| c)
-            dz += im * w.kz / k * choppiness;
+            dx += im * w.kx / w.k * choppiness;  // Re(-i k/|k| c)
+            dz += im * w.kz / w.k * choppiness;
             hx -= im * w.kx;  // Re(i k c)
             hz -= im * w.kz;
         }
@@ -166,6 +170,33 @@ void OceanSpectrum::sample(float x, float z, float t, float& height, float3& nor
     evaluate(sx, sz, dx, h, dz, hx, hz);
     height = h;
     normal = normalize(float3{-hx, 1.0f, -hz});
+}
+
+float OceanSpectrum::sampleHeight(float x, float z, float t) const
+{
+    const bool prepared = phasesAt == t && phases.size() == cpuWaves.size();
+    auto evaluate = [&](float sx, float sz, float& dx, float& h, float& dz) {
+        dx = h = dz = 0.0f;
+        for (size_t i = 0; i < cpuWaves.size(); ++i) {
+            const Wave& w = cpuWaves[i];
+            const auto [hr, hi] = prepared ? phases[i] : phaseOf(w, t);
+            const float ph = w.kx * sx + w.kz * sz;
+            float sp, cp;
+            dmath::sincos(ph, sp, cp);
+            const float re = hr * cp - hi * sp, im = hr * sp + hi * cp;
+            h += re;
+            dx += im * w.kx / w.k * choppiness;
+            dz += im * w.kz / w.k * choppiness;
+        }
+    };
+    float sx = x, sz = z, dx, h, dz;
+    for (int it = 0; it < 2; ++it) {
+        evaluate(sx, sz, dx, h, dz);
+        sx = x - dx;
+        sz = z - dz;
+    }
+    evaluate(sx, sz, dx, h, dz);
+    return h;
 }
 
 }  // namespace fx

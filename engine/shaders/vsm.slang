@@ -150,16 +150,22 @@ public int2 slotWorldPage(VsmParams v, uint e)
 // Expected tag of an entry this frame (local faces never scroll).
 public uint entryTag(VsmParams v, uint e) { return e < v.local.y ? pageTag(slotWorldPage(v, e)) : 0u; }
 
-// Physical page holding a page-table entry, or ~0 if it is not resident and current.
-public uint residentPage(VsmParams v, ByteAddressBuffer st, uint e)
+// Physical page holding a page-table entry whose expected tag is already known, or ~0.
+public uint residentTagged(ByteAddressBuffer st, uint entries, uint ownerOffset, uint entry, uint tag)
 {
-    const uint s = st.Load(e * 4);
+    const uint s = st.Load(entry * 4);
     if ((s & kAllocated) == 0)
         return 0xffffffffu;
     const uint phys = s & 0xffff;
-    if (st.Load((v.config.y + e) * 4) != entryTag(v, e) || st.Load((v.layout.x + phys) * 4) != e)
+    if (st.Load((entries + entry) * 4) != tag || st.Load((ownerOffset + phys) * 4) != entry)
         return 0xffffffffu;
     return phys;
+}
+
+// Physical page holding a page-table entry, or ~0 if it is not resident and current.
+public uint residentPage(VsmParams v, ByteAddressBuffer st, uint e)
+{
+    return residentTagged(st, v.config.y, v.layout.x, e, entryTag(v, e));
 }
 
 // Per physical page (byte addresses): whether it is stale, and this frame's flags.

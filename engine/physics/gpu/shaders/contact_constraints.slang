@@ -1,269 +1,316 @@
-// Box3D's soft step contact constraints, each on its two bodies as whoever solves it has them at hand: in the
-// buffers (contact_solver.slang), or in a group's own memory (solve_regions.slang).
+// Deterministic Box3D TGS-Soft contact constraints (100% det_math.slang).
+// Supports 1-point fast paths (spheres/capsules), multi-point manifolds (OBBs/hulls),
+// and mass-split degree scaling for unconditionally stable cross-tile Jacobi boundary contacts.
+#pragma once
 #include "physics_types.slang"
 
 float invOr0(float x)
 {
-    return x > 0 ? 1 / x : 0;
+    return x > 0.0 ? detRcp(x) : 0.0;
 }
 
-// A constraint as it is worked with. The separations are those at the start of the step.
+float massUnit(float invMass)
+{
+    return invMass > 0.0 ? detRcp(invMass) : 1.0;
+}
+
 struct Contacts
 {
     float3 normal;
-    float3 offsetA, offsetB;  // from the anchors it has to those on A and on B
+    float3 offsetA, offsetB;
     float4 separation, normalMass;
 };
-// What masses are in units of. (a pair without any has inertia alone: as it is)
-float massUnit(float invMass)
-{
-    return invMass > 0 ? 1 / invMass : 1;
-}
+
 Contacts unpackContacts(Constraint c, float invMass)
 {
     Contacts u;
-    u.normal = unpackNormal(c.normal);
-    float3 offset = unpackHalves(c.offset).xyz;
-    bool onB = (c.info & CONSTRAINT_ANCHOR_B) != 0;
-    u.offsetA = onB ? -offset : 0;
-    u.offsetB = onB ? 0 : offset;
-    u.separation = unpackHalves(c.separation);
-    u.normalMass = massUnit(invMass) * unpackHalves(c.normalMass);
+    u.normal = detUnpackNormal(c.normal);
+    float3 offset = detUnpackHalves(c.offset).xyz;
+    bool onB = (c.info & CONSTRAINT_ANCHOR_B) != 0u;
+    u.offsetA = onB ? -offset : float3(0.0, 0.0, 0.0);
+    u.offsetB = onB ? float3(0.0, 0.0, 0.0) : offset;
+    u.separation = detUnpackHalves(c.separation);
+    u.normalMass = massUnit(invMass) * detUnpackHalves(c.normalMass);
     return u;
 }
+
 void anchorsOf(Constraint c, Contacts u, uint i, out float3 rA, out float3 rB)
 {
     float3 even, odd;
-    unpackPair(c.anchors(i >> 1), even, odd);
-    float3 anchor = (i & 1) != 0 ? odd : even;
+    detUnpackPair(c.anchors(i >> 1u), even, odd);
+    float3 anchor = (i & 1u) != 0u ? odd : even;
     rA = anchor + u.offsetA;
     rB = anchor + u.offsetB;
 }
 
-// Where a body gets in a substep. (a speed limit it hit is noted down, and that contacts had no part in it)
-void moveBody(uint id, uint at, inout State s)
+// Integrate position and orientation for one substep (pure LDS-friendly helper). Returns dq.w >= 0.
+float moveBodyState(inout uint bodyFlags, inout State s, out float3 capDV, out float3 capDW)
 {
+    capDV = float3(0.0, 0.0, 0.0);
+    capDW = float3(0.0, 0.0, 0.0);
     bool capped = false;
     float3 v = s.v, w = s.w;
-    float vv = dot(s.v, s.v);
-    if (vv > params.maxLinearSpeed * params.maxLinearSpeed)
+    float vv = detDot(s.v, s.v);
+    float maxL2 = params.maxLinearSpeed * params.maxLinearSpeed;
+    if (vv > maxL2)
     {
-        s.v *= params.maxLinearSpeed / sqrt(vv);
+        s.v *= params.maxLinearSpeed * detRsqrt(vv);
         capped = true;
     }
-    float ww = dot(s.w, s.w);
-    if (ww > params.maxAngularSpeed * params.maxAngularSpeed && (masses[id].flags & BODY_FAST_ROTATION) == 0)
+    float ww = detDot(s.w, s.w);
+    float maxA2 = params.maxAngularSpeed * params.maxAngularSpeed;
+    if (ww > maxA2 && (bodyFlags & BODY_FAST_ROTATION) == 0u)
     {
-        s.w *= params.maxAngularSpeed / sqrt(ww);
+        s.w *= params.maxAngularSpeed * detRsqrt(ww);
         capped = true;
     }
     if (capped)
     {
-        masses[id].flags |= BODY_SPEED_CAPPED;
-        unpushed[at].v = asint(asfloat(unpushed[at].v) + s.v - v);
-        unpushed[at].w = asint(asfloat(unpushed[at].w) + s.w - w);
+        bodyFlags |= BODY_SPEED_CAPPED;
+        capDV = s.v - v;
+        capDW = s.w - w;
     }
     s.dp += params.h * s.v;
     float4 dq = turnOf(s);
-    dq = normalizeQuat(dq + mulQuat(float4(0.5 * params.h * s.w, 0), dq));
-    s.dq = dq.w < 0 ? -dq.xyz : dq.xyz;
+    dq = detNormalizeQuat(dq + mulQuat(float4(0.5 * params.h * s.w, 0.0), dq));
+    s.dq = dq.w < 0.0 ? -dq.xyz : dq.xyz;
+    return abs(dq.w);
 }
 
-// The non-penetration constraints with the soft bias: no friction, no restitution.
-void pushBodies(uint first, Constraint c, inout State a, inout State b)
+// Unified push (single compact function: avoids 2x inlining bloat in tileSubstep).
+void pushBodies(Constraint c, inout Impulses held, inout State a, inout State b, float4 dqA, float4 dqB, float scale,
+                out float3 dvA, out float3 dwA, out float3 dvB, out float3 dwB)
 {
+    uint count = c.info & CONSTRAINT_POINTS;
     Sym3 iA = inertiaOf(a), iB = inertiaOf(b);
-    float4 dqA = turnOf(a), dqB = turnOf(b);
-    bool isStatic = (c.info & CONSTRAINT_STATIC) != 0;
+    bool isStatic = (c.info & CONSTRAINT_STATIC) != 0u;
     float biasRate = isStatic ? params.staticBias : params.dynamicBias;
     float massScale = isStatic ? params.staticMass : params.dynamicMass;
     float impulseScale = isStatic ? params.staticImpulse : params.dynamicImpulse;
-    float3 dp = b.dp - a.dp;
     float invMass = a.invMass + b.invMass;
+    Contacts u = unpackContacts(c, invMass);
+    float3 normal = u.normal;
+    float normalSeparation = detDot(normal, b.dp - a.dp);
+    float3 turnedA = invRotate(dqA, normal) - normal;
+    float3 turnedB = invRotate(dqB, normal) - normal;
+    float linearVelocity = detDot(normal, b.v - a.v);
+    float manifoldImpulse = 0.0;
+    float3 dAw = float3(0.0, 0.0, 0.0), dBw = float3(0.0, 0.0, 0.0);
 
-    for (uint mi = first;; c = constraints[++mi])
+    for (uint i = 0u; i < count; ++i)
     {
-        Contacts u = unpackContacts(c, invMass);
-        float3 normal = u.normal;
-        float4 held = impulses[mi].normal;
-        float normalSeparation = dot(normal, dp);
-        // (how the normal turns as seen from the bodies)
-        float3 turnedA = invRotate(dqA, normal) - normal, turnedB = invRotate(dqB, normal) - normal;
-        float linearVelocity = dot(normal, b.v - a.v);
-        float manifoldImpulse = 0;
-        uint count = c.info & CONSTRAINT_POINTS;
-        for (uint i = 0; i < count; ++i)
-        {
-            float3 rA, rB;
-            anchorsOf(c, u, i, rA, rB);
-            float s = normalSeparation + (dot(turnedB, rB) - dot(turnedA, rA)) + u.separation[i];
-            bool separated = s > 0;
-            float bias = separated ? s * params.invH : max(biasRate * s, -params.contactSpeed);
-            float3 uA = cross(rA, normal), uB = cross(rB, normal);
-            float vn = linearVelocity + (dot(uB, b.w) - dot(uA, a.w));
-            float negImpulse = u.normalMass[i] * ((separated ? 1 : massScale) * vn + bias) +
-                               (separated ? 0 : impulseScale) * held[i];
-            float impulse = max(-negImpulse, -held[i]);
-            held[i] += impulse;
-            linearVelocity += invMass * impulse;
-            manifoldImpulse += impulse;
-            a.w -= impulse * mulSym(iA, uA);
-            b.w += impulse * mulSym(iB, uB);
-        }
-        impulses[mi].normal = held;
-        a.v -= a.invMass * manifoldImpulse * normal;
-        b.v += b.invMass * manifoldImpulse * normal;
-        if ((c.info >> CONSTRAINT_MORE_SHIFT) == 0)
-            break;
+        float3 rA, rB;
+        anchorsOf(c, u, i, rA, rB);
+        float s = normalSeparation + (detDot(turnedB, rB) - detDot(turnedA, rA)) + u.separation[i];
+        bool separated = s > 0.0;
+        float bias = separated ? s * params.invH : max(biasRate * s, -params.contactSpeed);
+        float3 uA = detCross(rA, normal), uB = detCross(rB, normal);
+        float vn = linearVelocity + (detDot(uB, b.w + dBw) - detDot(uA, a.w + dAw));
+        float negImpulse = u.normalMass[i] * ((separated ? 1.0 : massScale) * vn + bias) +
+                           (separated ? 0.0 : impulseScale) * held.normal[i];
+        float impulse = max(-negImpulse, -held.normal[i]);
+        float sImp = impulse * scale;
+        held.normal[i] += sImp;
+        linearVelocity += invMass * sImp;
+        manifoldImpulse += sImp;
+        dAw -= sImp * mulSym(iA, uA);
+        dBw += sImp * mulSym(iB, uB);
     }
+    dvA = -a.invMass * manifoldImpulse * normal;
+    dvB = b.invMass * manifoldImpulse * normal;
+    dwA = dAw;
+    dwB = dBw;
+    a.v += dvA;
+    b.v += dvB;
+    a.w += dwA;
+    b.w += dwB;
 }
 
-// The non-penetration constraints without bias, rolling resistance and friction. The impulses then are what the
-// next substep starts with.
-void relaxBodies(uint first, Constraint c, inout State a, inout State b)
+// Unified relax (no bias, rolling resistance, twist for count > 1, friction).
+void relaxBodies(Constraint c, FrictionConstraint f, inout Impulses held, inout State a, inout State b, float4 dqA, float4 dqB, float scale,
+                 out float3 dvA, out float3 dwA, out float3 dvB, out float3 dwB)
 {
+    uint count = c.info & CONSTRAINT_POINTS;
+    Sym3 iA = inertiaOf(a), iB = inertiaOf(b);
+    float invMass = a.invMass + b.invMass;
+    Contacts u = unpackContacts(c, invMass);
+    float3 normal = u.normal;
+    float3 t1 = perp(normal);
+    float3 t2 = detCross(t1, normal);
+    float4 center = detUnpackHalves(f.center);
+    float4 mass = massUnit(invMass) * detUnpackHalves(f.mass);
+    float3 centerA = center.xyz + u.offsetA;
+    float3 centerB = center.xyz + u.offsetB;
+    float frictionLimit = center.w;
+    float rollingResistance = detUnpackHalves(uint2(f.materials, 0u)).y;
+    float normalSeparation = detDot(normal, b.dp - a.dp);
+    float3 turnedA = invRotate(dqA, normal) - normal;
+    float3 turnedB = invRotate(dqB, normal) - normal;
+    float linearVelocity = detDot(normal, b.v - a.v);
+    float manifoldImpulse = 0.0, totalNormal = 0.0, twistLimit = 0.0;
+    float3 dAw = float3(0.0, 0.0, 0.0), dBw = float3(0.0, 0.0, 0.0);
+
+    for (uint i = 0u; i < count; ++i)
+    {
+        float3 rA, rB;
+        anchorsOf(c, u, i, rA, rB);
+        float s = normalSeparation + (detDot(turnedB, rB) - detDot(turnedA, rA)) + u.separation[i];
+        float bias = max(0.0, s * params.invH);
+        float3 uA = detCross(rA, normal), uB = detCross(rB, normal);
+        float vn = linearVelocity + (detDot(uB, b.w + dBw) - detDot(uA, a.w + dAw));
+        float impulse = max(-u.normalMass[i] * (vn + bias), -held.normal[i]);
+        float sImp = impulse * scale;
+        float newImp = held.normal[i] + sImp;
+        held.normal[i] = newImp;
+        held.totalNormal[i] += newImp;
+        totalNormal += newImp;
+        if (count > 1u)
+            twistLimit += detLength(rA - centerA) * newImp;
+        linearVelocity += invMass * sImp;
+        manifoldImpulse += sImp;
+        dAw -= sImp * mulSym(iA, uA);
+        dBw += sImp * mulSym(iB, uB);
+    }
+
+    if (rollingResistance > 0.0)
+    {
+        float3 rolling = held.rolling + mulSym(invertSym(addSym(iA, iB)), (a.w + dAw) - (b.w + dBw));
+        float limit = rollingResistance * totalNormal;
+        float l = detDot(rolling, rolling);
+        if (l > limit * limit + FLT_EPS)
+            rolling *= detDiv(limit, detSqrt(l) + FLT_EPS);
+        float3 dR = scale * (rolling - held.rolling);
+        dAw -= mulSym(iA, dR);
+        dBw += mulSym(iB, dR);
+        held.rolling += dR;
+    }
+
+    if (count > 1u)
+    {
+        float limit = frictionLimit * twistLimit;
+        float impulse = -mass.w * detDot(normal, (b.w + dBw) - (a.w + dAw));
+        float twist = clamp(held.twist + impulse, -limit, limit);
+        float sTwist = scale * (twist - held.twist);
+        held.twist += sTwist;
+        dAw -= sTwist * mulSym(iA, normal);
+        dBw += sTwist * mulSym(iB, normal);
+    }
+
+    float3 P = manifoldImpulse * normal;
+    {
+        float3 vA_t = a.v - a.invMass * P;
+        float3 vB_t = b.v + b.invMass * P;
+        float3 dw = detCross(b.w + dBw, centerB) - detCross(a.w + dAw, centerA);
+        float2 tv = detUnpackHalves(uint2(f.tangentVelocity, 0u)).xy;
+        float2 vt = float2(detDot(t1, (vB_t - vA_t) + dw), detDot(t2, (vB_t - vA_t) + dw)) - tv;
+        float2 friction = held.friction - float2(mass.x * vt.x + mass.y * vt.y, mass.y * vt.x + mass.z * vt.y);
+        float limit = frictionLimit * totalNormal;
+        float fl = detDot(friction, friction);
+        if (fl > limit * limit)
+            friction *= detDiv(limit, detSqrt(fl) + FLT_EPS);
+        float2 delta = scale * (friction - held.friction);
+        held.friction += delta;
+        float3 Pf = delta.x * t1 + delta.y * t2;
+        dAw -= mulSym(iA, detCross(centerA, Pf));
+        dBw += mulSym(iB, detCross(centerB, Pf));
+        P += Pf;
+    }
+
+    dvA = -a.invMass * P;
+    dvB = b.invMass * P;
+    dwA = dAw;
+    dwB = dBw;
+    a.v += dvA;
+    b.v += dvB;
+    a.w += dwA;
+    b.w += dwB;
+}
+
+void restituteBodies(Constraint c, FrictionConstraint f, inout Impulses held, inout State a, inout State b, float scale,
+                     out float3 dvA, out float3 dwA, out float3 dvB, out float3 dwB)
+{
+    float restitution = detUnpackHalves(uint2(f.materials, 0u)).x;
     Sym3 iA = inertiaOf(a), iB = inertiaOf(b);
     float4 dqA = turnOf(a), dqB = turnOf(b);
-    float3 dp = b.dp - a.dp;
     float invMass = a.invMass + b.invMass;
+    float4 relVel = detUnpackHalves(f.relativeVelocity);
+    float4 restituted = detUnpackHalves(uint2(held.restitution0, held.restitution1));
+    Contacts u = unpackContacts(c, invMass);
+    float3 normal = u.normal;
+    float normalSeparation = detDot(normal, b.dp - a.dp);
+    float3 turnedA = invRotate(dqA, normal) - normal;
+    float3 turnedB = invRotate(dqB, normal) - normal;
+    uint count = c.info & CONSTRAINT_POINTS;
+    float3 dAv = float3(0.0, 0.0, 0.0), dBv = float3(0.0, 0.0, 0.0);
+    float3 dAw = float3(0.0, 0.0, 0.0), dBw = float3(0.0, 0.0, 0.0);
 
-    for (uint mi = first;; c = constraints[++mi])
+    for (uint i = 0u; i < count; ++i)
     {
-        FrictionConstraint f = frictionConstraints[mi];
-        Impulses held = impulses[mi];
-        Contacts u = unpackContacts(c, invMass);
-        float3 normal = u.normal;
-        float3 t1 = perp(normal);
-        float3 t2 = cross(t1, normal);
-        float4 center = unpackHalves(f.center), mass = massUnit(invMass) * unpackHalves(f.mass);
-        float3 centerA = center.xyz + u.offsetA, centerB = center.xyz + u.offsetB;
-        float frictionLimit = center.w, rollingResistance = unpackHalves(uint2(f.materials, 0)).y;
-        float normalSeparation = dot(normal, dp);
-        // (how the normal turns as seen from the bodies)
-        float3 turnedA = invRotate(dqA, normal) - normal, turnedB = invRotate(dqB, normal) - normal;
-        float3 dv = b.v - a.v;
-        float linearVelocity = dot(normal, dv);
-        float manifoldImpulse = 0, totalNormal = 0, twistLimit = 0;
-        uint count = c.info & CONSTRAINT_POINTS;
-        for (uint i = 0; i < count; ++i)
-        {
-            float3 rA, rB;
-            anchorsOf(c, u, i, rA, rB);
-            float s = normalSeparation + (dot(turnedB, rB) - dot(turnedA, rA)) + u.separation[i];
-            float bias = max(0, s * params.invH);
-            float3 uA = cross(rA, normal), uB = cross(rB, normal);
-            float vn = linearVelocity + (dot(uB, b.w) - dot(uA, a.w));
-            float impulse = max(-u.normalMass[i] * (vn + bias), -held.normal[i]);
-            float newImpulse = held.normal[i] + impulse;
-            held.normal[i] = newImpulse;
-            held.totalNormal[i] += newImpulse;
-            totalNormal += newImpulse;
-            twistLimit += length(rA - centerA) * newImpulse;
-            linearVelocity += invMass * impulse;
-            manifoldImpulse += impulse;
-            a.w -= impulse * mulSym(iA, uA);
-            b.w += impulse * mulSym(iB, uB);
-        }
-
-        if (rollingResistance > 0)
-        {
-            float3 rolling = held.rolling + mulSym(invertSym(addSym(iA, iB)), a.w - b.w);
-            float limit = rollingResistance * totalNormal;
-            float l = dot(rolling, rolling);
-            if (l > limit * limit + FLT_EPS)
-                rolling *= limit / (sqrt(l) + FLT_EPS);
-            a.w -= mulSym(iA, rolling - held.rolling);
-            b.w += mulSym(iB, rolling - held.rolling);
-            held.rolling = rolling;
-        }
-
-        // (friction goes last: stacks are steadier)
-        {
-            float limit = frictionLimit * twistLimit;
-            float impulse = -mass.w * dot(normal, b.w - a.w);
-            float twist = clamp(held.twist + impulse, -limit, limit);
-            impulse = twist - held.twist;
-            held.twist = twist;
-            a.w -= impulse * mulSym(iA, normal);
-            b.w += impulse * mulSym(iB, normal);
-        }
-        {
-            float3 dw = cross(b.w, centerB) - cross(a.w, centerA);
-            float2 vt = float2(dot(t1, dv + dw), dot(t2, dv + dw)) - unpackHalves(uint2(f.tangentVelocity, 0)).xy;
-            float2 friction = held.friction - float2(mass.x * vt.x + mass.y * vt.y, mass.y * vt.x + mass.z * vt.y);
-            float limit = frictionLimit * totalNormal;
-            float l = dot(friction, friction);
-            if (l > limit * limit)
-                friction *= limit / (sqrt(l) + FLT_EPS);
-            float2 delta = friction - held.friction;
-            held.friction = friction;
-            float3 P = delta.x * t1 + delta.y * t2;
-            a.w -= mulSym(iA, cross(centerA, P));
-            b.w += mulSym(iB, cross(centerB, P));
-            P += manifoldImpulse * normal;
-            a.v -= a.invMass * P;
-            b.v += b.invMass * P;
-        }
-        impulses[mi] = held;
-        if ((c.info >> CONSTRAINT_MORE_SHIFT) == 0)
-            break;
+        float3 rA, rB;
+        anchorsOf(c, u, i, rA, rB);
+        float m = u.normalMass[i];
+        float s = normalSeparation + (detDot(turnedB, rB) - detDot(turnedA, rA)) + u.separation[i];
+        float compression = held.totalNormal[i] - restituted[i];
+        bool armed = restitution > 0.0 && relVel[i] < -params.restitutionThreshold && compression > 0.0;
+        float bias = armed ? restitution * relVel[i] : max(0.0, s * params.invH);
+        float vn = detDot((b.v + dBv + detCross(b.w + dBw, rB)) - (a.v + dAv + detCross(a.w + dAw, rA)), normal);
+        float impulse = max(held.normal[i] - m * (vn + bias), 0.0) - held.normal[i];
+        float approach = min(max(-m * vn, 0.0), max(impulse, 0.0));
+        float allowance = restitution * (compression + approach) - restituted[i];
+        if (armed)
+            impulse = min(impulse, approach + max(allowance, 0.0));
+        float scaledImp = impulse * scale;
+        held.normal[i] += scaledImp;
+        restituted[i] += (impulse - approach) * scale;
+        held.totalNormal[i] += scaledImp;
+        float3 P = scaledImp * normal;
+        dAv -= a.invMass * P;
+        dBv += b.invMass * P;
+        dAw -= mulSym(iA, detCross(rA, P));
+        dBw += mulSym(iB, detCross(rB, P));
     }
+    uint2 packed = detPackHalves(restituted);
+    held.restitution0 = packed.x;
+    held.restitution1 = packed.y;
+    dvA = dAv;
+    dvB = dBv;
+    dwA = dAw;
+    dwB = dBw;
+    a.v += dvA;
+    b.v += dvB;
+    a.w += dwA;
+    b.w += dwB;
 }
 
-// (All that could bounce, or none of them when nothing does: COUNTER_RESTITUTION. One solved by itself here would push
-// a chip that lies under a slab against contacts that no longer hold it.)
-bool mayBounce(uint first)
+// Compute warm-start velocity delta for a constraint's two bodies.
+void computeWarmDelta(Constraint c, FrictionConstraint f, Impulses s, State stateA, State stateB,
+                      out float3 dvA, out float3 dwA, out float3 dvB, out float3 dwB)
 {
-    return params.propagateRestitution != 0 || (constraints[first].info & CONSTRAINT_BOUNCY) != 0;
-}
-
-void restituteBodies(uint first, Constraint c, inout State a, inout State b)
-{
-    float restitution = unpackHalves(uint2(frictionConstraints[first].materials, 0)).x;
-    Sym3 iA = inertiaOf(a), iB = inertiaOf(b);
-    float4 dqA = turnOf(a), dqB = turnOf(b);
-    float3 dp = b.dp - a.dp;
-    float invMass = a.invMass + b.invMass;
-    for (uint mi = first;; c = constraints[++mi])
+    float invMass = stateA.invMass + stateB.invMass;
+    Sym3 iA = inertiaOf(stateA), iB = inertiaOf(stateB);
+    Contacts u = unpackContacts(c, invMass);
+    float3 normal = u.normal;
+    float3 t1 = perp(normal);
+    float3 t2 = detCross(t1, normal);
+    float3 center = detUnpackHalves(f.center).xyz;
+    float3 centerA = center + u.offsetA;
+    float3 centerB = center + u.offsetB;
+    float3 friction = s.friction.x * t1 + s.friction.y * t2;
+    float3 turn = s.twist * normal + s.rolling;
+    float3 P = friction;
+    float3 momentA = detCross(centerA, friction) + turn;
+    float3 momentB = detCross(centerB, friction) + turn;
+    uint count = c.info & CONSTRAINT_POINTS;
+    for (uint j = 0u; j < count; ++j)
     {
-        Impulses held = impulses[mi];
-        float4 relativeVelocity = unpackHalves(frictionConstraints[mi].relativeVelocity);
-        float4 restituted = unpackHalves(uint2(held.restitution0, held.restitution1));
-        Contacts u = unpackContacts(c, invMass);
-        float3 normal = u.normal;
-        float normalSeparation = dot(normal, dp);
-        // (how the normal turns as seen from the bodies)
-        float3 turnedA = invRotate(dqA, normal) - normal, turnedB = invRotate(dqB, normal) - normal;
-        uint count = c.info & CONSTRAINT_POINTS;
-        for (uint i = 0; i < count; ++i)
-        {
-            float3 rA, rB;
-            anchorsOf(c, u, i, rA, rB);
-            float mass = u.normalMass[i];
-            float s = normalSeparation + (dot(turnedB, rB) - dot(turnedA, rA)) + u.separation[i];
-            float compression = held.totalNormal[i] - restituted[i];
-            bool armed = restitution > 0 && relativeVelocity[i] < -params.restitutionThreshold && compression > 0;
-            float bias = armed ? restitution * relativeVelocity[i] : max(0, s * params.invH);
-            float vn = dot(b.v + cross(b.w, rB) - a.v - cross(a.w, rA), normal);
-            float impulse = max(held.normal[i] - mass * (vn + bias), 0) - held.normal[i];
-            float approach = min(max(-mass * vn, 0), max(impulse, 0));
-            float allowance = restitution * (compression + approach) - restituted[i];
-            if (armed)
-                impulse = min(impulse, approach + max(allowance, 0));
-            held.normal[i] += impulse;
-            restituted[i] += impulse - approach;
-            held.totalNormal[i] += impulse;
-            float3 P = impulse * normal;
-            a.w -= mulSym(iA, cross(rA, P));
-            a.v -= a.invMass * P;
-            b.w += mulSym(iB, cross(rB, P));
-            b.v += b.invMass * P;
-        }
-        uint2 packed = packHalves(restituted);
-        held.restitution0 = packed.x;
-        held.restitution1 = packed.y;
-        impulses[mi] = held;
-        if ((c.info >> CONSTRAINT_MORE_SHIFT) == 0)
-            break;
+        float3 rA, rB;
+        anchorsOf(c, u, j, rA, rB);
+        P += s.normal[j] * normal;
+        momentA += s.normal[j] * detCross(rA, normal);
+        momentB += s.normal[j] * detCross(rB, normal);
     }
+    dvA = -stateA.invMass * P;
+    dwA = -mulSym(iA, momentA);
+    dvB = stateB.invMass * P;
+    dwB = mulSym(iB, momentB);
 }

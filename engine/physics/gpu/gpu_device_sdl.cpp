@@ -126,7 +126,7 @@ public:
 
         uint32_t push = ~0u;
         size_t at = 0;
-        if (!list.dispatches.empty())
+        if (!list.dispatches.empty() && list.params.resource)
             SDL_PushGPUComputeUniformData(commands, 0, list.params.resource->memory.get() + list.params.offset, kParamsSize);
         for (size_t m = 0; m < list.marks.size(); ++m)
         {
@@ -167,7 +167,7 @@ public:
             SDL_GPUCopyPass* pass = SDL_BeginGPUCopyPass(commands);
             for (const Fetch& f : list.fetches)
             {
-                const SDL_GPUBufferRegion from = {bufferOf(list, {f.from, 0}, 0), 0, uint32_t((f.size + 3) & ~uint64_t(3))};
+                const SDL_GPUBufferRegion from = {bufferOf(list, {f.from, 0}, 0), uint32_t(f.srcOff), uint32_t((f.size + 3) & ~uint64_t(3))};
                 const SDL_GPUTransferBufferLocation to = {run->down.buffer, uint32_t(f.at)};
                 SDL_DownloadFromGPUBuffer(pass, &from, &to);
             }
@@ -268,7 +268,7 @@ private:
         SDL_GPUCopyPass* pass = SDL_BeginGPUCopyPass(commands);
         for (const Copy& c : list.copies)
         {
-            const SDL_GPUBufferLocation from = {bufferOf(list, {c.from, 0}, 0), 0}, into = {bufferOf(list, {c.to, 0}, 0), 0};
+            const SDL_GPUBufferLocation from = {bufferOf(list, {c.from, 0}, 0), uint32_t(c.srcOff)}, into = {bufferOf(list, {c.to, 0}, 0), uint32_t(c.dstOff)};
             SDL_CopyGPUBufferToBuffer(pass, &from, &into, uint32_t(c.size), false);
         }
         uint64_t at = 0;

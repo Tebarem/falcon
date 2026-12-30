@@ -55,6 +55,7 @@ struct Copy
 {
     Resource *from, *to;
     uint64_t size;
+    uint64_t srcOff = 0, dstOff = 0;
 };
 
 struct Fetch
@@ -63,6 +64,8 @@ struct Fetch
     uint64_t size;
     uint32_t stride, stampAt, stamp;  // (stride 0: all of it)
     uint64_t at;                      // in what came back
+    uint64_t srcOff = 0;
+    void* dstCpu = nullptr;           // optional direct destination (for GPU_LOCAL / GPU_SHARED readback)
 };
 
 struct Mark
@@ -71,7 +74,7 @@ struct Mark
     uint32_t end;  // the first dispatch after it
 };
 
-constexpr uint32_t kParamsSize = 160;
+constexpr uint32_t kParamsSize = 256;
 constexpr int kMostMarks = 32;
 
 // In this order: the copies, the writes, the dispatches, the fetches; then what is freed goes.

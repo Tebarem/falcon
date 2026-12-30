@@ -3,7 +3,7 @@ new file mode 100644
 index 000000000..10453f7a6
 --- /dev/null
 +++ b/SDL/include/SDL3/SDL_falcon_native.h
-@@ -0,0 +1,55 @@
+@@ -0,0 +1,62 @@
 +/*
 +  Falcon native Direct3D 12 access for SDL_GPU.
 +
@@ -24,7 +24,7 @@ index 000000000..10453f7a6
 +extern "C" {
 +#endif
 +
-+#define SDL_FALCON_NATIVE_REVISION 1u
++#define SDL_FALCON_NATIVE_REVISION 2u
 +
 +#if defined(SDL_FALCON_STATIC) /* SDL linked into the executable: no DLL boundary */
 +#define SDL_FALCON_NATIVE_API
@@ -40,6 +40,13 @@ index 000000000..10453f7a6
 +
 +/* The ID3D12Device *, or NULL (with an error) on other backends. Not AddRef'd. */
 +extern SDL_FALCON_NATIVE_API void *SDLCALL SDL_FalconD3D12Device(SDL_GPUDevice *device);
++
++/* The direct ID3D12CommandQueue *, or NULL (with an error) on other backends. Not AddRef'd. */
++extern SDL_FALCON_NATIVE_API void *SDLCALL SDL_FalconD3D12Queue(SDL_GPUDevice *device);
++
++/* The ID3D12Resource * currently backing `buffer` (its active cycle), not AddRef'd.
++   `*state` (may be NULL) receives the D3D12_RESOURCE_STATES SDL keeps it in between passes. */
++extern SDL_FALCON_NATIVE_API void *SDLCALL SDL_FalconD3D12Buffer(SDL_GPUDevice *device, SDL_GPUBuffer *buffer, Uint32 *state);
 +
 +/* Outside passes: the command buffer's ID3D12GraphicsCommandList *, or NULL (with an error).
 +   Pair with SDL_FalconEndD3D12Commands before the next SDL pass or submit. */
@@ -64,7 +71,7 @@ new file mode 100644
 index 000000000..f3b57e5da
 --- /dev/null
 +++ b/SDL/src/gpu/SDL_falcon_native.c
-@@ -0,0 +1,83 @@
+@@ -0,0 +1,109 @@
 +/* Falcon native Direct3D 12 access (see SDL_falcon_native.h). Local patch for Falcon Engine,
 +   not an SDL contribution. */
 +
@@ -102,6 +109,32 @@ index 000000000..f3b57e5da
 +        return NULL;
 +    }
 +    return device->FalconD3D12Device(device->driverData);
++}
++
++SDL_FALCON_NATIVE_API void *SDLCALL SDL_FalconD3D12Queue(SDL_GPUDevice *device)
++{
++    if (device == NULL) {
++        SDL_InvalidParamError("device");
++        return NULL;
++    }
++    if (device->FalconD3D12Queue == NULL) {
++        FalconNativeUnsupported();
++        return NULL;
++    }
++    return device->FalconD3D12Queue(device->driverData);
++}
++
++SDL_FALCON_NATIVE_API void *SDLCALL SDL_FalconD3D12Buffer(SDL_GPUDevice *device, SDL_GPUBuffer *buffer, Uint32 *state)
++{
++    if (device == NULL || buffer == NULL) {
++        SDL_InvalidParamError("device / buffer");
++        return NULL;
++    }
++    if (device->FalconD3D12Buffer == NULL) {
++        FalconNativeUnsupported();
++        return NULL;
++    }
++    return device->FalconD3D12Buffer(device->driverData, buffer, state);
 +}
 +
 +SDL_FALCON_NATIVE_API void *SDLCALL SDL_FalconBeginD3D12Commands(SDL_GPUCommandBuffer *command_buffer)
@@ -152,7 +185,7 @@ diff --git a/SDL/src/gpu/SDL_sysgpu.h b/SDL/src/gpu/SDL_sysgpu.h
 index 8eb0fe56a..e8155cdbf 100644
 --- a/SDL/src/gpu/SDL_sysgpu.h
 +++ b/SDL/src/gpu/SDL_sysgpu.h
-@@ -1217,6 +1217,13 @@ struct SDL_GPUDevice
+@@ -1217,6 +1217,15 @@ struct SDL_GPUDevice
      void (*FalconWriteTimestamp)(SDL_GPUCommandBuffer *commandBuffer, SDL_FalconTimestamps *timestamps, Uint32 index);
      void (*FalconResolveTimestamps)(SDL_GPUCommandBuffer *commandBuffer, SDL_FalconTimestamps *timestamps, Uint32 count);
      bool (*FalconReadTimestamps)(SDL_GPURenderer *driverData, SDL_FalconTimestamps *timestamps, Uint32 count, Uint64 *ticks);
@@ -160,6 +193,8 @@ index 8eb0fe56a..e8155cdbf 100644
 +    // Falcon native D3D12 access (SDL_falcon_native.h): set by the D3D12 backend after
 +    // ASSIGN_DRIVER, NULL elsewhere.
 +    void *(*FalconD3D12Device)(SDL_GPURenderer *driverData);
++    void *(*FalconD3D12Queue)(SDL_GPURenderer *driverData);
++    void *(*FalconD3D12Buffer)(SDL_GPURenderer *driverData, SDL_GPUBuffer *buffer, Uint32 *state);
 +    void *(*FalconBeginD3D12Commands)(SDL_GPUCommandBuffer *commandBuffer);
 +    void *(*FalconD3D12Texture)(SDL_GPUCommandBuffer *commandBuffer, SDL_GPUTexture *texture, Uint32 *state);
 +    void (*FalconEndD3D12Commands)(SDL_GPUCommandBuffer *commandBuffer);
@@ -170,7 +205,7 @@ diff --git a/SDL/src/gpu/d3d12/SDL_gpu_d3d12.c b/SDL/src/gpu/d3d12/SDL_gpu_d3d12
 index 08e9ef4e4..54a353d72 100644
 --- a/SDL/src/gpu/d3d12/SDL_gpu_d3d12.c
 +++ b/SDL/src/gpu/d3d12/SDL_gpu_d3d12.c
-@@ -10794,6 +10794,65 @@ static bool D3D12_FalconReadTimestamps(SDL_GPURenderer *driverData, SDL_FalconTi
+@@ -10794,6 +10794,81 @@ static bool D3D12_FalconReadTimestamps(SDL_GPURenderer *driverData, SDL_FalconTi
      return true;
  }
  
@@ -180,6 +215,22 @@ index 08e9ef4e4..54a353d72 100644
 +static void *D3D12_FalconD3D12Device(SDL_GPURenderer *driverData)
 +{
 +    return ((D3D12Renderer *)driverData)->device;
++}
++
++static void *D3D12_FalconD3D12Queue(SDL_GPURenderer *driverData)
++{
++    return ((D3D12Renderer *)driverData)->commandQueue;
++}
++
++static void *D3D12_FalconD3D12Buffer(SDL_GPURenderer *driverData, SDL_GPUBuffer *buffer, Uint32 *state)
++{
++    D3D12BufferContainer *container = (D3D12BufferContainer *)buffer;
++    D3D12Buffer *active = container->activeBuffer;
++    (void)driverData;
++    if (state) {
++        *state = (Uint32)D3D12_INTERNAL_DefaultBufferResourceState(active);
++    }
++    return active->handle;
 +}
 +
 +static void *D3D12_FalconBeginD3D12Commands(SDL_GPUCommandBuffer *commandBuffer)
@@ -236,11 +287,13 @@ index 08e9ef4e4..54a353d72 100644
  static SDL_GPUDevice *D3D12_CreateDevice(bool debugMode, bool preferLowPower, SDL_PropertiesID props)
  {
      SDL_GPUDevice *result;
-@@ -11529,6 +11588,10 @@ static SDL_GPUDevice *D3D12_CreateDevice(bool debugMode, bool preferLowPower, SD
+@@ -11529,6 +11604,12 @@ static SDL_GPUDevice *D3D12_CreateDevice(bool debugMode, bool preferLowPower, SD
      result->FalconWriteTimestamp = D3D12_FalconWriteTimestamp;
      result->FalconResolveTimestamps = D3D12_FalconResolveTimestamps;
      result->FalconReadTimestamps = D3D12_FalconReadTimestamps;
 +    result->FalconD3D12Device = D3D12_FalconD3D12Device;
++    result->FalconD3D12Queue = D3D12_FalconD3D12Queue;
++    result->FalconD3D12Buffer = D3D12_FalconD3D12Buffer;
 +    result->FalconBeginD3D12Commands = D3D12_FalconBeginD3D12Commands;
 +    result->FalconD3D12Texture = D3D12_FalconD3D12Texture;
 +    result->FalconEndD3D12Commands = D3D12_FalconEndD3D12Commands;
